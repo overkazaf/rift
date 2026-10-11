@@ -1,0 +1,138 @@
+README.md
+  f815090ad36c7b4f 25,91
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.2.8-ntes.9",
+  "base_commit_sha": "a0049402eef73540f3c9455c29babdfd459cbacc",
+  "prompts": {
+    "46dcc8959d90ad53": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "6fa63a6e-29eb-4ea1-9d68-d297cc1526ef",
+        "model": "claude-opus-4-6"
+      },
+      "human_author": "nongjiawu",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 674,
+      "overriden_lines": 0,
+      "per_file_stats": {
+        "src/app/mod.rs": {
+          "accepted_lines": 33
+        },
+        "src/agents/runtime.rs": {
+          "accepted_lines": 1
+        },
+        "src/window/mod.rs": {
+          "accepted_lines": 1
+        },
+        "src/config/toml.rs": {
+          "accepted_lines": 40
+        },
+        "src/renderer/gpu_text.rs": {
+          "accepted_lines": 3
+        },
+        "src/app/mouse.rs": {
+          "accepted_lines": 1
+        },
+        "src/tools/tutorial/player.rs": {
+          "accepted_lines": 18
+        },
+        "src/window/tab.rs": {
+          "accepted_lines": 83
+        },
+        "src/config/mod.rs": {
+          "accepted_lines": 14
+        },
+        "src/tools/tutorial/view.rs": {
+          "accepted_lines": 225
+        },
+        "src/blocks_ui/mod.rs": {
+          "accepted_lines": 4
+        },
+        "src/blocks_ui/draw.rs": {
+          "accepted_lines": 13
+        },
+        "src/screenshot/scenes.rs": {
+          "accepted_lines": 48
+        },
+        "src/renderer/mod.rs": {
+          "accepted_lines": 13
+        },
+        "src/window/manager.rs": {
+          "accepted_lines": 131
+        },
+        "src/ai/chat/mod.rs": {
+          "accepted_lines": 1
+        },
+        "src/app/lifecycle.rs": {
+          "accepted_lines": 7
+        },
+        "src/tools/tutorial/tests.rs": {
+          "accepted_lines": 38
+        }
+      }
+    },
+    "f815090ad36c7b4f": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "555d6014-289f-4bb4-bb62-e72b92c5699e",
+        "model": "claude-opus-4-6"
+      },
+      "human_author": "nongjiawu",
+      "messages": [],
+      "total_additions": 2,
+      "total_deletions": 1,
+      "accepted_lines": 380,
+      "overriden_lines": 0,
+      "per_file_stats": {
+        "src/blocks_ui/mod.rs": {
+          "accepted_lines": 2
+        },
+        "src/tools/tutorial/view.rs": {
+          "accepted_lines": 138
+        },
+        "src/config/mod.rs": {
+          "accepted_lines": 14
+        },
+        "src/blocks_ui/draw.rs": {
+          "accepted_lines": 12
+        },
+        "src/window/tab.rs": {
+          "accepted_lines": 83
+        },
+        "src/renderer/mod.rs": {
+          "accepted_lines": 5
+        },
+        "src/app/mod.rs": {
+          "accepted_lines": 25
+        },
+        "src/app/lifecycle.rs": {
+          "accepted_lines": 4
+        },
+        "src/window/manager.rs": {
+          "accepted_lines": 14
+        },
+        "README.md": {
+          "additions": 2,
+          "deletions": 1,
+          "accepted_lines": 2
+        },
+        "src/screenshot/scenes.rs": {
+          "accepted_lines": 26
+        },
+        "src/config/toml.rs": {
+          "accepted_lines": 40
+        },
+        "src/renderer/gpu_text.rs": {
+          "accepted_lines": 1
+        },
+        "src/tools/tutorial/player.rs": {
+          "accepted_lines": 14
+        }
+      }
+    }
+  }
+}
