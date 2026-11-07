@@ -1,0 +1,441 @@
+src/agents/notify.rs
+  c967660b59ed970d 91-93,98
+src/ai/backend.rs
+  bdee064c2f4bd34c 113,124,246-259
+src/window/mod.rs
+  46dcc8959d90ad53 9
+src/network/ssh/session.rs
+  c967660b59ed970d 105-108,265,282,302,305-324,326-332,334-335,378,383,398-406
+src/renderer/mod.rs
+  46dcc8959d90ad53 490-491,493-494,496,592,607,609,1545-1546,1555,1564
+src/tools/exec_preview/analysis.rs
+  c967660b59ed970d 97-100
+scripts/bundle_macos.sh
+  3373aaa04dc83211 7-8
+src/agents/runtime.rs
+  46dcc8959d90ad53 307
+src/window/tab.rs
+  46dcc8959d90ad53 65-147
+src/blocks_ui/mod.rs
+  46dcc8959d90ad53 133,135-137
+src/ai/consent.rs
+  bdee064c2f4bd34c 74
+src/update/ui.rs
+  c967660b59ed970d 8,40-42,45-54,164-171,198,326,405-413
+src/app/tabs.rs
+  3373aaa04dc83211 110-113,135,157-158,162
+src/window/manager.rs
+  f815090ad36c7b4f 598
+  bdee064c2f4bd34c 164-168,170-171,187-189,199,589-590,599-626
+  46dcc8959d90ad53 38-41,69,87,445-446,448-450,469-473,636-750
+src/app/mouse.rs
+  46dcc8959d90ad53 519
+  3373aaa04dc83211 176-186,570
+src/config/mod.rs
+  46dcc8959d90ad53 85-86,95-103,200-202
+  3373aaa04dc83211 118,212
+src/tools/tutorial/view.rs
+  46dcc8959d90ad53 33-36,45,50-52,73-148,155-157,161-164,171-172,174-176,179-180,182-185,191-193,198,201-219,222-224,233,248-326,355,420-423,450-452,466-471,480
+src/tools/tutorial/player.rs
+  46dcc8959d90ad53 90-99,101,103-105,108,110-111,125
+src/ai/chat/stream.rs
+  c967660b59ed970d 19,288-378,424,611-612,900-913
+  bdee064c2f4bd34c 218,230,810-823
+src/blocks_ui/draw.rs
+  46dcc8959d90ad53 17-25,164-165,170,207
+src/renderer/gpu_text.rs
+  46dcc8959d90ad53 369,385-386
+src/platform/spawn.rs
+  c967660b59ed970d 1-43
+src/pty.rs
+  c967660b59ed970d 10-16,21,23,41-45,66-68,71-75,114-129,134-163,165,167-168,170-195,215,299-304,307-367
+src/app/lifecycle.rs
+  46dcc8959d90ad53 104-106,154,215,248,761
+src/tools/tutorial/tests.rs
+  46dcc8959d90ad53 504-541
+src/main.rs
+  c967660b59ed970d 110-117,194-229
+src/ai/mod.rs
+  bdee064c2f4bd34c 39-52,62-64
+README.md
+  3373aaa04dc83211 60
+  bdee064c2f4bd34c 168,189-198
+src/ai/chat/mod.rs
+  46dcc8959d90ad53 252
+src/screenshot/scenes.rs
+  46dcc8959d90ad53 30,53,90-93,138-139,172,209-210,218-227,235,369-373,1128-1131,1161,1169-1170,1176-1187
+src/terminal/extras.rs
+  3373aaa04dc83211 6,113-128
+src/app/mod.rs
+  3373aaa04dc83211 8,334-336
+  46dcc8959d90ad53 450-452,454-469,495-503,516,636,751
+src/config/toml.rs
+  46dcc8959d90ad53 18-21,133-136,388-395,828-850
+src/terminal/semantic.rs
+  3373aaa04dc83211 248-252
+src/window/pane.rs
+  3373aaa04dc83211 351-353
+src/app/shortcuts.rs
+  3373aaa04dc83211 105
+src/ui/confirm.rs
+  3373aaa04dc83211 32-34,378-396,422-426
+src/terminal/mod.rs
+  3373aaa04dc83211 18,26
+CHANGELOG.md
+  3373aaa04dc83211 5-23
+src/tools/url_detect.rs
+  c967660b59ed970d 106-107,110,114,118
+src/platform/mod.rs
+  c967660b59ed970d 3-4
+src/agents/metrics.rs
+  bdee064c2f4bd34c 265
+src/renderer/gpu.rs
+  c967660b59ed970d 169-176
+src/tools/notify.rs
+  c967660b59ed970d 48-50,55
+Cargo.toml
+  3373aaa04dc83211 3
+  c967660b59ed970d 51-58
+src/terminal/tests.rs
+  3373aaa04dc83211 700-732,734-752
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.2.8-ntes.9",
+  "base_commit_sha": "9a38bd06e9b8f92e4ad056f9b9f9f099a7f10ba9",
+  "prompts": {
+    "3373aaa04dc83211": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "6b9ee2c7-15aa-465e-96aa-c9f5a81e19bf",
+        "model": "glm-5.3-flash"
+      },
+      "human_author": "nongjiawu",
+      "messages": [],
+      "total_additions": 159,
+      "total_deletions": 22,
+      "accepted_lines": 158,
+      "overriden_lines": 0,
+      "per_file_stats": {
+        "Cargo.toml": {
+          "additions": 1,
+          "deletions": 1,
+          "accepted_lines": 1
+        },
+        "src/terminal/tests.rs": {
+          "additions": 55,
+          "deletions": 4,
+          "accepted_lines": 54
+        },
+        "src/terminal/semantic.rs": {
+          "additions": 5,
+          "accepted_lines": 5
+        },
+        "src/app/tabs.rs": {
+          "additions": 8,
+          "deletions": 4,
+          "accepted_lines": 8
+        },
+        "src/app/shortcuts.rs": {
+          "additions": 1,
+          "deletions": 1,
+          "accepted_lines": 1
+        },
+        "README.md": {
+          "additions": 1,
+          "deletions": 1,
+          "accepted_lines": 1
+        },
+        "src/window/pane.rs": {
+          "additions": 3,
+          "accepted_lines": 3
+        },
+        "CHANGELOG.md": {
+          "additions": 19,
+          "accepted_lines": 19
+        },
+        "src/app/mod.rs": {
+          "additions": 4,
+          "deletions": 4,
+          "accepted_lines": 4
+        },
+        "src/app/mouse.rs": {
+          "additions": 12,
+          "deletions": 1,
+          "accepted_lines": 12
+        },
+        "src/terminal/mod.rs": {
+          "additions": 2,
+          "deletions": 2,
+          "accepted_lines": 2
+        },
+        "scripts/bundle_macos.sh": {
+          "additions": 2,
+          "deletions": 1,
+          "accepted_lines": 2
+        },
+        "src/config/mod.rs": {
+          "additions": 2,
+          "deletions": 2,
+          "accepted_lines": 2
+        },
+        "src/ui/confirm.rs": {
+          "additions": 27,
+          "accepted_lines": 27
+        },
+        "src/terminal/extras.rs": {
+          "additions": 17,
+          "deletions": 1,
+          "accepted_lines": 17
+        }
+      }
+    },
+    "46dcc8959d90ad53": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "6fa63a6e-29eb-4ea1-9d68-d297cc1526ef",
+        "model": "claude-opus-4-6"
+      },
+      "human_author": "nongjiawu",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 674,
+      "overriden_lines": 0,
+      "per_file_stats": {
+        "src/window/mod.rs": {
+          "accepted_lines": 1
+        },
+        "src/blocks_ui/mod.rs": {
+          "accepted_lines": 4
+        },
+        "src/window/tab.rs": {
+          "accepted_lines": 83
+        },
+        "src/tools/tutorial/player.rs": {
+          "accepted_lines": 18
+        },
+        "src/screenshot/scenes.rs": {
+          "accepted_lines": 48
+        },
+        "src/config/mod.rs": {
+          "accepted_lines": 14
+        },
+        "src/config/toml.rs": {
+          "accepted_lines": 40
+        },
+        "src/window/manager.rs": {
+          "accepted_lines": 131
+        },
+        "src/renderer/gpu_text.rs": {
+          "accepted_lines": 3
+        },
+        "src/tools/tutorial/tests.rs": {
+          "accepted_lines": 38
+        },
+        "src/app/lifecycle.rs": {
+          "accepted_lines": 7
+        },
+        "src/agents/runtime.rs": {
+          "accepted_lines": 1
+        },
+        "src/ai/chat/mod.rs": {
+          "accepted_lines": 1
+        },
+        "src/app/mod.rs": {
+          "accepted_lines": 33
+        },
+        "src/app/mouse.rs": {
+          "accepted_lines": 1
+        },
+        "src/renderer/mod.rs": {
+          "accepted_lines": 13
+        },
+        "src/blocks_ui/draw.rs": {
+          "accepted_lines": 13
+        },
+        "src/tools/tutorial/view.rs": {
+          "accepted_lines": 225
+        }
+      }
+    },
+    "bdee064c2f4bd34c": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "6f49d5b7-ec61-4b54-9cca-8a17287b85c0",
+        "model": "glm-5.3-flash"
+      },
+      "human_author": "nongjiawu",
+      "messages": [],
+      "total_additions": 113,
+      "total_deletions": 29,
+      "accepted_lines": 106,
+      "overriden_lines": 0,
+      "per_file_stats": {
+        "src/ai/mod.rs": {
+          "additions": 17,
+          "deletions": 1,
+          "accepted_lines": 17
+        },
+        "src/ai/backend.rs": {
+          "additions": 17,
+          "deletions": 3,
+          "accepted_lines": 17
+        },
+        "src/window/manager.rs": {
+          "additions": 50,
+          "deletions": 20,
+          "accepted_lines": 43
+        },
+        "src/ai/consent.rs": {
+          "additions": 1,
+          "accepted_lines": 1
+        },
+        "src/ai/chat/stream.rs": {
+          "additions": 16,
+          "deletions": 3,
+          "accepted_lines": 16
+        },
+        "README.md": {
+          "additions": 11,
+          "deletions": 1,
+          "accepted_lines": 11
+        },
+        "src/agents/metrics.rs": {
+          "additions": 1,
+          "deletions": 1,
+          "accepted_lines": 1
+        }
+      }
+    },
+    "c967660b59ed970d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "16c8bf58-7dcd-4751-8d6e-8fb5903bd554",
+        "model": "glm-5.3-flash"
+      },
+      "human_author": "nongjiawu",
+      "messages": [],
+      "total_additions": 496,
+      "total_deletions": 72,
+      "accepted_lines": 481,
+      "overriden_lines": 0,
+      "per_file_stats": {
+        "src/renderer/gpu.rs": {
+          "additions": 8,
+          "accepted_lines": 8
+        },
+        "src/tools/notify.rs": {
+          "additions": 4,
+          "deletions": 8,
+          "accepted_lines": 4
+        },
+        "src/agents/notify.rs": {
+          "additions": 4,
+          "deletions": 2,
+          "accepted_lines": 4
+        },
+        "src/platform/spawn.rs": {
+          "additions": 55,
+          "deletions": 12,
+          "accepted_lines": 43
+        },
+        "Cargo.toml": {
+          "additions": 8,
+          "accepted_lines": 8
+        },
+        "src/ai/chat/stream.rs": {
+          "additions": 110,
+          "deletions": 3,
+          "accepted_lines": 109
+        },
+        "src/tools/exec_preview/analysis.rs": {
+          "additions": 4,
+          "accepted_lines": 4
+        },
+        "src/network/ssh/session.rs": {
+          "additions": 48,
+          "deletions": 13,
+          "accepted_lines": 48
+        },
+        "src/update/ui.rs": {
+          "additions": 35,
+          "deletions": 1,
+          "accepted_lines": 35
+        },
+        "src/platform/mod.rs": {
+          "additions": 2,
+          "accepted_lines": 2
+        },
+        "src/tools/url_detect.rs": {
+          "additions": 5,
+          "deletions": 5,
+          "accepted_lines": 5
+        },
+        "src/main.rs": {
+          "additions": 44,
+          "accepted_lines": 44
+        },
+        "src/pty.rs": {
+          "additions": 169,
+          "deletions": 28,
+          "accepted_lines": 167
+        }
+      }
+    },
+    "f815090ad36c7b4f": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "555d6014-289f-4bb4-bb62-e72b92c5699e",
+        "model": "claude-opus-4-6"
+      },
+      "human_author": "nongjiawu",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 378,
+      "overriden_lines": 0,
+      "per_file_stats": {
+        "src/screenshot/scenes.rs": {
+          "accepted_lines": 26
+        },
+        "src/app/mod.rs": {
+          "accepted_lines": 25
+        },
+        "src/config/toml.rs": {
+          "accepted_lines": 40
+        },
+        "src/config/mod.rs": {
+          "accepted_lines": 14
+        },
+        "src/window/tab.rs": {
+          "accepted_lines": 83
+        },
+        "src/tools/tutorial/player.rs": {
+          "accepted_lines": 14
+        },
+        "src/renderer/gpu_text.rs": {
+          "accepted_lines": 1
+        },
+        "src/renderer/mod.rs": {
+          "accepted_lines": 5
+        },
+        "src/blocks_ui/draw.rs": {
+          "accepted_lines": 12
+        },
+        "src/window/manager.rs": {
+          "accepted_lines": 14
+        },
+        "src/tools/tutorial/view.rs": {
+          "accepted_lines": 138
+        },
+        "src/blocks_ui/mod.rs": {
+          "accepted_lines": 2
+        },
+        "src/app/lifecycle.rs": {
+          "accepted_lines": 4
+        }
+      }
+    }
+  }
+}
