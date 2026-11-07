@@ -921,6 +921,14 @@ fn window_tick(app: &mut App, event_loop: &ActiveEventLoop, wake_at: &mut std::t
     app.win.advisor.poll();
     let advisor_changed = advisor_busy && !app.win.advisor.is_loading();
 
+    // Input the shell refused to read was dropped at the pty high-water mark
+    // (Ctrl+S flow control, a hung program): say so once per episode.
+    if let Some(msg) = app.win.wm.take_write_errors() {
+        log::warn!("{msg}");
+        app.win.blocks_ui.show_toast(msg);
+        app.win.needs_render = true;
+    }
+
     // Process PTY output from all panes
     let t_pty = std::time::Instant::now();
     let pty_changed = app.win.wm.process_all_output();

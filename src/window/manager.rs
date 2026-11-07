@@ -436,6 +436,20 @@ impl WindowManager {
         }
     }
 
+    /// Consume "input was dropped" flags from every pane (one toast, first
+    /// wins); set when a pane's shell stopped reading input and writes had to
+    /// be dropped at the pty's high-water mark.
+    pub fn take_write_errors(&mut self) -> Option<String> {
+        for tab in &mut self.tabs {
+            for pane in tab.panes_mut() {
+                if let Some(msg) = pane.pty.take_write_error() {
+                    return Some(msg);
+                }
+            }
+        }
+        None
+    }
+
     pub fn tab_bar_info(&self) -> Vec<(&str, bool)> {
         self.tabs.iter().enumerate().map(|(i, tab)| {
             (tab.display_title(), i == self.active_tab)

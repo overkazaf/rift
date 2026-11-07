@@ -171,6 +171,15 @@ impl PtyKind {
         }
     }
 
+    /// Why input was dropped recently, if it was (local panes only - SSH
+    /// input is queued on the connection thread and never dropped this way).
+    pub fn take_write_error(&self) -> Option<String> {
+        match self {
+            PtyKind::Local(p) => p.take_write_error(),
+            PtyKind::Ssh(_) | PtyKind::Inert => None,
+        }
+    }
+
     pub fn resize(&self, cols: u16, rows: u16) {
         match self {
             PtyKind::Local(p) => p.resize(cols, rows, 0, 0),
