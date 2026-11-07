@@ -487,9 +487,13 @@ impl Renderer {
         let n = buffer.len();
 
         let bg = pack(self.theme.bg.0, self.theme.bg.1, self.theme.bg.2);
-        let tab_bar_h = content_area.y;
+        // The pane area starts below the tab bar plus the window padding.
+        let tab_bar_h = (self.font.cell_height + 16).min(content_area.y);
 
+        // Text rects (divider inset applied) and the raw split slots they sit
+        // in: dimming and divider tints cover the whole slot.
         let layouts = wm.pane_layouts(content_area);
+        let slots = wm.active_tab().layouts(content_area);
         let active_tab = wm.active_tab();
         let tabs = wm.tab_bar_info();
 
@@ -585,7 +589,7 @@ impl Renderer {
 
         #[cfg(feature = "gpu")]
         if gpu_on {
-            self.gpu_frame_tail(&layouts, wm, split_ui.hover_pane);
+            self.gpu_frame_tail(&layouts, &slots, wm, split_ui.hover_pane);
             if self.gpu.as_mut().map_or(false, |g| g.take_stale()) {
                 // Atlas pages were recycled (or full) mid-frame: rows cached
                 // earlier may point at replaced glyphs. Rebuild everything on
@@ -600,9 +604,9 @@ impl Renderer {
         if layouts.len() > 1 {
             let borders = active_tab.split_borders(content_area);
             if !gpu_on {
-                self.dim_unfocused_panes(&layouts, buffer, w, h, split_ui.hover_pane);
+                self.dim_unfocused_panes(&slots, buffer, w, h, split_ui.hover_pane);
             }
-            self.render_pane_borders(&layouts, &borders, buffer, w, h, &split_ui);
+            self.render_pane_borders(&slots, &borders, buffer, w, h, &split_ui);
         } else if split_ui.zoomed {
             if let Some((_, rect, _)) = layouts.first() {
                 self.draw_zoom_badge(buffer, w, h, *rect);
@@ -1538,7 +1542,8 @@ impl Renderer {
         self.draw_char_seq(buffer, buf_width, buf_height, label, x + 6, y + 2, self.theme.bg);
     }
 
-    /// Render a snapshot grid (used by TimeWarp playback).
+    /// Render a snapshot grid (used by TimeWarp playback) with its top-left
+    /// cell at (`offset_x`, `offset_y`) (the padded content area origin).
     pub fn render_snapshot(
         &mut self,
         grid: &[Vec<crate::terminal::Cell>],
@@ -1547,7 +1552,7 @@ impl Renderer {
         buffer: &mut [u32],
         buf_width: usize,
         buf_height: usize,
-        offset_y: usize,
+        (offset_x, offset_y): (usize, usize),
     ) {
         let cw = self.font.cell_width;
         let ch = self.font.cell_height;
@@ -1556,7 +1561,7 @@ impl Renderer {
         for row in 0..rows {
             let cols = grid[row].len();
             for col in 0..cols {
-                let x0 = col * cw;
+                let x0 = offset_x + col * cw;
                 let y0 = offset_y + row * ch;
                 if x0 + cw > buf_width || y0 + ch > buf_height { continue; }
 

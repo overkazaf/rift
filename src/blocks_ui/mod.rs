@@ -130,9 +130,11 @@ fn hit_test(app: &App) -> Option<Hit> {
     }
     let (px, py) = (app.win.cursor_x, app.win.cursor_y);
     let area = app.content_area();
-    let tab = app.win.wm.active_tab().pane_at(area, px, py)?;
+    let tab = app.pane_at_point(px, py)?;
     let rect = app.win.wm.pane_layouts(area).into_iter().find(|(i, _, _)| *i == tab).map(|(_, r, _)| r)?;
-    if px < rect.x || px >= rect.x + rect.width {
+    // The gutter bar may sit in the gap left of the text (see draw::gutter_room).
+    let room = draw::gutter_room(app.win.wm.pane_inset, rect.x <= area.x);
+    if px + room < rect.x || px >= rect.x + rect.width || py < rect.y {
         return None;
     }
     let pane = app.win.wm.active_tab().pane(tab)?;

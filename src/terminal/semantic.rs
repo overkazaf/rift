@@ -245,6 +245,11 @@ impl Terminal {
             b'A' => {
                 self.push_mark(MarkKind::PromptStart, None);
                 self.blocks.on_prompt_start(line);
+                // The shell owns the tty again, so the previous command's
+                // mouse-tracking mode - if it never got reset because the
+                // program was killed - must not leak click reports into the
+                // prompt (bracketed paste stays: zsh sets that itself).
+                self.stale_mouse_off();
             }
             b'B' => {
                 self.push_mark(MarkKind::CommandStart, None);

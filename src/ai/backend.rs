@@ -103,7 +103,6 @@ fn call(config: &LlmConfig, messages: &[Message], feature: Feature, structured: 
 /// Request URL and JSON body. Every string goes through [`quote`] (RFC 8259
 /// escaping of all control characters) after ANSI/secret scrubbing.
 fn build_body(config: &LlmConfig, messages: &[Message], structured: bool) -> (String, String) {
-    let base = config.api_url.trim_end_matches('/');
     let msgs = messages_to_json(messages);
     if config.provider == "ollama" {
         // `format:"json"` constrains the output to valid JSON; `num_ctx` keeps
@@ -111,7 +110,7 @@ fn build_body(config: &LlmConfig, messages: &[Message], structured: bool) -> (St
         let format = if structured { r#""format":"json","# } else { "" };
         let temp = if structured { r#","temperature":0.2"# } else { "" };
         (
-            format!("{base}/api/chat"),
+            config.chat_url(),
             format!(
                 r#"{{"model":{},"messages":[{}],"stream":false,{format}"options":{{"num_ctx":{}{temp}}}}}"#,
                 quote(&config.model),
@@ -122,7 +121,7 @@ fn build_body(config: &LlmConfig, messages: &[Message], structured: bool) -> (St
     } else {
         let temp = if structured { "0.2" } else { "0.7" };
         (
-            format!("{base}/v1/chat/completions"),
+            config.chat_url(),
             format!(r#"{{"model":{},"messages":[{}],"temperature":{temp}}}"#, quote(&config.model), msgs),
         )
     }
@@ -241,6 +240,21 @@ mod tests {
             assert!(c.starts_with("ared") && c.contains("中😀"), "{c}");
             assert!(body.chars().all(|ch| (ch as u32) >= 0x20 && ch != '\u{2028}'));
         }
+    }
+
+    #[test]
+    fn glm_urls_use_the_v4_path_but_stay_openai_shaped() {
+        let msgs = vec![Message { role: "user", content: "hi".into() }];
+        let mut c = cfg("glm");
+        c.api_url = "https://open.bigmodel.cn".into();
+        let (url, body) = build_body(&c, &msgs, false);
+        assert_eq!(url, "https://open.bigmodel.cn/api/paas/v4/chat/completions");
+        let j = Json::parse(&body).unwrap();
+        assert!(j.get("model").is_some() && j.get("options").is_none(), "OpenAI schema, no Ollama fields");
+        // A base that already carries the version segment keeps it.
+        c.api_url = "https://api.z.ai/api/paas/v4".into();
+        let (url, _) = build_body(&c, &msgs, false);
+        assert_eq!(url, "https://api.z.ai/api/paas/v4/chat/completions");
     }
 
     #[test]

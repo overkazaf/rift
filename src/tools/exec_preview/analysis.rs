@@ -94,6 +94,10 @@ pub fn git(cwd: Option<&Path>, args: &[&str], budget: &Budget) -> Option<String>
     }
     let mut cmd = Command::new("git");
     cmd.arg("--no-optional-locks").args(args).stdin(Stdio::null()).stderr(Stdio::null());
+    // git prompts for credentials on /dev/tty (not stdin), so the null stdin
+    // above is not enough: without this a private-repo query would hang the
+    // worker thread forever instead of failing fast (same as review::git).
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
     if let Some(d) = cwd {
         cmd.current_dir(d);
     }

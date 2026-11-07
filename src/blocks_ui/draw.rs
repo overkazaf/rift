@@ -14,6 +14,15 @@ use crate::window::PaneRect;
 const FAIL: Rgb = (230, 70, 70);
 const GUTTER_W: usize = 3;
 
+/// How far left of the pane's text the gutter bar starts: centred in the
+/// free gap on that side (the window padding, about twice the divider
+/// `inset`, for panes on the left edge; the inset otherwise), or 0 (bar over
+/// column 0) when there is no room.
+pub fn gutter_room(inset: usize, left_edge: bool) -> usize {
+    let gap = if left_edge { 2 * inset } else { inset };
+    if gap >= GUTTER_W + 2 { gap - (gap - GUTTER_W) / 2 } else { 0 }
+}
+
 /// Per-span facts gathered before painting (so the wm borrow ends before we
 /// need `&mut` access to the font).
 struct SpanPaint {
@@ -152,10 +161,13 @@ pub fn draw(
     let chip_bg_px = pack_rgb(chip_bg);
     let dim_text: Rgb = (140, 144, 160);
 
+    // With window padding / divider insets the gutter bar sits in the gap
+    // left of the text instead of over column 0.
     for plan in &plans {
         let r = plan.rect;
         let x_end = (r.x + r.width).min(w);
         let y_max = (r.y + r.height).min(h);
+        let gx = r.x.saturating_sub(gutter_room(wm.pane_inset, r.x <= content_area.x));
         for sp in &plan.spans {
             let y0 = r.y + sp.first * ch;
             let y1 = (r.y + (sp.last + 1) * ch).min(y_max);
@@ -192,7 +204,7 @@ pub fn draw(
                 }
                 let is_cmd = sp.cmd_last.map_or(false, |c| row <= c);
                 let px = pack_rgb(if is_cmd { bar_hi } else { bar_lo });
-                fill(buffer, w, r.x, (r.x + bw).min(x_end), ry0, ry1, px);
+                fill(buffer, w, gx, (gx + bw).min(x_end), ry0, ry1, px);
             }
         }
     }

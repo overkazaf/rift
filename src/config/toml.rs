@@ -15,6 +15,10 @@ pub fn set_config_path(p: PathBuf) {
 pub fn clamp_font_size(v: f32) -> f32 {
     if v.is_finite() { v.clamp(super::FONT_SIZE_RANGE.0, super::FONT_SIZE_RANGE.1) } else { Config::default().font_size }
 }
+pub fn clamp_padding(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(super::PADDING_RANGE.0, super::PADDING_RANGE.1) } else { 0.0 }
+}
+
 pub fn clamp_opacity(v: f32) -> f32 {
     if v.is_finite() { v.clamp(super::OPACITY_RANGE.0, super::OPACITY_RANGE.1) } else { Config::default().opacity }
 }
@@ -126,6 +130,10 @@ fn managed_edits(config: &Config, base: Option<&Config>) -> Vec<Edit> {
     let op = clamp_opacity(config.opacity);
     push("general", "opacity", (op - b.opacity).abs() >= 0.005, fmt_f(op, 2));
     push("general", "theme", config.theme_name != b.theme_name, quote(&config.theme_name));
+    let (px, py) = (clamp_padding(config.window_padding_x), clamp_padding(config.window_padding_y));
+    push("general", "window_padding_x", (px - b.window_padding_x).abs() >= 0.05, fmt_f(px, 1));
+    push("general", "window_padding_y", (py - b.window_padding_y).abs() >= 0.05, fmt_f(py, 1));
+    push("general", "window_padding_balance", config.window_padding_balance != b.window_padding_balance, config.window_padding_balance.to_string());
     if let Some(f) = &config.font_family {
         push("general", "font_family", config.font_family != b.font_family, quote(f));
     }
@@ -376,6 +384,15 @@ fn parse_toml_config(content: &str) -> Config {
     }
     if let Some(v) = get_float(&map, "general", "opacity") {
         config.opacity = clamp_opacity(v);
+    }
+    if let Some(v) = get_float(&map, "general", "window_padding_x") {
+        config.window_padding_x = clamp_padding(v);
+    }
+    if let Some(v) = get_float(&map, "general", "window_padding_y") {
+        config.window_padding_y = clamp_padding(v);
+    }
+    if let Some(v) = get_int(&map, "general", "window_padding_balance") {
+        config.window_padding_balance = v != 0;
     }
     if let Some(v) = get_str(&map, "general", "font_family") {
         config.font_family = Some(v);
@@ -806,6 +823,29 @@ mod tests {
         assert_eq!(c.theme_name, "nord");
         let c = parse_toml_config("[general]\ntheme = \"rift-neon\"\n");
         assert_eq!(c.theme.name, "rift-neon");
+    }
+
+    #[test]
+    fn window_padding_parses_clamps_and_round_trips() {
+        let d = parse_toml_config("");
+        assert_eq!((d.window_padding_x, d.window_padding_y, d.window_padding_balance), (10.0, 6.0, false));
+        let c = parse_toml_config("[general]\nwindow_padding_x = 24\nwindow_padding_y = 7.5\nwindow_padding_balance = true\n");
+        assert_eq!((c.window_padding_x, c.window_padding_y, c.window_padding_balance), (24.0, 7.5, true));
+        let c = parse_toml_config("[general]\nwindow_padding_x = -3\nwindow_padding_y = 9999\n");
+        assert_eq!((c.window_padding_x, c.window_padding_y), (0.0, 200.0));
+        // Unchanged padding is not written into an existing file...
+        assert!(compute_saved(Some(SAMPLE), &parse_toml_config(SAMPLE)).is_none());
+        // ...a changed one is, and reads back the same.
+        let mut c = parse_toml_config(SAMPLE);
+        c.window_padding_x = 0.0;
+        c.window_padding_balance = true;
+        let out = compute_saved(Some(SAMPLE), &c).unwrap();
+        assert!(out.contains("window_padding_x = 0.0") && out.contains("window_padding_balance = true"), "{out}");
+        assert!(!out.contains("window_padding_y"), "{out}");
+        let back = parse_toml_config(&out);
+        assert_eq!((back.window_padding_x, back.window_padding_y, back.window_padding_balance), (0.0, 6.0, true));
+        let full = parse_toml_config(&config_to_toml(&c));
+        assert_eq!((full.window_padding_x, full.window_padding_balance), (0.0, true));
     }
 
     const SAMPLE: &str = "# my rift config\n# keep this comment\n[general]\nfont_size = 17.5 # big\ntheme = \"nord\"\n\n[custom]\nfoo = 1\n\n[llm]\nprovider = \"openai\"\nmodel = \"deepseek-chat\"\napi_url = \"https://api.deepseek.com\"\napi_key = \"sk-secret-in-file\"\n";

@@ -107,6 +107,14 @@ fn main() {
 
     env_logger::init();
 
+    // Defensive headroom: every pane holds several fds (PTY master, reader and
+    // writer dups), and leaked readers used to exhaust the macOS soft limit of
+    // 256 until openpty failed and a new tab/split panicked (see pty.rs). The
+    // reader now exits promptly, but claiming the hard limit is free insurance
+    // against the same class of failure.
+    #[cfg(unix)]
+    raise_nofile_limit();
+
     let config = config::toml::load_config();
     config::set_osc52_policy(config.osc52);
     log::info!("Theme: {}", config.theme_name);
@@ -182,4 +190,40 @@ fn print_help() {
     println!("  --features gpu       Enable wgpu GPU rendering");
     println!("  --features webview   Enable embedded browser");
     println!("  --features plugins   Enable WASM plugin system");
+}
+
+/// Raise the soft `RLIMIT_NOFILE` to the hard limit (unix only).
+///
+/// Every pane owns several descriptors (PTY master, reader dup, writer dup),
+/// so a terminal that has been open a while lives much closer to the fd
+/// ceiling than a typical GUI app. macOS defaults to a soft limit of 256:
+/// once reached, `openpty`/`spawn_command` fail and `Pty::spawn_with_env`
+/// panics - the "crashes after using it a while" class of bug. This is only
+/// headroom (the real fix is the reader-thread shutdown in pty.rs), but it is
+/// free: the hard limit is typically thousands, and raising the soft limit up
+/// to it needs no privileges.
+#[cfg(unix)]
+fn raise_nofile_limit() {
+    let fmt = |v: libc::rlim_t| if v == libc::RLIM_INFINITY { "unlimited".to_string() } else { v.to_string() };
+    // SAFETY: getrlimit/setrlimit only read/write this process's own resource
+    // limits; `lim` is a plain stack struct of exactly the layout libc expects,
+    // and both calls cannot touch memory beyond it.
+    unsafe {
+        let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) != 0 {
+            log::warn!("getrlimit(RLIMIT_NOFILE) failed: {}", std::io::Error::last_os_error());
+            return;
+        }
+        if lim.rlim_cur >= lim.rlim_max {
+            log::info!("RLIMIT_NOFILE already at the hard limit ({})", fmt(lim.rlim_cur));
+            return;
+        }
+        let old = lim.rlim_cur;
+        lim.rlim_cur = lim.rlim_max;
+        if libc::setrlimit(libc::RLIMIT_NOFILE, &lim) == 0 {
+            log::info!("RLIMIT_NOFILE soft limit: {} -> {}", fmt(old), fmt(lim.rlim_cur));
+        } else {
+            log::warn!("setrlimit(RLIMIT_NOFILE -> {}) failed: {}", fmt(lim.rlim_max), std::io::Error::last_os_error());
+        }
+    }
 }

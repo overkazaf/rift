@@ -7,11 +7,20 @@
 //! correct flow control for `yes` / `cat big.log`. Memory is therefore capped at
 //! roughly `CHANNEL_CHUNKS * READ_CHUNK` (4 MB) per pane regardless of UI stalls.
 //!
+//! The reader polls the master fd with a short timeout (`READER_POLL_MS`)
+//! instead of blocking in `read()`, so it can check the shutdown flag set by
+//! `Drop` and exit even when *no EOF can arrive*: background jobs (`cmd &`,
+//! daemons) keep the slave tty open after the shell is gone, and a reader
+//! parked on a blocking read used to leak one thread + fd set per closed pane
+//! until `openpty` hit EMFILE and opening the next tab/split panicked.
+//!
 //! Lifecycle: a reaper thread owns the `Child` and `wait()`s on it, so exited
 //! shells never linger as zombies; dropping the [`Pty`] sends SIGHUP to the
 //! shell's process group and escalates to SIGKILL if it ignores it.
 
+use std::fs::File;
 use std::io::{Read, Write};
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
@@ -29,6 +38,11 @@ const KILL_GRACE: Duration = Duration::from_secs(2);
 /// Delay between the child exiting and the exit being published, so the reader
 /// thread can deliver the last output first ("[process exited]" comes after it).
 const EXIT_PUBLISH_DELAY: Duration = Duration::from_millis(120);
+/// How often the reader thread wakes from `poll()` to check the shutdown flag,
+/// i.e. the worst-case delay between closing a pane and its reader thread (and
+/// its master-fd dup) being gone - even when no EOF can ever arrive because an
+/// orphan process still holds the slave tty open.
+const READER_POLL_MS: i32 = 250;
 
 /// Called from background threads when new data / state is available.
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -49,8 +63,16 @@ pub struct Pty {
     /// True while a wake-up for pending data is already in flight; keeps the
     /// reader from posting one event-loop event per chunk during floods.
     wake_pending: Arc<AtomicBool>,
+    /// Set by `Drop`: tells the reader thread to stop polling and exit even
+    /// though no EOF can arrive (orphan processes still hold the slave open).
+    shutdown: Arc<AtomicBool>,
     pid: Option<u32>,
     state: Arc<ChildState>,
+    /// The reader thread's handle. Production code never joins it - dropping
+    /// the `Pty` detaches, and the thread exits itself via `shutdown` - but
+    /// the leak-regression test below polls `is_finished()` on it.
+    #[allow(dead_code)]
+    reader_thread: Option<thread::JoinHandle<()>>,
 }
 
 impl Pty {
@@ -89,38 +111,88 @@ impl Pty {
         let pid = child.process_id();
         drop(pair.slave);
 
-        let mut reader = pair.master.try_clone_reader().map_err(|e| format!("clone reader: {e}"))?;
+        // The reader needs a raw fd it owns for its whole life: `try_clone_reader`
+        // hides its fd behind `dyn Read` (no `AsRawFd` through the trait object),
+        // and polling the master's fd number instead would dangle once `Drop`
+        // closes the master - the number could be recycled while we still poll
+        // it. So dup the master fd ourselves: the dup shares the PTY's open file
+        // description, so reads behave exactly like `try_clone_reader`'s, and
+        // the number stays valid until this thread exits and releases it.
+        let master_fd = pair.master.as_raw_fd().ok_or("master pty has no raw fd")?;
+        // SAFETY: master_fd is live (owned by pair.master, which outlives the
+        // reader); dup only clones a descriptor-table entry and cannot disturb
+        // the PTY. A failure (e.g. EMFILE) is surfaced, not ignored.
+        let reader_fd = unsafe { libc::dup(master_fd) };
+        if reader_fd < 0 {
+            return Err(format!("dup master fd: {}", std::io::Error::last_os_error()));
+        }
+        let mut reader = unsafe { File::from_raw_fd(reader_fd) };
         let writer = pair.master.take_writer().map_err(|e| format!("take writer: {e}"))?;
 
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(CHANNEL_CHUNKS);
         let wake_pending = Arc::new(AtomicBool::new(false));
-        {
-            let wake_pending = wake_pending.clone();
-            let waker = waker.clone();
-            thread::Builder::new()
-                .name("pty-reader".into())
-                .spawn(move || {
-                    let mut buf = vec![0u8; READ_CHUNK];
-                    loop {
-                        match reader.read(&mut buf) {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
-                                // Blocks while the channel is full (backpressure).
-                                if tx.send(buf[..n].to_vec()).is_err() {
-                                    return;
-                                }
-                                if !wake_pending.swap(true, Ordering::AcqRel) {
-                                    waker();
-                                }
+        let shutdown = Arc::new(AtomicBool::new(false));
+        // Clones for the reader thread: the originals stay with the reaper
+        // thread below and the `Pty` struct.
+        let (reader_wake, reader_shutdown) = (wake_pending.clone(), shutdown.clone());
+        let reader_waker = waker.clone();
+        let reader_thread = thread::Builder::new()
+            .name("pty-reader".into())
+            .spawn(move || {
+                let waker = reader_waker;
+                let wake_pending = reader_wake;
+                let shutdown = reader_shutdown;
+                // Fixed fd number for poll(): the File is owned by this thread,
+                // so the number cannot be recycled while we are using it.
+                let fd = reader.as_raw_fd();
+                let mut buf = vec![0u8; READ_CHUNK];
+                loop {
+                    // Exit even when no EOF can ever arrive: background jobs
+                    // (`cmd &`) keep the slave tty open after the pane is gone.
+                    if shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let mut fds = [libc::pollfd { fd, events: libc::POLLIN, revents: 0 }];
+                    // SAFETY: `fds` is a valid one-element pollfd array for the
+                    // duration of the call; the timeout bounds the wait so the
+                    // shutdown flag is honoured promptly.
+                    match unsafe { libc::poll(fds.as_mut_ptr(), 1, READER_POLL_MS) } {
+                        -1 => {
+                            // Signals (SIGWINCH on resize, ...) interrupt poll; retry.
+                            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                                break;
+                            }
+                            continue;
+                        }
+                        0 => continue, // timed out; loop top re-checks `shutdown`
+                        _ => {}
+                    }
+                    if (fds[0].revents & libc::POLLNVAL) != 0 {
+                        break; // our own fd went bad; reading it would just spin
+                    }
+                    // POLLHUP/POLLERR still ask for a final read: drain whatever
+                    // is buffered before the EIO / EOF below ends the thread.
+                    if (fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) == 0 {
+                        continue;
+                    }
+                    match reader.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            // Blocks while the channel is full (backpressure).
+                            if tx.send(buf[..n].to_vec()).is_err() {
+                                return;
+                            }
+                            if !wake_pending.swap(true, Ordering::AcqRel) {
+                                waker();
                             }
                         }
                     }
-                    // EOF: let the UI notice the channel disconnect.
-                    drop(tx);
-                    waker();
-                })
-                .map_err(|e| format!("reader thread: {e}"))?;
-        }
+                }
+                // EOF or shutdown: let the UI notice the channel disconnect.
+                drop(tx);
+                waker();
+            })
+            .map_err(|e| format!("reader thread: {e}"))?;
 
         let state = Arc::new(ChildState { code: AtomicI64::new(RUNNING), reaped: AtomicBool::new(false) });
         {
@@ -140,7 +212,7 @@ impl Pty {
                 .map_err(|e| format!("reaper thread: {e}"))?;
         }
 
-        Ok(Self { writer, master: pair.master, rx, wake_pending, pid, state })
+        Ok(Self { writer, master: pair.master, rx, wake_pending, shutdown, pid, state, reader_thread: Some(reader_thread) })
     }
 
     #[allow(dead_code)]
@@ -224,5 +296,74 @@ impl Pty {
 impl Drop for Pty {
     fn drop(&mut self) {
         self.hangup();
+        // Arm the reader's exit *last*, after hangup(), but before the struct's
+        // fields (and so the master fd) are torn down: the thread may be parked
+        // in poll/read with no EOF possible - an orphan (`cmd &`) still holds
+        // the slave tty - and must not leak its thread and fd forever. It
+        // notices within `READER_POLL_MS` and releases its dup of the master.
+        self.shutdown.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// Regression: closing a pane while an orphan process (`cmd &`) still holds
+    /// the slave tty open must not leak the reader thread. This is exactly the
+    /// case where the master can never reach EOF on its own, so before the
+    /// shutdown flag existed the thread stayed parked in `read()` forever -
+    /// one leaked thread + fd set per closed pane until `openpty` hit EMFILE.
+    #[test]
+    fn reader_thread_exits_after_drop_while_orphan_holds_slave() {
+        let shell = ["/bin/sh", "/bin/bash", "/bin/zsh"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists());
+        let Some(shell) = shell else {
+            println!("skipping: no POSIX shell found");
+            return;
+        };
+        // `trap "" HUP` makes the shell and its background child ignore the
+        // SIGHUP that `Drop` (hangup) sends to the shell's process group, so
+        // the slave stays open for the whole assertion window: the reader has
+        // no EOF way out and must exit via the shutdown flag.
+        let mut cmd = CommandBuilder::new(shell);
+        cmd.arg("-c");
+        cmd.arg("trap \"\" HUP; sleep 10 & echo reader-orphan-ready; wait");
+        let mut pty = Pty::spawn_cmd(80, 24, cmd, Arc::new(|| {})).expect("spawn shell");
+        let done = pty.reader_thread.take().expect("reader thread handle");
+
+        // Wait until the shell has forked the orphan (it echoes right after),
+        // so the drop below cannot race the background job into existence.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let orphan_ready = loop {
+            match pty.try_read() {
+                Some(chunk) if String::from_utf8_lossy(&chunk).contains("reader-orphan-ready") => break true,
+                Some(_) => {}
+                None => {
+                    if Instant::now() >= deadline {
+                        break false;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
+        assert!(orphan_ready, "shell never started the background slave holder");
+
+        // The fix: within ~READER_POLL_MS of the drop the reader must be gone
+        // even though the orphan keeps the tty open (no EOF). 1.5 s is far
+        // above that poll period but still below hangup()'s 2 s SIGKILL
+        // backstop, which would close the slave and could mask a missing
+        // shutdown flag as an ordinary EOF.
+        drop(pty);
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while !done.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            done.is_finished(),
+            "reader thread leaked: still parked 1.5 s after the pane was dropped while an orphan held the slave tty open"
+        );
     }
 }

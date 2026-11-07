@@ -3,7 +3,7 @@
 //! title stack, OSC 8 hyperlinks, OSC 9/777 notifications, OSC 4/10/11/12/104
 //! colour queries and overrides, DECRQM, DECSTR, mouse mode tracking.
 
-use super::{Attrs, Cell, Charset, Color, MouseMode, Terminal};
+use super::{Attrs, Cell, Charset, Color, MouseEncoding, MouseMode, Terminal};
 use std::time::{Duration, Instant};
 
 /// Safety timeout for synchronized output (mode 2026): rendering resumes even
@@ -108,6 +108,22 @@ impl Terminal {
         } else {
             MouseMode::None
         };
+    }
+
+    /// Drop mouse-tracking state a program left behind. A TUI killed without
+    /// cleanup (Ctrl+C, crash) never emits its `?1000l` reset, and the stale
+    /// mode would keep turning every click into an `ESC[<..M` report written
+    /// to whatever reads the tty next - visibly `0;15;19M` at a shell prompt.
+    /// Call when the shell redraws a prompt (OSC 133 A) or the pane's process
+    /// exits: no mouse-reporting program can be in front in either case.
+    pub fn stale_mouse_off(&mut self) {
+        if self.mouse_mode != MouseMode::None || self.mouse_encoding != MouseEncoding::Default {
+            log::debug!("clearing stale mouse tracking state");
+            self.set_mouse_flag(1000, false);
+            self.set_mouse_flag(1002, false);
+            self.set_mouse_flag(1003, false);
+            self.mouse_encoding = MouseEncoding::Default;
+        }
     }
 
     // ── Kitty keyboard protocol state ──

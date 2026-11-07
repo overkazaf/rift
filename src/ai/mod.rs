@@ -36,6 +36,20 @@ impl Default for LlmConfig {
 }
 
 impl LlmConfig {
+    /// Chat-completions endpoint for this config. OpenAI-compatible hosts take
+    /// `/v1/chat/completions`; Ollama `/api/chat`; Zhipu GLM serves the
+    /// OpenAI schema under `/v4` (`…/api/paas/v4`, `…/api/coding/paas/v4`),
+    /// so a base that already carries the version segment is kept as-is.
+    pub fn chat_url(&self) -> String {
+        let base = self.api_url.trim_end_matches('/');
+        match self.provider.as_str() {
+            "ollama" => format!("{base}/api/chat"),
+            "glm" if base.ends_with("/v4") => format!("{base}/chat/completions"),
+            "glm" => format!("{base}/api/paas/v4/chat/completions"),
+            _ => format!("{base}/v1/chat/completions"),
+        }
+    }
+
     /// Fill in the API key from the environment (config file wins).
     ///
     /// This only supplies the credential for an endpoint the user already
@@ -45,7 +59,9 @@ impl LlmConfig {
     pub fn resolve_api_key(&mut self) {
         if self.api_key.is_some() || !self.enabled { return; }
 
-        let env_keys: &[&str] = if self.api_url.contains("deepseek") {
+        let env_keys: &[&str] = if self.provider == "glm" || self.api_url.contains("bigmodel") || self.api_url.contains("z.ai") {
+            &["ZHIPUAI_API_KEY", "GLM_API_KEY"]
+        } else if self.api_url.contains("deepseek") {
             &["DEEPSEEK_API_KEY", "OPENAI_API_KEY"]
         } else if self.api_url.contains("anthropic") {
             &["ANTHROPIC_API_KEY"]

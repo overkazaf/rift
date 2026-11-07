@@ -57,7 +57,7 @@ Rift intercepts dangerous commands such as `rm -rf` on important paths, `curl �
 
 ### Splits, tabs and sessions
 
-Recursive splits with geometric focus, zoom, equalize, swap and drag-resize. You can rename and reorder tabs. Session restore brings back your tabs, split layouts and working directories.
+Recursive splits with geometric focus, zoom, equalize, swap and drag-resize. You can rename and reorder tabs. Session restore brings back your windows, tabs, split layouts and working directories on every launch (opt out with `restore_session = false`). Closing a tab asks first, so a mis-click on the ✕ never loses your panes.
 
 <img src="docs/screenshots/splits.png" alt="Four split panes across two tabs" width="800">
 
@@ -165,7 +165,7 @@ check_updates = true   # quiet check at startup, at most once a day
 
 ## AI setup
 
-Config lives at `~/.config/rift/config.toml` (or the file given with `--config PATH`). AI stays off until you configure an `[llm]` section or answer the one-time consent prompt. If `api_key` is omitted from `[llm]`, Rift reads `$DEEPSEEK_API_KEY` or `$OPENAI_API_KEY` from the environment. A key in the environment alone never turns cloud AI on: Rift asks first, and records your answer as `[ai] consent = "cloud" | "local" | "declined"`.
+Config lives at `~/.config/rift/config.toml` (or the file given with `--config PATH`). AI stays off until you configure an `[llm]` section or answer the one-time consent prompt. If `api_key` is omitted from `[llm]`, Rift reads the provider's key from the environment (`$DEEPSEEK_API_KEY`, `$OPENAI_API_KEY`, `$ZHIPUAI_API_KEY`…). A key in the environment alone never turns cloud AI on: Rift asks first, and records your answer as `[ai] consent = "cloud" | "local" | "declined"`.
 
 **DeepSeek** (or any OpenAI-compatible API):
 
@@ -184,6 +184,16 @@ api_url  = "https://api.deepseek.com"
 provider = "openai"
 model    = "gpt-4o-mini"
 api_url  = "https://api.openai.com"
+```
+
+**GLM (智谱):** OpenAI-compatible but served under `/v4`, so use `provider = "glm"` and just the host — Rift builds the `/api/paas/v4/chat/completions` path (coding-endpoint bases like `…/api/coding/paas/v4` work too).
+
+```toml
+[llm]
+provider = "glm"
+model    = "glm-4.6"
+api_url  = "https://open.bigmodel.cn"
+# api_key = "..."            # optional; falls back to $ZHIPUAI_API_KEY
 ```
 
 **Ollama** (fully local, no key):

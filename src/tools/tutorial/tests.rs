@@ -501,3 +501,41 @@ fn renders_every_demo_and_the_list() {
     let mut buf = vec![0u32; w * h];
     view::draw_picker(2, &TutorialUi::catalog(), &mut buf, w, h, &mut r.font, &theme);
 }
+
+#[test]
+fn stage_has_window_padding_and_the_layout_is_centred() {
+    let p = player("splits");
+    let w = p.world();
+    let pad = w.padding();
+    assert!(pad.x > 0 && pad.y > 0);
+    let (sw, sh) = w.stage_size();
+    let a = w.content_area();
+    // Text never touches the stage edge or the demo's tab bar.
+    assert_eq!(a.x, pad.x);
+    assert_eq!(a.y, w.tab_bar_h() + pad.y);
+    assert_eq!(sw - a.right(), pad.x);
+    assert_eq!(sh - a.bottom(), pad.y);
+
+    let tk = crate::ui::kit::Tokens::new(&crate::config::Theme::rift_neon(), 9, 18);
+    for (ww, wh) in [(1600, 1000), (2400, 1400), (1100, 760)] {
+        let l = view::PlayerLayout::compute(ww, wh, sw, sh, &tk);
+        // Frame centred horizontally; caption, header and transport share its column.
+        assert_eq!(l.frame.x, (ww - l.frame.w) / 2);
+        assert_eq!(l.caption.x, l.frame.x);
+        assert_eq!(l.caption.w, l.frame.w);
+        assert_eq!(l.header.x, l.frame.x);
+        assert_eq!(l.transport.w, l.frame.w);
+        // Top to bottom: header, frame (strip then stage), caption, transport.
+        assert!(l.header.bottom() < l.frame.y);
+        assert_eq!(l.strip.y, l.frame.y + 1);
+        assert_eq!(l.stage.y, l.strip.bottom());
+        assert!(l.frame.bottom() < l.caption.y && l.caption.bottom() < l.transport.y);
+        assert!(l.transport.bottom() <= wh);
+        // Vertically centred: equal space above and below (rounding aside).
+        let (top, bottom) = (l.header.y, wh - l.transport.bottom());
+        assert!(top.abs_diff(bottom) <= 1, "{ww}x{wh}: top {top} bottom {bottom}");
+    }
+    // A short window keeps margins and shrinks the stage, never the controls.
+    let l = view::PlayerLayout::compute(1100, 500, sw, sh, &tk);
+    assert!(l.header.y > 0 && l.transport.bottom() <= 500);
+}

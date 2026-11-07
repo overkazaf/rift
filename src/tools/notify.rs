@@ -45,18 +45,14 @@ impl Notifier {
                 message.replace('\\', "\\\\").replace('"', "\\\""),
                 title.replace('\\', "\\\\").replace('"', "\\\""),
             );
-            let _ = std::process::Command::new("osascript")
-                .arg("-e")
-                .arg(&script)
-                .spawn();
+            // Reaped on a detached thread: one zombie per notification would
+            // otherwise linger until exit.
+            let _ = crate::platform::spawn::spawn_reaped(std::process::Command::new("osascript").arg("-e").arg(&script));
         }
 
         #[cfg(target_os = "linux")]
         {
-            let _ = std::process::Command::new("notify-send")
-                .arg(title)
-                .arg(message)
-                .spawn();
+            let _ = crate::platform::spawn::spawn_reaped(std::process::Command::new("notify-send").arg(title).arg(message));
         }
     }
 }

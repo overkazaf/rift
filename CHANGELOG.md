@@ -2,6 +2,25 @@
 
 All notable changes to Rift are listed here.
 
+## 0.5.0 — 2026-11-07
+
+Session continuity and safer interactions: your windows come back when you relaunch, closing a tab asks first, and killed TUIs can no longer leak mouse reports into your prompt.
+
+### Session
+
+- **Session restore is on by default**: relaunching reopens the previous session's windows (with their positions and sizes), tabs, split layouts, working directories, focus and agent task queues. `restore_session = false` in `config.toml` starts fresh instead.
+
+### Terminal
+
+- Mouse tracking left behind by a program that was killed without cleanup (Ctrl+C out of a TUI) is now dropped when the shell draws its next prompt or the pane's process exits — clicks after that no longer leak `ESC[<..M` reports into the shell input (seen as `0;15;19M` at the prompt).
+
+### UI
+
+- The tab bar's ✕ and middle-click close now ask for confirmation (Cancel is the default), so a mis-click next to a tab no longer closes it.
+- Copying a selection with Cmd+C or right-click Copy shows a toast with the character count; drag-select still copies silently.
+- Release builds enable thin LTO for faster hot paths (glyph raster, cell draw, ANSI parse) with line-tables-only debug info for readable crash reports.
+- PTY readers exit promptly even when background jobs hold the tty open (no more leaked threads/fds after closing panes), the fd soft limit is raised to the hard limit at startup, fire-and-forget child processes are reaped (no zombies), SSH channels are bounded and connect with a timeout, and AI streams leash idle body reads to 60 s instead of parking a thread for the 15-minute global timeout.
+
 ## 0.4.0 — 2026-10-10
 
 Rift 0.4.0 turns the terminal into mission control for AI coding agents: see every agent across your tabs, answer their prompts from one dock, let a policy handle the routine ones, and run several agents on one task.

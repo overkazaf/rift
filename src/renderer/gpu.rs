@@ -166,6 +166,14 @@ struct GpuCore {
 
 impl GpuCore {
     fn new(device: wgpu::Device, queue: wgpu::Queue, target_format: wgpu::TextureFormat) -> Self {
+        // wgpu's default uncaptured-error handler panics, which would take the
+        // whole app down on a mid-session device error (GPU memory pressure,
+        // display reconfiguration, driver reset). Log instead: the surface
+        // path already recovers from Lost/Outdated (see `render_scene`), and
+        // the CPU renderer stays available as a restart-time fallback.
+        device.on_uncaptured_error(Arc::new(|err| {
+            log::error!("wgpu uncaptured error: {err}");
+        }));
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,

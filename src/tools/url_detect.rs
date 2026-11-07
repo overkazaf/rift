@@ -103,19 +103,19 @@ pub fn detect_urls(line: &str) -> Vec<(usize, usize, String)> {
 /// Open a URL using the system browser.
 pub fn open_url(url: &str) {
     log::info!("Opening URL: {}", url);
+    // Reaped on a detached thread: one zombie per clicked URL would otherwise
+    // linger until exit.
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg(url).spawn();
+        let _ = crate::platform::spawn::spawn_reaped(std::process::Command::new("open").arg(url));
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+        let _ = crate::platform::spawn::spawn_reaped(std::process::Command::new("xdg-open").arg(url));
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", url])
-            .spawn();
+        let _ = crate::platform::spawn::spawn_reaped(std::process::Command::new("cmd").args(["/C", "start", url]));
     }
 }
 

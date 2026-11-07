@@ -249,7 +249,7 @@ impl App {
             let s = win.inner_size();
             (s.width as usize, s.height as usize)
         });
-        let ca = self.content_area();
+        let ca = self.chrome_area_for(w, h);
         self.win.chat.dock_rect(w, h, ca.y, h.saturating_sub(ca.y + ca.height))
     }
 }

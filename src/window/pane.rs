@@ -348,6 +348,9 @@ impl Pane {
         if !more && self.exited.is_none() {
             if let Some(code) = self.pty.exit_status() {
                 self.exited = Some(code);
+                // The program died without a shell prompt redraw to clear any
+                // mouse tracking it left behind (`stale_mouse_off`).
+                self.terminal.stale_mouse_off();
                 let msg = format!("\r\n\x1b[0m\x1b[2m[process exited {code}] press Enter to close\x1b[0m\r\n");
                 self.feed(msg.as_bytes());
                 changed = true;

@@ -27,7 +27,7 @@ use crate::tools::hud::{Hud, HudData};
 use crate::window::tab::{PaneNode, SplitDir, Tab};
 use crate::window::{Pane, PaneRect, WindowManager};
 
-pub const NAMES: [&str; 23] = [
+pub const NAMES: [&str; 24] = [
     "hero",
     "blocks",
     "ai-chat",
@@ -50,6 +50,7 @@ pub const NAMES: [&str; 23] = [
     "workflow-queue",
     "autopilot",
     "tutorials",
+    "tutorials-picker",
     "selection",
 ];
 
@@ -86,7 +87,10 @@ pub fn spec(name: &str) -> Option<SceneSpec> {
         "workflow-wizard" => (18.0 / 24.0, |s| super::workflow::build_wizard(s)),
         "workflow-queue" => (18.0 / 24.0, |s| super::workflow::build_queue(s)),
         "autopilot" => (18.0 / 24.0, |s| super::autopilot::build(s)),
-        "tutorials" => (DENSE, tutorials),
+        // The demo stage is a real 84x20 terminal frame plus the player
+        // chrome: the mission-control size keeps all of it on screen.
+        "tutorials" => (18.0 / 24.0, tutorials),
+        "tutorials-picker" => (NORMAL, tutorials_picker),
         "selection" => (NORMAL, selection),
         _ => return None,
     };
@@ -131,6 +135,8 @@ pub struct Stage {
     pub clock: Option<Instant>,
     /// Help > Tutorials player: when set, it replaces the whole frame (as in the app).
     pub tutorial: Option<crate::tools::tutorial::player::Player>,
+    /// Help > Tutorials list open (selected row) over the panes.
+    pub tutorial_picker: Option<usize>,
     font_path: String,
     font_px: f32,
 }
@@ -163,6 +169,7 @@ impl Stage {
             workflow: None,
             clock: None,
             tutorial: None,
+            tutorial_picker: None,
             font_path: font_path.to_string(),
             font_px,
         }
@@ -199,8 +206,8 @@ impl Stage {
         crate::agents::ui::dock_rect_pref(self.w, self.h, self.tab_bar_h(), self.hud_h(), self.cell().0, self.dock_cols)
     }
 
-    /// Same rule as `App::content_area_for`.
-    pub fn content_area(&self) -> PaneRect {
+    /// Same rule as `App::chrome_area_for` (before padding).
+    pub fn chrome_area(&self) -> PaneRect {
         let avail = self.w - self.chat.dock_w(self.w);
         let dock = self.agents_dock().map_or(0, |r| r.w);
         let width = self.browser_layout().map_or(avail, |l| l.terminal_w.min(avail)).saturating_sub(dock);
@@ -208,11 +215,24 @@ impl Stage {
         PaneRect { x: dock, y: tbh, width, height: self.h.saturating_sub(tbh + self.hud_h()) }
     }
 
+    /// Default window padding at the screenshots' 2x density.
+    pub fn padding(&self) -> crate::window::Padding {
+        let c = crate::config::Config::default();
+        crate::window::Padding::from_logical(c.window_padding_x, c.window_padding_y, c.window_padding_balance, 2.0)
+    }
+
+    /// Same rule as `App::content_area_for`.
+    pub fn content_area(&self) -> PaneRect {
+        let (cw, ch) = self.cell();
+        self.padding().apply(self.chrome_area(), cw, ch)
+    }
+
     /// Size every pane for the current dock/HUD/browser configuration.
     /// Call before feeding content (terminals reflow poorly after output).
     pub fn layout(&mut self) {
         let (cw, ch) = self.cell();
         let area = self.content_area();
+        self.wm.pane_inset = self.padding().split_inset();
         self.wm.resize_to(cw, ch, area);
         self.renderer.invalidate_all();
     }
@@ -345,6 +365,11 @@ impl Stage {
         if self.agents_ui.policy_log.visible {
             let area = self.agents_dock().map(|d| crate::ui::kit::Rect::new(d.right(), 0, w.saturating_sub(d.right()), h));
             self.agents_ui.policy_log.render(&mut buf, w, h, &mut self.renderer.font, &self.renderer.theme, area);
+        }
+        if let Some(sel) = self.tutorial_picker {
+            crate::tools::tutorial::view::draw_picker(
+                sel, &crate::tools::tutorial::TutorialUi::catalog(), &mut buf, w, h, &mut self.renderer.font, &self.renderer.theme,
+            );
         }
         buf
     }
@@ -1100,8 +1125,10 @@ mod tests {
                 }
                 assert!(changed > 0, "hover must be visible (effect {effect:?})");
                 if let (Some(y0), Some(y1)) = (strong.iter().map(|p| p.1).min(), strong.iter().map(|p| p.1).max()) {
-                    // The gutter bar (left edge) and the toolbar (top row) are opaque; nothing else.
-                    let gutter = |x: usize| x < 8;
+                    // The gutter bar (in the left padding, or over column 0)
+                    // and the toolbar (top row) are opaque; nothing else.
+                    let text_x = s.content_area().x;
+                    let gutter = |x: usize| x < text_x.max(8);
                     let rest: Vec<_> = strong.iter().filter(|p| !gutter(p.0)).collect();
                     if let (Some(a), Some(b)) = (rest.iter().map(|p| p.1).min(), rest.iter().map(|p| p.1).max()) {
                         assert!(b - a <= ch + 2, "opaque pixels outside the toolbar row: rows {a}..{b} (sel {sel}, effect {effect:?}, y {y0}..{y1})");
@@ -1131,6 +1158,7 @@ mod tests {
         // The dock itself animates with wall-clock time; the panes must be identical.
         let area = tracked.content_area();
         assert!(area.x > 0 && area.x + area.width <= tracked.w, "{area:?}");
+        let chrome = tracked.chrome_area();
         let w = tracked.w;
         let bad = (area.y..area.y + area.height)
             .flat_map(|y| (area.x..area.x + area.width).map(move |x| (x, y)))
@@ -1138,12 +1166,25 @@ mod tests {
         assert!(bad.is_none(), "pane area differs between tracked and fresh renders at {bad:?}");
         // The dock strip belongs to the dock alone: no pane pixels left of the content area.
         let dock = tracked.agents_dock().expect("dock open");
-        assert_eq!(dock.w, area.x);
+        assert_eq!(dock.w, chrome.x);
+        assert_eq!(area.x, chrome.x + tracked.padding().x);
     }
 }
 
 /// Help > Tutorials: the "Splits & panes" demo playing, right after the
 /// split-down shortcut (key overlay, caption with key chips, transport bar).
+fn tutorials_picker(s: &mut Stage) {
+    s.window_title = "aurora \u{2014} rift".into();
+    std_tabs(s);
+    s.layout();
+    let p = aurora();
+    let mut sc = Script::new();
+    sc.run(&p, "git status -sb", GIT_STATUS, 0);
+    sc.prompt(&p);
+    s.feed(0, &sc);
+    s.tutorial_picker = Some(1);
+}
+
 fn tutorials(s: &mut Stage) {
     use crate::tools::tutorial::cast::{Kind, Mark};
     s.window_title = "Tutorials \u{2014} rift".into();

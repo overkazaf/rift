@@ -1,6 +1,6 @@
 [package]
 name = "rift"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 authors = ["overkazaf <jjccddeeajoh@gmail.com>"]
 description = "A cyberpunk terminal emulator with AI, SSH, time travel, and 32 built-in developer tools"
@@ -47,6 +47,14 @@ opt-level = 2
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# Thin LTO + one codegen unit: measurably faster hot loops (glyph rasterize,
+# cell draw, ANSI parse). Line tables stay in the binary so macOS crash
+# reports (.ips) have readable stacks when the app does crash.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = "line-tables-only"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 cocoa = "0.26"

@@ -82,6 +82,8 @@ pub const FONT_SIZE_RANGE: (f32, f32) = (6.0, 72.0);
 pub const OPACITY_RANGE: (f32, f32) = (0.2, 1.0);
 pub const COLS_RANGE: (i64, i64) = (10, 1000);
 pub const ROWS_RANGE: (i64, i64) = (10, 500);
+/// Window content padding, logical pixels (each side).
+pub const PADDING_RANGE: (f32, f32) = (0.0, 200.0);
 
 pub struct Config {
     pub font_size: f32,
@@ -90,6 +92,15 @@ pub struct Config {
     pub cols: u16,
     pub rows: u16,
     pub opacity: f32,
+    /// Space between the terminal text and the window edges / tab bar /
+    /// docks, in logical pixels (`window_padding_x`, `window_padding_y`).
+    /// Scaled by the display scale factor. Split panes also keep half of
+    /// `window_padding_x` clear on each side of a divider.
+    pub window_padding_x: f32,
+    pub window_padding_y: f32,
+    /// Centre the grid by spreading the leftover (< 1 cell) evenly on both
+    /// sides (`window_padding_balance`).
+    pub window_padding_balance: bool,
     pub theme: Theme,
     pub theme_name: String,
     pub llm: crate::ai::LlmConfig,
@@ -104,7 +115,7 @@ pub struct Config {
     /// Play the short RIFT logo reveal at startup (`startup_animation`).
     pub startup_animation: bool,
     /// Reopen the previous session's windows, tabs and splits at startup
-    /// (`restore_session`). Off: every launch starts with one plain pane.
+    /// (`restore_session`, on by default). Off: every launch starts fresh.
     pub restore_session: bool,
     /// Quietly check GitHub for a newer release at startup, at most once a
     /// day (`check_updates`). Off by default: no network unless asked.
@@ -186,6 +197,9 @@ impl Default for Config {
             cols: 120,
             rows: 36,
             opacity: 0.92,
+            window_padding_x: 10.0,
+            window_padding_y: 6.0,
+            window_padding_balance: false,
             theme: Theme::rift_neon(),
             theme_name: DEFAULT_THEME.to_string(),
             llm: crate::ai::LlmConfig::default(),
@@ -195,7 +209,7 @@ impl Default for Config {
             effect: None,
             effect_intensity: crate::effects::DEFAULT_INTENSITY,
             startup_animation: true,
-            restore_session: false,
+            restore_session: true,
             check_updates: false,
             bold_is_bright: false,
             renderer: RendererMode::Auto,

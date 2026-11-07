@@ -35,6 +35,10 @@ pub struct WindowManager {
     backlog: bool,
     /// Scrollback capacity applied to every new pane (config `scrollback_lines`).
     scrollback_lines: usize,
+    /// Extra gap (px) between pane text and a split divider; see
+    /// [`crate::window::tab::inset_at_dividers`]. Dividers, border hit-tests
+    /// and drags use the raw split geometry (`Tab::layouts`).
+    pub pane_inset: usize,
 }
 
 impl WindowManager {
@@ -62,6 +66,7 @@ impl WindowManager {
             rr_next: 0,
             backlog: false,
             scrollback_lines: 10_000,
+            pane_inset: 0,
         }
     }
 
@@ -79,6 +84,7 @@ impl WindowManager {
             rr_next: 0,
             backlog: false,
             scrollback_lines: 10_000,
+            pane_inset: 0,
         }
     }
 
@@ -155,17 +161,14 @@ impl WindowManager {
         self.active_tab = self.tabs.len() - 1;
     }
 
-    /// Smallest "Tab N" not shown by another automatically titled tab.
-    /// Automatic titles are assigned once and then travel with their tab:
-    /// reordering (drag) or closing a neighbour must not relabel the others,
-    /// or a dragged tab would look as if it had never moved.
+    /// Smallest "Tab N" not shown by another tab, custom titles included:
+    /// the bar must never display two tabs under the same name. Automatic
+    /// titles are assigned once and then travel with their tab: reordering
+    /// (drag) or closing a neighbour must not relabel the others, or a
+    /// dragged tab would look as if it had never moved.
     fn free_auto_title(&self) -> String {
-        let used: std::collections::HashSet<&str> = self
-            .tabs
-            .iter()
-            .filter(|t| !t.custom_title)
-            .map(|t| t.title.as_str())
-            .collect();
+        let used: std::collections::HashSet<&str> =
+            self.tabs.iter().map(|t| t.title.as_str()).collect();
         (1..)
             .map(|n| format!("Tab {n}"))
             .find(|t| !used.contains(t.as_str()))
@@ -181,6 +184,9 @@ impl WindowManager {
     }
 
     /// Set a custom title; an empty name restores the automatic "Tab N".
+    /// A name equal to the tab's current title is a no-op: the inline editor
+    /// opens pre-filled, so committing it unchanged (Enter, a click elsewhere)
+    /// must not promote an automatic title to a custom one.
     pub fn rename_tab(&mut self, idx: usize, name: &str) {
         let name = name.trim();
         if let Some(tab) = self.tabs.get_mut(idx) {
@@ -190,7 +196,7 @@ impl WindowManager {
                 tab.title.clear();
                 let auto = self.free_auto_title();
                 self.tabs[idx].title = auto;
-            } else {
+            } else if tab.title != name {
                 tab.title = name.to_string();
                 tab.custom_title = true;
             }
@@ -436,8 +442,12 @@ impl WindowManager {
         }).collect()
     }
 
+    /// Text rects of the visible panes: the split layout with the divider
+    /// inset applied. Everything that maps cells to pixels uses these.
     pub fn pane_layouts(&self, area: PaneRect) -> Vec<(usize, PaneRect, bool)> {
-        self.active_tab().layouts(area)
+        let mut l = self.active_tab().layouts(area);
+        crate::window::tab::inset_at_dividers(&mut l, area, self.pane_inset);
+        l
     }
 
     // Used by the audit suite; the app sizes panes via resize_to(content_area).
@@ -456,7 +466,11 @@ impl WindowManager {
         for tab in &mut self.tabs {
             // Unzoomed tree geometry for every pane; the zoomed pane alone
             // gets the whole area (the others keep their tree size).
-            let mut layouts = tab.tree_layouts(area);
+            let mut layouts: Vec<(usize, PaneRect)> = {
+                let mut l: Vec<(usize, PaneRect, bool)> = tab.tree_layouts(area).into_iter().map(|(i, r)| (i, r, false)).collect();
+                crate::window::tab::inset_at_dividers(&mut l, area, self.pane_inset);
+                l.into_iter().map(|(i, r, _)| (i, r)).collect()
+            };
             if tab.is_zoomed() {
                 let active = tab.active;
                 if let Some(l) = layouts.iter_mut().find(|(i, _)| *i == active) {
@@ -572,12 +586,42 @@ mod tab_title_tests {
         wm.rename_tab(2, "   ");
         assert_eq!(titles(&wm), ["Tab 1", "Tab 3", "Tab 2"]);
         assert!(!wm.tabs[2].custom_title);
-        // A custom title equal to "Tab 2" does not block the automatic one.
+        // A custom title blocks only its exact string ("Tab 9"); the free
+        // numbers are still handed out in order.
         let mut wm = three();
         wm.rename_tab(0, "Tab 9");
         wm.close_tab_at(2);
         wm.new_tab(80, 24);
         assert_eq!(titles(&wm), ["Tab 9", "Tab 2", "Tab 1"]);
+    }
+
+    #[test]
+    fn committing_an_untouched_rename_keeps_the_auto_title() {
+        // Regression: the inline editor opens pre-filled with the automatic
+        // title; committing it unchanged (Enter, or a click elsewhere) must
+        // not mark the tab custom, or the next new tab is handed "Tab 1"
+        // again and the bar shows two of them.
+        let mut wm = WindowManager::headless(80, 24);
+        wm.rename_tab(0, "Tab 1");
+        assert!(!wm.tabs[0].custom_title);
+        wm.new_tab(80, 24);
+        assert_eq!(titles(&wm), ["Tab 1", "Tab 2"]);
+        wm.new_tab(80, 24);
+        assert_eq!(titles(&wm), ["Tab 1", "Tab 2", "Tab 3"]);
+    }
+
+    #[test]
+    fn new_tabs_avoid_titles_held_by_custom_tabs() {
+        // free_auto_title must consider every title the bar currently shows,
+        // custom ones included, or an auto "Tab 1" appears next to a custom
+        // "Tab 1" and nothing tells them apart.
+        let mut wm = three();
+        wm.rename_tab(0, "work");
+        wm.rename_tab(0, "Tab 1");
+        assert_eq!(titles(&wm), ["Tab 1", "Tab 2", "Tab 3"]);
+        wm.close_tab_at(2);
+        wm.new_tab(80, 24);
+        assert_eq!(titles(&wm), ["Tab 1", "Tab 2", "Tab 3"]);
     }
 
     #[test]
@@ -587,5 +631,120 @@ mod tab_title_tests {
         assert_eq!(titles(&wm), ["日本語 tab"]);
         wm.rename_tab(0, "");
         assert_eq!(titles(&wm), ["Tab 1"]);
+    }
+}
+
+#[cfg(test)]
+mod padding_tests {
+    use super::*;
+    use crate::window::tab::{inset_at_dividers, SplitDir};
+    use crate::window::Padding;
+
+    const CW: usize = 10;
+    const CH: usize = 20;
+
+    /// What `App::chrome_area_for` returns for a 1000 x 640 window with a
+    /// 36 px tab bar and no docks.
+    fn chrome() -> PaneRect {
+        PaneRect { x: 0, y: 36, width: 1000, height: 604 }
+    }
+
+    #[test]
+    fn padding_scales_and_shrinks_the_content_area() {
+        let pad = Padding::from_logical(10.0, 6.0, false, 2.0);
+        assert_eq!((pad.x, pad.y), (20, 12));
+        let a = pad.apply(chrome(), CW, CH);
+        assert_eq!(a, PaneRect { x: 20, y: 48, width: 960, height: 580 });
+        // Zero padding is the old flush layout.
+        assert_eq!(Padding::default().apply(chrome(), CW, CH), chrome());
+        // A dock moves the padded area with it.
+        let docked = PaneRect { x: 300, ..chrome() };
+        assert_eq!(pad.apply(docked, CW, CH).x, 320);
+    }
+
+    #[test]
+    fn padding_never_eats_the_last_cell() {
+        let pad = Padding { x: 100, y: 100, balance: false };
+        let tiny = PaneRect { x: 0, y: 30, width: 50, height: 40 };
+        let a = pad.apply(tiny, CW, CH);
+        assert!(a.width >= CW && a.height >= CH, "{a:?}");
+        assert!(a.x >= tiny.x && a.right() <= tiny.right() && a.bottom() <= tiny.bottom());
+    }
+
+    #[test]
+    fn balanced_padding_centres_the_grid() {
+        let pad = Padding { x: 10, y: 6, balance: true };
+        // 1000 - 20 = 980 = 98 cells exactly; 604 - 12 = 592 = 29 rows + 12 px.
+        let a = pad.apply(chrome(), CW, CH);
+        assert_eq!(a.width % CW, 0);
+        assert_eq!(a.height % CH, 0);
+        assert_eq!((a.x, a.width), (10, 980));
+        assert_eq!((a.y, a.height), (36 + 6 + 6, 580));
+        // Equal leftover on both sides.
+        let c = chrome();
+        assert_eq!(a.y - c.y, c.bottom() - a.bottom());
+    }
+
+    #[test]
+    fn pixel_to_cell_skips_the_padding() {
+        let mut wm = WindowManager::headless(80, 24);
+        let pad = Padding { x: 20, y: 12, balance: false };
+        let area = pad.apply(chrome(), CW, CH);
+        wm.pane_inset = pad.split_inset();
+        wm.resize_to(CW, CH, area);
+        let (_, rect, _) = wm.pane_layouts(area)[0];
+        assert_eq!((rect.x, rect.y), (20, 48));
+        // First cell starts after the padding; the padding itself maps to cell 0.
+        assert_eq!(rect.cell_at(20, 48, CW, CH), (0, 0));
+        assert_eq!(rect.cell_at(5, 40, CW, CH), (0, 0));
+        assert_eq!(rect.cell_at(20 + 3 * CW + 9, 48 + 2 * CH, CW, CH), (2, 3));
+        let t = &wm.active_pane().terminal;
+        assert_eq!((t.cols, t.rows), (96, 29));
+    }
+
+    #[test]
+    fn split_panes_keep_text_clear_of_the_divider() {
+        let mut wm = WindowManager::headless(80, 24);
+        let area = PaneRect { x: 20, y: 48, width: 961, height: 580 };
+        let p = Pane::scripted(wm.alloc_pane_id(), 80, 24);
+        wm.active_tab_mut().split(SplitDir::Horizontal, p);
+        let raw = wm.active_tab().layouts(area);
+        wm.pane_inset = 10;
+        wm.resize_to(CW, CH, area);
+        let inset = wm.pane_layouts(area);
+        let border = wm.active_tab().split_borders(area)[0].pos;
+        // Outer edges stay on the area; divider edges move in by the inset.
+        assert_eq!(inset[0].1.x, area.x);
+        assert_eq!(inset[0].1.right() + 10, raw[0].1.right());
+        assert_eq!(inset[1].1.x, raw[1].1.x + 10);
+        assert_eq!(inset[1].1.right(), area.right());
+        assert!(inset[0].1.right() + 10 <= border && inset[1].1.x >= border + 10);
+        // Grids are sized for the inset rects.
+        for (i, r, _) in &inset {
+            assert_eq!(wm.active_tab().pane(*i).unwrap().terminal.cols, r.width / CW);
+        }
+        // Divider hit-testing still uses the raw split geometry.
+        assert_eq!(wm.active_tab().border_at(area, border, 100, 4).map(|b| b.0), Some(0));
+        // Every pixel of a slot (inset strip included) still belongs to its pane.
+        assert_eq!(wm.active_tab().pane_at(area, raw[0].1.right() - 1, 100), Some(0));
+        // Zoomed: one pane, no divider, no inset.
+        wm.active_tab_mut().toggle_zoom();
+        assert_eq!(wm.pane_layouts(area)[0].1, area);
+    }
+
+    #[test]
+    fn inset_leaves_single_panes_and_tiny_panes_alone() {
+        let area = PaneRect { x: 0, y: 0, width: 100, height: 50 };
+        let mut one = vec![(0, area, true)];
+        inset_at_dividers(&mut one, area, 8);
+        assert_eq!(one[0].1, area);
+        let mut two = vec![
+            (0, PaneRect { x: 0, y: 0, width: 10, height: 50 }, true),
+            (1, PaneRect { x: 11, y: 0, width: 89, height: 50 }, false),
+        ];
+        inset_at_dividers(&mut two, area, 8);
+        assert_eq!(two[0].1.width, 2);
+        inset_at_dividers(&mut two, area, 8);
+        assert!(two[0].1.width >= 1);
     }
 }

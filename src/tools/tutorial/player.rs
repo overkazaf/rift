@@ -87,15 +87,28 @@ impl World {
         self.cell.1 + 16
     }
 
-    /// Pane area inside the stage (below the demo's tab bar, beside the dock).
-    pub fn content_area(&self) -> PaneRect {
-        let dock = self.dock.map_or(0, |r| r.w);
-        PaneRect { x: dock, y: self.tab_bar_h(), width: (self.cols * self.cell.0).saturating_sub(dock), height: self.rows * self.cell.1 }
+    /// Window padding inside the stage: the app's default
+    /// `window_padding_x/y`, at the density implied by the cell size.
+    pub fn padding(&self) -> crate::window::Padding {
+        let c = crate::config::Config::default();
+        let scale = ((self.cell.1 as f32 / 18.0).round()).clamp(1.0, 4.0) as f64;
+        crate::window::Padding::from_logical(c.window_padding_x, c.window_padding_y, c.window_padding_balance, scale)
     }
 
-    /// Stage size in pixels (tab bar + panes + dock).
+    /// Pane area inside the stage: below the demo's tab bar, beside the
+    /// dock, inset by the window padding (same rule as `App::content_area_for`).
+    pub fn content_area(&self) -> PaneRect {
+        let (sw, sh) = self.stage_size();
+        let dock = self.dock.map_or(0, |r| r.w);
+        let tbh = self.tab_bar_h();
+        let chrome = PaneRect { x: dock, y: tbh, width: sw.saturating_sub(dock), height: sh.saturating_sub(tbh) };
+        self.padding().apply(chrome, self.cell.0, self.cell.1)
+    }
+
+    /// Stage size in pixels: tab bar + `cols` x `rows` cells + padding.
     pub fn stage_size(&self) -> (usize, usize) {
-        (self.cols * self.cell.0, self.tab_bar_h() + self.rows * self.cell.1)
+        let pad = self.padding();
+        (self.cols * self.cell.0 + 2 * pad.x, self.tab_bar_h() + self.rows * self.cell.1 + 2 * pad.y)
     }
 
     fn set_dock(&mut self, on: bool) {
@@ -109,6 +122,7 @@ impl World {
 
     fn layout(&mut self) {
         let area = self.content_area();
+        self.wm.pane_inset = self.padding().split_inset();
         self.wm.resize_to(self.cell.0, self.cell.1, area);
     }
 

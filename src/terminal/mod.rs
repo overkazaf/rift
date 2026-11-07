@@ -15,7 +15,7 @@ pub use reflow::{MAX_COLS, MAX_ROWS};
 pub use images::{ImageCell, ImageStore, TermImage};
 pub use semantic::SemanticMark;
 
-#[derive(PartialEq, Eq, Clone, Copy)]
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub enum MouseMode {
     None,
     Press,
@@ -23,7 +23,7 @@ pub enum MouseMode {
     AnyEvent,
 }
 
-#[derive(PartialEq, Eq, Clone, Copy)]
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub enum MouseEncoding {
     Default,
     Sgr,

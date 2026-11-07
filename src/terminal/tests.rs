@@ -697,8 +697,59 @@ fn resize_while_command_runs_or_without_osc133_still_reflows() {
     assert!(!t.at_shell_prompt());
 }
 
-// ink-style inline TUI: box frame redrawn with "cursor up N + erase below".
+// ── Stale mouse tracking ──
 
+#[test]
+fn prompt_start_clears_mouse_tracking_left_by_a_killed_program() {
+    let mut t = Terminal::new(40, 8);
+    // A TUI enables SGR mouse mode, then dies without cleanup (Ctrl+C):
+    // its `?1000l` never arrives.
+    feed(&mut t, b"\x1b[?1000;1002;1006h");
+    assert_ne!(t.mouse_mode, MouseMode::None);
+    assert_eq!(t.mouse_encoding, MouseEncoding::Sgr);
+    // The shell draws its next prompt (OSC 133 A). The stale mode must go,
+    // or every click leaks an `ESC[<..M` report into the shell's input
+    // (visible as `0;15;19M` at the prompt).
+    feed(&mut t, b"\x1b]133;A\x07$ \x1b]133;B\x07");
+    assert_eq!(t.mouse_mode, MouseMode::None);
+    assert_eq!(t.mouse_encoding, MouseEncoding::Default);
+    // Any-event mode clears the same way.
+    feed(&mut t, b"\x1b[?1003h");
+    assert_eq!(t.mouse_mode, MouseMode::AnyEvent);
+    feed(&mut t, b"\x1b]133;A\x07$ \x1b]133;B\x07");
+    assert_eq!(t.mouse_mode, MouseMode::None);
+}
+
+#[test]
+fn stale_mouse_survives_without_shell_integration() {
+    // No OSC 133 anywhere: mode must NOT be cleared at arbitrary output
+    // (only prompt starts and process exits reset it).
+    let mut t = Terminal::new(40, 8);
+    feed(&mut t, b"\x1b[?1000hjust some output\r\n");
+    assert_eq!(t.mouse_mode, MouseMode::Press);
+}
+
+// ── CJK wrap: nothing lost at line ends ──
+
+#[test]
+fn cjk_and_ascii_runs_across_wrap_lose_no_characters() {
+    // A real mixed line whose wide chars land on last columns in several
+    // widths; exercises put_char's wide wrap and print_ascii_run's stretch
+    // boundaries. Every character must survive the soft wraps.
+    let line = "go build ./... 全部通过,包内没有任何 TODO/FIXME/未实现的功能 (10 个任务计划)逐项核对";
+    for cols in [9, 10, 11, 13, 17, 20, 21, 37] {
+        let mut t = Terminal::new(cols, 8);
+        let mut data = line.as_bytes().to_vec();
+        data.extend_from_slice(b"\r\n");
+        feed(&mut t, &data);
+        let got = buffer_lines(&t).join("");
+        for c in line.chars().filter(|c| !c.is_whitespace()) {
+            assert!(got.contains(c), "cols={cols}: '{c}' lost; got {got:?}");
+        }
+    }
+}
+
+// ink-style inline TUI: box frame redrawn with "cursor up N + erase below".
 fn ink_frame(cols: usize, tick: usize) -> Vec<String> {
     let inner = cols.saturating_sub(2);
     let pad = |s: String| {

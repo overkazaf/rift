@@ -29,6 +29,9 @@ pub enum ConfirmAction {
     Policy(Box<crate::agents::autopilot::PolicyConfirm>),
     /// Close a window that still runs processes. Buttons: Close / Cancel.
     CloseWindow { win: crate::app::windows::WinId, save_if_last: bool },
+    /// Close a tab (the tab bar's ✕ / middle click sit next to the tab and
+    /// are easy to hit by accident). Buttons: Close tab / Cancel.
+    CloseTab { idx: usize },
     /// Update offer / version pick (see `update::ui::resolve_confirm`).
     Upgrade(crate::update::ui::UpgradeConfirm),
 }
@@ -372,6 +375,25 @@ pub fn show_close_window(app: &mut App, win: crate::app::windows::WinId, running
     });
 }
 
+/// Mis-click guard for the tab bar's ✕ / middle click: ask before closing
+/// (Cancel is the default, so a reflexive Enter keeps the tab).
+pub fn show_close_tab(app: &mut App, idx: usize) {
+    if app.win.wm.tab_count() <= 1 {
+        return; // the last tab never closes from the tab bar
+    }
+    let title = app.win.wm.tabs.get(idx).map(|t| t.display_title().to_string()).unwrap_or_else(|| "tab".into());
+    app.win.confirm.push(ConfirmRequest {
+        title: format!("Close \u{201c}{title}\u{201d}?"),
+        badge: None,
+        lines: vec!["The tab's panes and everything running in them close with it.".into()],
+        buttons: vec!["Close tab".into(), "Cancel".into()],
+        default_sel: 1,
+        esc_choice: Some(1),
+        tone: Tone::Neutral,
+        action: ConfirmAction::CloseTab { idx },
+    });
+}
+
 /// Apply the user's answer to `req`.
 pub fn resolve(app: &mut App, req: ConfirmRequest, choice: Option<usize>) {
     use crate::ai::consent::{self, Consent};
@@ -395,6 +417,11 @@ pub fn resolve(app: &mut App, req: ConfirmRequest, choice: Option<usize>) {
             if choice == Some(0) {
                 // Already confirmed: skip the process check.
                 crate::app::window_ops::request_close(app, win, false, save_if_last);
+            }
+        }
+        ConfirmAction::CloseTab { idx } => {
+            if choice == Some(0) {
+                crate::app::tabs::close_tab(app, idx);
             }
         }
         ConfirmAction::Upgrade(c) => crate::update::ui::resolve_confirm(app, c, choice),

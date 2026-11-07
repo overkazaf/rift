@@ -262,7 +262,7 @@ fn rule_model(line: &str, m: &mut Metrics) {
             m.model = Some(name);
             return;
         }
-        let id_like = (low.starts_with("claude-") || low.starts_with("gpt-") || low.starts_with("gemini-") || low.starts_with("o3") || low.starts_with("o4-") || low.starts_with("deepseek") || low.starts_with("qwen"))
+        let id_like = (low.starts_with("claude-") || low.starts_with("gpt-") || low.starts_with("gemini-") || low.starts_with("o3") || low.starts_with("o4-") || low.starts_with("deepseek") || low.starts_with("qwen") || low.starts_with("glm"))
             && t.len() >= 2
             && t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | ':'));
         if id_like && (low.contains('-') || low == "o3") {

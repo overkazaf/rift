@@ -102,7 +102,7 @@ fn run_action(app: &mut App, action: Action, event: &KeyEvent, event_loop: &Acti
     match action {
         Copy => {
             if app.win.selection.active {
-                if super::mouse::copy_selection(app) {
+                if super::mouse::copy_selection_toast(app) {
                     log::info!("Copied selection");
                 }
                 app.win.selection.clear();

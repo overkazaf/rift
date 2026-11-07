@@ -304,7 +304,7 @@ pub fn draw(
         return;
     }
     let t = renderer.start_time.elapsed().as_secs_f32();
-    let tbh = content_area.y;
+    let tbh = (renderer.cell_height() + 16).min(content_area.y);
     ui::draw_tab_badges(buf, w, h, &mut renderer.font, &renderer.theme, tbh, reg, wm.window_id(), wm.tab_count(), t);
     if let Some(d) = dock {
         dock::draw_dock(buf, w, h, &mut renderer.font, &renderer.theme, d, reg, ui_state, now, t, preedit);

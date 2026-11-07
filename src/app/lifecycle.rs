@@ -101,7 +101,9 @@ pub fn attach_window(app: &mut App, window: Arc<winit::window::Window>, logical_
             let cw = app.win.renderer.cell_width() as f64 / scale_factor;
             let ch = app.win.renderer.cell_height() as f64 / scale_factor;
             let tab_bar_logical = app.tab_bar_height() as f64 / scale_factor;
-            (app.config.cols as f64 * cw, app.config.rows as f64 * ch + tab_bar_logical)
+            // `cols` x `rows` cells plus the window padding on both sides.
+            let (pad_x, pad_y) = (app.config.window_padding_x as f64, app.config.window_padding_y as f64);
+            (app.config.cols as f64 * cw + 2.0 * pad_x, app.config.rows as f64 * ch + tab_bar_logical + 2.0 * pad_y)
         }
     };
 
@@ -149,6 +151,7 @@ pub fn redraw(app: &mut App) {
         (s.width as usize, s.height as usize)
     });
     let content_area = app.content_area_for(geo_w, geo_h);
+    let chrome_x = app.chrome_area_for(geo_w, geo_h).x;
     let blayout = app.browser_visible().then(|| app.browser_geometry_for(geo_w, geo_h));
     // DEC 2026 synchronized output: hold the frame while the app is mid-update
     // (the scheduler re-requests a redraw once the 150 ms safety timeout hits).
@@ -209,7 +212,7 @@ pub fn redraw(app: &mut App) {
 
     // Single source of truth for the pane area (also used by PTY resize,
     // mouse, IME and selection): see `App::content_area_for`.
-    debug_assert_eq!(content_area.x, agents_dock_rect.map_or(0, |r| r.w));
+    debug_assert_eq!(chrome_x, agents_dock_rect.map_or(0, |r| r.w));
     debug_assert_eq!((geo_w, geo_h), (width as usize, height as usize));
     let hud_h = if app.win.hud_visible { app.win.renderer.cell_height() * 3 + 20 } else { 0 };
 
@@ -242,7 +245,7 @@ pub fn redraw(app: &mut App) {
             buffer.fill(bg);
 
             // Render snapshot grid
-            app.win.renderer.render_snapshot(grid, crow, ccol, &mut buffer, width as usize, height as usize, tbh);
+            app.win.renderer.render_snapshot(grid, crow, ccol, &mut buffer, width as usize, height as usize, (content_area.x, content_area.y.max(tbh)));
 
             // Status bar at bottom
             let ch = app.win.renderer.cell_height();
@@ -755,6 +758,7 @@ pub fn handle_resize(app: &mut App, width: u32, height: u32) {
     let ch = app.win.renderer.cell_height();
     // Same rect the renderer, mouse and IME use.
     let area = app.content_area_for(width as usize, height as usize);
+    app.win.wm.pane_inset = app.padding().split_inset();
     if area.width > 0 {
         app.win.wm.resize_to(cw, ch, area);
     }

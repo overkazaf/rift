@@ -4,7 +4,8 @@ set -e
 
 APP_NAME="Rift"
 BUNDLE_ID="com.overkazaf.rift"
-VERSION="${RIFT_VERSION:-0.4.0}"
+# Version from Cargo.toml so the bundle never drifts from the crate.
+VERSION="${RIFT_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}"
 ICON_PNG="assets/icon.png"
 
 # Build release (CI sets SKIP_BUILD=1 after producing target/release/rift itself,

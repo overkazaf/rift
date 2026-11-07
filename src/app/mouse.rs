@@ -173,6 +173,17 @@ pub fn copy_selection(app: &mut App) -> bool {
     true
 }
 
+/// Explicit copy (Cmd+C, right-click Copy): copy and toast the char count so
+/// the action confirms itself. Drag-select copies silently (`finish_selection`).
+pub fn copy_selection_toast(app: &mut App) -> bool {
+    if !copy_selection(app) {
+        return false;
+    }
+    let chars = selection_text(app).chars().count();
+    app.win.blocks_ui.show_toast(format!("Copied {chars} characters"));
+    true
+}
+
 pub fn paste_clipboard(app: &mut App) {
     if let Some(text) = selection::paste_from_clipboard() {
         paste_text(app, &text);
@@ -505,8 +516,7 @@ pub fn open_context_menu(app: &mut App) {
     if y < app.tab_bar_height() {
         return;
     }
-    let area = app.content_area();
-    if let Some(idx) = app.win.wm.active_tab().pane_at(area, x, y) {
+    if let Some(idx) = app.pane_at_point(x, y) {
         if idx != app.win.wm.active_tab().active {
             panes::focus_pane_idx(app, idx);
         }
@@ -557,7 +567,7 @@ fn menu_press(app: &mut App) {
 pub fn run_menu_cmd(app: &mut App, cmd: MenuCmd) {
     match cmd {
         MenuCmd::Copy => {
-            copy_selection(app);
+            copy_selection_toast(app);
         }
         MenuCmd::Paste => paste_clipboard(app),
         MenuCmd::SelectAll => select_all(app),

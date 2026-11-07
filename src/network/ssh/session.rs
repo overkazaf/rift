@@ -102,7 +102,10 @@ impl SshPty {
         proxy: EventLoopProxy<()>,
         prompts: mpsc::Sender<HostKeyPrompt>,
     ) -> Result<Self, SshError> {
-        let (data_tx, data_rx) = mpsc::channel::<Vec<u8>>();
+        // Bounded like the local PTY's channel (pty.rs): when the UI thread
+        // stalls, the russh read loop blocks on the full channel
+        // (backpressure) instead of queueing unbounded `Data` chunks in memory.
+        let (data_tx, data_rx) = mpsc::sync_channel::<Vec<u8>>(64);
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<SshCommand>();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), SshError>>(1);
 
@@ -259,7 +262,7 @@ async fn ssh_main(
     config: SshConfig,
     cols: u16,
     rows: u16,
-    data_tx: mpsc::Sender<Vec<u8>>,
+    data_tx: mpsc::SyncSender<Vec<u8>>,
     cmd_rx: tokio::sync::mpsc::UnboundedReceiver<SshCommand>,
     proxy: EventLoopProxy<()>,
     ready_tx: mpsc::SyncSender<Result<(), SshError>>,
@@ -276,7 +279,7 @@ async fn ssh_run(
     config: SshConfig,
     cols: u16,
     rows: u16,
-    data_tx: mpsc::Sender<Vec<u8>>,
+    data_tx: mpsc::SyncSender<Vec<u8>>,
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<SshCommand>,
     proxy: EventLoopProxy<()>,
     ready_tx: &mpsc::SyncSender<Result<(), SshError>>,
@@ -296,18 +299,40 @@ async fn ssh_run(
         port: config.port,
         prompts,
         proxy: proxy.clone(),
-        awaiting,
+        awaiting: awaiting.clone(),
         refusal: refusal.clone(),
     };
-    let mut handle = russh::client::connect(ssh_cfg, (&*config.host, config.port), handler)
-        .await
-        .map_err(|e| {
-            // A refused host key surfaces as a generic protocol error; show why.
-            match refusal.lock().ok().and_then(|mut r| r.take()) {
-                Some(reason) => SshError::Connection(reason),
-                None => SshError::Connection(e.to_string()),
+    // The connect future has no timeout of its own: to an unreachable host it
+    // parks this thread (and its socket) for the OS TCP timeout and beyond.
+    // Budget it to the same 30 s of network time the UI wait loop allows;
+    // dropping the future aborts the attempt and frees both. Time spent in
+    // the host-key prompt does not count (the user gets PROMPT_TIMEOUT).
+    let connect = russh::client::connect(ssh_cfg, (&*config.host, config.port), handler);
+    tokio::pin!(connect);
+    let tick = std::time::Duration::from_millis(250);
+    let mut waited = std::time::Duration::ZERO;
+    let mut handle = loop {
+        match tokio::time::timeout(tick, &mut connect).await {
+            Ok(result) => {
+                let handle = result.map_err(|e| {
+                    // A refused host key surfaces as a generic protocol error; show why.
+                    match refusal.lock().ok().and_then(|mut r| r.take()) {
+                        Some(reason) => SshError::Connection(reason),
+                        None => SshError::Connection(e.to_string()),
+                    }
+                });
+                break handle?;
             }
-        })?;
+            Err(_) => {
+                if !awaiting.load(Ordering::Relaxed) {
+                    waited += tick;
+                }
+                if waited >= std::time::Duration::from_secs(30) {
+                    return Err(SshError::Connection("connection timeout".into()));
+                }
+            }
+        }
+    };
 
     authenticate(&mut handle, &config).await?;
     log::info!("SSH: authenticated as {}", config.user);
@@ -350,10 +375,12 @@ async fn ssh_run(
         loop {
             match reader.wait().await {
                 Some(russh::ChannelMsg::Data { data }) => {
+                    // Blocks while the channel is full (backpressure).
                     if data_tx.send(data.to_vec()).is_err() { break; }
                     let _ = proxy.send_event(());
                 }
                 Some(russh::ChannelMsg::ExtendedData { data, .. }) => {
+                    // Blocks while the channel is full (backpressure).
                     if data_tx.send(data.to_vec()).is_err() { break; }
                     let _ = proxy.send_event(());
                 }
@@ -368,7 +395,15 @@ async fn ssh_run(
         _ = read_loop => {}
     }
 
-    let _ = handle.disconnect(russh::Disconnect::ByApplication, "", "").await;
+    // Best-effort goodbye: on a dead socket the disconnect can stall until
+    // the inactivity timeout (2 min) releases it. 5 s is ample for a healthy
+    // peer; after that we drop the handle and let the runtime close the
+    // socket, so the thread ends promptly instead of lingering.
+    let goodbye = handle.disconnect(russh::Disconnect::ByApplication, "", "");
+    if tokio::time::timeout(std::time::Duration::from_secs(5), goodbye).await.is_err() {
+        log::warn!("SSH: disconnect not acknowledged within 5s; dropping the connection");
+    }
+    drop(handle);
     log::info!("SSH: disconnected");
     Ok(())
 }

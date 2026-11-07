@@ -366,6 +366,7 @@ impl Renderer {
     pub(super) fn gpu_frame_tail(
         &mut self,
         layouts: &[(usize, PaneRect, bool)],
+        slots: &[(usize, PaneRect, bool)],
         wm: &WindowManager,
         hover_pane: Option<usize>,
     ) {
@@ -381,8 +382,8 @@ impl Renderer {
                 g.tail.push(Inst::solid_rgb(rect.x, rect.y + used, rect.width, rect.height - used, c));
             }
         }
-        if layouts.len() > 1 {
-            for (idx, rect, active) in layouts {
+        if slots.len() > 1 {
+            for (idx, rect, active) in slots {
                 if *active {
                     continue;
                 }

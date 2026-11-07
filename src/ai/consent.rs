@@ -71,6 +71,7 @@ pub fn env_candidate() -> Option<EnvCandidate> {
     const CANDIDATES: &[(&str, &str, &str, &str)] = &[
         ("OPENAI_API_KEY", "openai", "https://api.openai.com", "gpt-4o-mini"),
         ("DEEPSEEK_API_KEY", "deepseek", "https://api.deepseek.com", "deepseek-chat"),
+        ("ZHIPUAI_API_KEY", "glm", "https://open.bigmodel.cn", "glm-4.6"),
     ];
     for &(var, provider, api_url, model) in CANDIDATES {
         if let Ok(key) = std::env::var(var) {

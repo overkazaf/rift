@@ -16,6 +16,7 @@ use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ureq::unversioned::transport::{Buffers, Connector, ConnectionDetails, DefaultConnector, NextTimeout, Transport};
 use winit::event_loop::EventLoopProxy;
 
 use super::json::{quote, Json};
@@ -212,10 +213,9 @@ pub fn build_request(config: &LlmConfig, messages: &[ApiMessage]) -> StreamReque
         .map(|m| format!(r#"{{"role":"{}","content":{}}}"#, m.role, quote(&super::guard::scrub_outbound(&m.content))))
         .collect::<Vec<_>>()
         .join(",");
-    let base = config.api_url.trim_end_matches('/');
     if config.provider == "ollama" {
         StreamRequest {
-            url: format!("{base}/api/chat"),
+            url: config.chat_url(),
             body: format!(
                 r#"{{"model":{},"messages":[{}],"stream":true,"options":{{"num_ctx":{}}}}}"#,
                 quote(&config.model),
@@ -227,7 +227,7 @@ pub fn build_request(config: &LlmConfig, messages: &[ApiMessage]) -> StreamReque
         }
     } else {
         StreamRequest {
-            url: format!("{base}/v1/chat/completions"),
+            url: config.chat_url(),
             body: format!(
                 r#"{{"model":{},"messages":[{}],"temperature":0.7,"stream":true}}"#,
                 quote(&config.model),
@@ -285,6 +285,97 @@ impl Timeouts {
 /// newline must not eat memory).
 const MAX_LINE_BYTES: usize = 1 << 20;
 
+// ── Body-read leash ──
+
+/// How long one blocking read on the streamed body may sit without a byte.
+/// ureq has no per-read timeout: `timeout_recv_body` is a budget for the
+/// whole body (which a long answer legitimately exceeds), so without this a
+/// helper thread stays parked on a silent socket until `timeout_global`
+/// (15 min) — one parked thread + socket per cancelled or timed-out stream.
+/// A stream delivering at least a byte per minute is unaffected; the idle
+/// timeout reports a stalled stream far sooner anyway.
+const MAX_BODY_READ: Duration = Duration::from_secs(60);
+
+/// One `await_input` of the streaming agent, clamped to [`MAX_BODY_READ`].
+/// Only body reads (`RecvBody`) are leashed: the header wait has its own
+/// budget (`timeout_recv_response`, generous for Ollama model loading).
+fn leash_body_read(mut timeout: NextTimeout) -> NextTimeout {
+    use ureq::unversioned::transport::time::Duration as WireDuration;
+    if timeout.reason == ureq::Timeout::RecvBody {
+        let cap = WireDuration::from(MAX_BODY_READ);
+        if timeout.after.is_not_happening() || timeout.after > cap {
+            timeout.after = cap;
+        }
+    }
+    timeout
+}
+
+/// ureq connector that wraps whatever the default stack (TCP/TLS/proxy)
+/// produces so [`leash_body_read`] bounds its blocking reads.
+#[derive(Debug)]
+struct LeashedConnector {
+    inner: DefaultConnector,
+}
+
+impl Connector<()> for LeashedConnector {
+    type Out = Box<dyn Transport>;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<()>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        Ok(self
+            .inner
+            .connect(details, chained)?
+            .map(|t| Box::new(LeashedTransport { inner: t }) as Box<dyn Transport>))
+    }
+}
+
+#[derive(Debug)]
+struct LeashedTransport {
+    inner: Box<dyn Transport>,
+}
+
+impl Transport for LeashedTransport {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.inner.buffers()
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        self.inner.transmit_output(amount, timeout)
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        self.inner.await_input(leash_body_read(timeout))
+    }
+
+    /// Forwarded so https connections are recognized (ureq rejects a
+    /// transport claiming no TLS for an https URL) and pooled correctly.
+    fn is_tls(&self) -> bool {
+        self.inner.is_tls()
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.inner.is_open()
+    }
+}
+
+/// Shared agent for chat streams: the default configuration (env proxy
+/// included) plus the body-read leash.
+fn stream_agent() -> ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT
+        .get_or_init(|| {
+            ureq::Agent::with_parts(
+                ureq::config::Config::default(),
+                LeashedConnector { inner: DefaultConnector::default() },
+                ureq::unversioned::resolver::DefaultResolver::default(),
+            )
+        })
+        .clone()
+}
+
 // ── Worker ──
 
 /// Start streaming. `build` runs on the worker thread (so slow context
@@ -330,7 +421,7 @@ pub fn spawn_with_wake(
 }
 
 fn run(req: &StreamRequest, cancel: &AtomicBool, emit: &dyn Fn(StreamEvent) -> bool, to: Timeouts) -> Result<(), String> {
-    let mut builder = ureq::post(&req.url).header("Content-Type", "application/json");
+    let mut builder = stream_agent().post(&req.url).header("Content-Type", "application/json");
     if req.ndjson {
         builder = builder.header("Accept", "application/x-ndjson");
     } else {
@@ -517,7 +608,8 @@ pub fn pump<R: BufRead>(
 
 /// Like [`pump`] but the blocking reads happen on a helper thread so the
 /// caller can enforce cancellation and the idle timeout while the socket is
-/// silent. The helper exits at its next line (or EOF/error) after we return.
+/// silent. The helper exits at its next line (or EOF/error) after we return;
+/// a read parked on a silent socket is leashed by [`MAX_BODY_READ`].
 fn pump_timed<R: BufRead + Send + 'static>(
     mut reader: R,
     ndjson: bool,
@@ -715,6 +807,20 @@ data: [DONE]
         let j = Json::parse(&r.body).unwrap();
         assert_eq!(j.get("stream").and_then(Json::as_bool), Some(true));
         assert_eq!(j.get("messages").unwrap().idx(0).unwrap().get("content").unwrap().as_str(), Some("be \"brief\""));
+
+        // GLM: OpenAI schema but the version segment is /v4, and a base that
+        // already carries it (e.g. the coding endpoint) must not get another.
+        cfg.provider = "glm".into();
+        cfg.api_url = "https://open.bigmodel.cn".into();
+        cfg.api_key = Some("zhi-x".into());
+        let r = build_request(&cfg, &msgs);
+        assert_eq!(r.url, "https://open.bigmodel.cn/api/paas/v4/chat/completions");
+        assert_eq!(r.bearer.as_deref(), Some("zhi-x"));
+        assert!(!r.ndjson);
+        cfg.api_url = "https://open.bigmodel.cn/api/coding/paas/v4/".into();
+        assert_eq!(build_request(&cfg, &msgs).url, "https://open.bigmodel.cn/api/coding/paas/v4/chat/completions");
+        cfg.api_url = "https://api.z.ai".into();
+        assert_eq!(build_request(&cfg, &msgs).url, "https://api.z.ai/api/paas/v4/chat/completions");
     }
 
     #[test]
@@ -790,5 +896,19 @@ data: [DONE]
         assert!(matches!(&res, Err(e) if e.contains("stopped responding")), "{res:?}");
         assert!(t.elapsed() < Duration::from_secs(3));
         assert_eq!(out.into_inner(), vec![StreamEvent::Delta("hi".into())]);
+    }
+
+    #[test]
+    fn body_read_leash_bounds_only_body_reads() {
+        use ureq::unversioned::transport::time::Duration as WireDuration;
+        let leashed = |after: WireDuration, reason: ureq::Timeout| leash_body_read(NextTimeout { after, reason }).after;
+        // A silent socket parks a read for at most the leash, not the global budget.
+        assert_eq!(leashed(WireDuration::from_secs(900), ureq::Timeout::RecvBody), WireDuration::from(MAX_BODY_READ));
+        assert_eq!(leashed(WireDuration::NotHappening, ureq::Timeout::RecvBody), WireDuration::from(MAX_BODY_READ));
+        // A shorter remaining budget is left alone.
+        assert_eq!(leashed(WireDuration::from_secs(5), ureq::Timeout::RecvBody), WireDuration::from_secs(5));
+        // Header waits and writes keep their configured budgets.
+        assert_eq!(leashed(WireDuration::from_secs(45), ureq::Timeout::RecvResponse), WireDuration::from_secs(45));
+        assert_eq!(leashed(WireDuration::from_secs(45), ureq::Timeout::SendBody), WireDuration::from_secs(45));
     }
 }

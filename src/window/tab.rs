@@ -62,6 +62,89 @@ impl PaneRect {
     pub fn bottom(&self) -> usize {
         self.y + self.height
     }
+
+    /// (row, col) of the cell under window pixel `(px, py)` for a grid whose
+    /// top-left cell starts at the rect's origin. Pixels left of / above the
+    /// rect (window padding, divider inset) map to column / row 0.
+    pub fn cell_at(&self, px: usize, py: usize, cw: usize, ch: usize) -> (usize, usize) {
+        (py.saturating_sub(self.y) / ch.max(1), px.saturating_sub(self.x) / cw.max(1))
+    }
+
+    /// `(x, y)` moved inside the rect (nearest pixel). Used to map clicks in
+    /// the window padding to the closest pane.
+    pub fn clamp_point(&self, x: usize, y: usize) -> (usize, usize) {
+        (
+            x.clamp(self.x, self.right().saturating_sub(1).max(self.x)),
+            y.clamp(self.y, self.bottom().saturating_sub(1).max(self.y)),
+        )
+    }
+}
+
+/// Window content padding (config `window_padding_x` / `window_padding_y` /
+/// `window_padding_balance`), in physical pixels. Terminal text never touches
+/// the window edge, the tab bar or a dock: panes are laid out inside the
+/// padded rect, the padding itself shows the terminal background.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Padding {
+    pub x: usize,
+    pub y: usize,
+    /// Spread the leftover pixels (less than one cell) evenly on both sides
+    /// so the grid is centred, like Ghostty's `window-padding-balance`.
+    pub balance: bool,
+}
+
+impl Padding {
+    /// Physical padding from logical pixels at display `scale`.
+    pub fn from_logical(x: f32, y: f32, balance: bool, scale: f64) -> Self {
+        let px = |v: f32| (v.max(0.0) as f64 * scale.max(0.1)).round() as usize;
+        Self { x: px(x), y: px(y), balance }
+    }
+
+    /// Pane area inside `outer` (the region left by the tab bar, HUD and
+    /// docks). The padding shrinks when `outer` is too small to keep one cell.
+    pub fn apply(self, outer: PaneRect, cw: usize, ch: usize) -> PaneRect {
+        let (cw, ch) = (cw.max(1), ch.max(1));
+        let px = self.x.min(outer.width.saturating_sub(cw) / 2);
+        let py = self.y.min(outer.height.saturating_sub(ch) / 2);
+        let mut r = PaneRect {
+            x: outer.x + px,
+            y: outer.y + py,
+            width: outer.width.saturating_sub(2 * px),
+            height: outer.height.saturating_sub(2 * py),
+        };
+        if self.balance {
+            let (lx, ly) = (r.width % cw, r.height % ch);
+            r.x += lx / 2;
+            r.width -= lx;
+            r.y += ly / 2;
+            r.height -= ly;
+        }
+        r
+    }
+
+    /// Inner inset of a pane edge that borders a split divider: half the
+    /// horizontal padding, so text keeps clear of the divider too.
+    pub fn split_inset(self) -> usize {
+        self.x / 2
+    }
+}
+
+/// Shrink pane `rects` by `inset` on every edge that touches a divider
+/// (i.e. every edge not on the outer `area` boundary). Panes keep at least
+/// one pixel. Window edges are left alone (the window padding covers them).
+pub fn inset_at_dividers(rects: &mut [(usize, PaneRect, bool)], area: PaneRect, inset: usize) {
+    if inset == 0 || rects.len() < 2 {
+        return;
+    }
+    for (_, r, _) in rects.iter_mut() {
+        let left = if r.x > area.x { inset } else { 0 };
+        let right = if r.right() < area.right() { inset } else { 0 };
+        let top = if r.y > area.y { inset } else { 0 };
+        let bottom = if r.bottom() < area.bottom() { inset } else { 0 };
+        let (left, right) = if left + right >= r.width { (0, 0) } else { (left, right) };
+        let (top, bottom) = if top + bottom >= r.height { (0, 0) } else { (top, bottom) };
+        *r = PaneRect { x: r.x + left, y: r.y + top, width: r.width - left - right, height: r.height - top - bottom };
+    }
 }
 
 /// Smallest allowed pane, in pixels.

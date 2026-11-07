@@ -107,7 +107,10 @@ fn select_tab(app: &mut App, idx: usize) {
     app.update_title();
 }
 
-fn close_tab(app: &mut App, idx: usize) {
+/// Actually close tab `idx`. Private to this module and the close-tab
+/// confirmation ([`crate::ui::confirm`]); user-facing paths go through the
+/// confirm first (the ✕ / middle click are easy to hit by accident).
+pub(crate) fn close_tab(app: &mut App, idx: usize) {
     if app.win.wm.tab_count() <= 1 {
         return;
     }
@@ -129,7 +132,7 @@ pub fn press(app: &mut App, event_loop: &ActiveEventLoop) {
         Some(TabHit::Plus) => {
             shortcuts::handle_menu_action(app, MenuAction::NewTab, event_loop);
         }
-        Some(TabHit::Close(i)) => close_tab(app, i),
+        Some(TabHit::Close(i)) => crate::ui::confirm::show_close_tab(app, i),
         Some(TabHit::Tab(i)) => {
             let now = Instant::now();
             let double = matches!(
@@ -151,11 +154,12 @@ pub fn press(app: &mut App, event_loop: &ActiveEventLoop) {
     app.request_redraw();
 }
 
-/// Middle click in the tab bar closes the tab under the pointer.
+/// Middle click in the tab bar closes the tab under the pointer (with a
+/// confirm, like the ✕ button: the click target sits next to the tab).
 pub fn middle_click(app: &mut App) {
     let x = app.win.cursor_x;
     if let Some(i) = hit(app, x).and_then(TabHit::tab) {
-        close_tab(app, i);
+        crate::ui::confirm::show_close_tab(app, i);
     }
 }
 

@@ -5,7 +5,7 @@ pub mod mouse;
 pub(crate) mod overlays;
 pub mod panes;
 pub mod shortcuts;
-mod tabs;
+pub(crate) mod tabs;
 pub mod windows;
 pub mod window_ops;
 
@@ -331,9 +331,9 @@ impl App {
         // Restore the previous session (windows, tabs, titles, working dirs,
         // scrollback). The first saved window goes into the window we are
         // about to create; the others are opened on `resumed`.
-        // Opt-in (`restore_session = true`): by default each launch starts
-        // with a single plain pane.
-        // After an in-app upgrade the relaunched Rift reopens the session once.
+        // On by default; `restore_session = false` starts each launch with a
+        // single plain pane. After an in-app upgrade the relaunched Rift
+        // reopens the session once regardless.
         let after_upgrade = crate::update::ui::take_restore_marker();
         let file = if config.restore_session || after_upgrade { crate::tools::session::load_session_file() } else { None };
         let restore_focus = file.as_ref().map(|f| f.focused).filter(|f| *f > 0);
@@ -447,10 +447,26 @@ impl App {
         self.content_area_for(w, h)
     }
 
-    /// Content area for a window of `w` x `h` physical pixels: what is left
-    /// after the tab bar, the HUD strip, the agents dock (left), the chat dock
-    /// (right) and the docked browser. `x` is the left edge of the first pane.
+    /// Content area for a window of `w` x `h` physical pixels: the
+    /// [`App::chrome_area_for`] region minus the window padding
+    /// (`window_padding_x/y`). `x` is the left edge of the first pane's text.
     pub fn content_area_for(&self, w: usize, h: usize) -> crate::window::PaneRect {
+        let (cw, ch) = (self.win.renderer.cell_width(), self.win.renderer.cell_height());
+        self.padding().apply(self.chrome_area_for(w, h), cw, ch)
+    }
+
+    /// Window content padding in physical pixels (config, display scale).
+    pub fn padding(&self) -> crate::window::Padding {
+        let scale = self.win.window.as_ref().map_or(1.0, |w| w.scale_factor());
+        let c = &self.config;
+        crate::window::Padding::from_logical(c.window_padding_x, c.window_padding_y, c.window_padding_balance, scale)
+    }
+
+    /// What is left after the tab bar, the HUD strip, the agents dock (left),
+    /// the chat dock (right) and the docked browser, before padding: `x` is
+    /// the agents dock's right edge, `y` the tab bar height. The padding
+    /// between this and [`App::content_area_for`] shows the terminal bg.
+    pub fn chrome_area_for(&self, w: usize, h: usize) -> crate::window::PaneRect {
         let tbh = self.tab_bar_height();
         let ch = self.win.renderer.cell_height();
         let hud_h = if self.win.hud_visible { ch * 3 + 20 } else { 0 };
@@ -476,6 +492,17 @@ impl App {
         Some((pane, row, col))
     }
 
+    /// Pane under window pixel `(x, y)`; a point in the window padding maps
+    /// to the nearest pane. None above the content (tab bar).
+    pub fn pane_at_point(&self, x: usize, y: usize) -> Option<usize> {
+        if y < self.tab_bar_height() {
+            return None;
+        }
+        let area = self.content_area();
+        let (x, y) = area.clamp_point(x, y);
+        self.win.wm.active_tab().pane_at(area, x, y)
+    }
+
     /// Map a window pixel to (row, col) inside the active pane.
     pub fn pixel_to_cell(&self, px: usize, py: usize) -> (usize, usize) {
         let cw = self.win.renderer.cell_width().max(1);
@@ -486,9 +513,7 @@ impl App {
             .find(|(_, _, active)| *active)
             .map(|(_, r, _)| r)
             .unwrap_or(area);
-        let col = px.saturating_sub(rect.x) / cw;
-        let row = py.saturating_sub(rect.y) / ch;
-        (row, col)
+        rect.cell_at(px, py, cw, ch)
     }
 
     fn update_resize_cursor(&self) {
@@ -608,7 +633,7 @@ impl App {
                 if self.win.cursor_y >= self.tab_bar_height() {
                     let area = self.content_area();
                     let old_hover = self.win.hover_pane;
-                    self.win.hover_pane = self.win.wm.active_tab().pane_at(area, self.win.cursor_x, self.win.cursor_y);
+                    self.win.hover_pane = self.pane_at_point(self.win.cursor_x, self.win.cursor_y);
                     let old_border = self.win.hover_border;
                     self.win.hover_border = self.win.wm.active_tab().border_at(area, self.win.cursor_x, self.win.cursor_y, 4).map(|(b, _)| b);
                     if (old_hover != self.win.hover_pane || old_border != self.win.hover_border)
@@ -723,7 +748,7 @@ impl App {
                                 return;
                             }
                             // Click in content area: focus the pane under the cursor
-                            if let Some(idx) = self.win.wm.active_tab().pane_at(area, self.win.cursor_x, self.win.cursor_y) {
+                            if let Some(idx) = self.pane_at_point(self.win.cursor_x, self.win.cursor_y) {
                                 if idx != self.win.wm.active_tab().active {
                                     panes::focus_pane_idx(self, idx);
                                     self.request_redraw();

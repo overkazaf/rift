@@ -5,7 +5,7 @@
 //! process-wide inbox and the thread wakes the event loop (`crate::wake`),
 //! which drains it in [`poll`].
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use winit::event_loop::ActiveEventLoop;
@@ -37,7 +37,21 @@ static FETCHING: AtomicBool = AtomicBool::new(false);
 /// Purposes waiting for the fetch in flight.
 static WAITING: Mutex<Vec<Purpose>> = Mutex::new(Vec::new());
 static INSTALLING: AtomicBool = AtomicBool::new(false);
+/// `unix_now()` when the install started; lets [`poll`] release the gate if
+/// the worker never posts its result.
+static INSTALL_STARTED: AtomicU64 = AtomicU64::new(0);
 static STARTUP_CHECKED: AtomicBool = AtomicBool::new(false);
+
+/// Generous (big downloads over slow links are normal); only a worker that is
+/// never coming back should hit this. A finished one posts `Msg::Installed`,
+/// which clears both the gate and this deadline.
+const INSTALL_DEADLINE_SECS: u64 = 600;
+
+/// Has an install that started at `start` (`unix_now()` seconds, 0 = none)
+/// outlived [`INSTALL_DEADLINE_SECS`] without reporting back?
+fn install_expired(start: u64, now: u64) -> bool {
+    start > 0 && now.saturating_sub(start) >= INSTALL_DEADLINE_SECS
+}
 
 /// Answer handlers for the update dialogs.
 pub enum UpgradeConfirm {
@@ -147,6 +161,14 @@ pub fn take_restore_marker() -> bool {
 
 /// Drain finished jobs; kick off the quiet daily check. Never blocks.
 pub fn poll(app: &mut App, event_loop: &ActiveEventLoop) {
+    // Watchdog: only the worker clears INSTALLING (with its result), so a
+    // worker hung on the network would disable upgrades for the rest of the
+    // session. Release the gate once the deadline passes without a result.
+    if INSTALLING.load(Ordering::SeqCst) && install_expired(INSTALL_STARTED.load(Ordering::SeqCst), unix_now()) {
+        INSTALLING.store(false, Ordering::SeqCst);
+        INSTALL_STARTED.store(0, Ordering::SeqCst);
+        log::warn!("upgrade worker silent for {}s; re-enabling upgrades", INSTALL_DEADLINE_SECS);
+    }
     if !STARTUP_CHECKED.swap(true, Ordering::SeqCst) && app.config.check_updates {
         let stamp = state_file("last-update-check");
         let last = stamp.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| s.trim().parse().ok());
@@ -173,6 +195,7 @@ pub fn poll(app: &mut App, event_loop: &ActiveEventLoop) {
             Msg::Fetched(_, Err(e)) => notice(app, "Couldn't check for updates", &[e, format!("Releases: {}", release::RELEASES_PAGE)], Tone::Warning),
             Msg::Installed(res) => {
                 INSTALLING.store(false, Ordering::SeqCst);
+                INSTALL_STARTED.store(0, Ordering::SeqCst);
                 on_installed(app, event_loop, res);
             }
         }
@@ -300,6 +323,7 @@ fn start_install(app: &mut App, tag: &str) {
         notice(app, "Upgrade in progress", &["An upgrade is already running.".into()], Tone::Neutral);
         return;
     }
+    INSTALL_STARTED.store(unix_now(), Ordering::SeqCst);
     let ver = r.version_str();
     std::thread::Builder::new()
         .name("rift-upgrade".into())
@@ -375,6 +399,16 @@ mod tests {
         assert!(!check_due(Some(1_000_000), 1_000_000 + day - 1));
         assert!(check_due(Some(1_000_000), 1_000_000 + day));
         assert!(check_due(Some(2_000_000), 1_000_000), "clock went backwards");
+    }
+
+    #[test]
+    fn install_watchdog_releases_gate_after_deadline() {
+        let now = 1_000_000;
+        assert!(!install_expired(0, now), "no install in flight");
+        assert!(!install_expired(now, now));
+        assert!(!install_expired(now, now + INSTALL_DEADLINE_SECS - 1));
+        assert!(install_expired(now, now + INSTALL_DEADLINE_SECS));
+        assert!(install_expired(now, now + INSTALL_DEADLINE_SECS + 5));
     }
 
     #[test]
