@@ -7,6 +7,20 @@
 //! correct flow control for `yes` / `cat big.log`. Memory is therefore capped at
 //! roughly `CHANNEL_CHUNKS * READ_CHUNK` (4 MB) per pane regardless of UI stalls.
 //!
+//! Input path: `write()` never touches the master fd from the caller's thread
+//! (which is always the main/UI thread). It enqueues into an unbounded channel
+//! that a dedicated `pty-writer` thread drains into the master, preserving
+//! order - the same shape the SSH panes already use. Before this, a blocking
+//! `write_all` on the main thread could deadlock the whole app: the main
+//! thread is also the *only* drainer of the output channel, so one blocked
+//! write stopped output parsing, the reader channel filled, the kernel tty
+//! buffers filled, the child blocked on output and stopped reading stdin -
+//! and the input write itself never completed (the unquittable 178 s hang of
+//! 2026-11-07; the tty is canonical, so newline-terminated input piles into
+//! its read queue within ~1 MB once the child stops reading). Symmetrically
+//! to the output side, more than [`INPUT_HIGH_WATER`] (4 MB) of unwritten
+//! input is dropped and surfaced as a toast instead of queued.
+//!
 //! The reader polls the master fd with a short timeout (`READER_POLL_MS`)
 //! instead of blocking in `read()`, so it can check the shutdown flag set by
 //! `Drop` and exit even when *no EOF can arrive*: background jobs (`cmd &`,
@@ -21,8 +35,8 @@
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::io::{AsRawFd, FromRawFd};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -33,6 +47,15 @@ use winit::event_loop::EventLoopProxy;
 pub const READ_CHUNK: usize = 64 * 1024;
 /// Channel capacity in chunks (64 x 64 KB = 4 MB worst case in flight).
 pub const CHANNEL_CHUNKS: usize = 64;
+/// Input is chunked at this size so [`Pty::write`] can track how much is
+/// queued and drop the tail once the high-water mark is exceeded.
+pub const INPUT_CHUNK: usize = READ_CHUNK;
+/// More queued-but-unwritten input than this (the mirror of the output side's
+/// `CHANNEL_CHUNKS * READ_CHUNK` cap) is dropped instead of queued, and the
+/// drop is surfaced to the UI via [`Pty::take_write_error`]. A shell that has
+/// stopped reading must never cost the main thread anything - but it also
+/// must not be able to balloon the queue without bound.
+pub const INPUT_HIGH_WATER: usize = 4 * 1024 * 1024;
 /// Grace period between SIGHUP and SIGKILL when a pane is closed.
 const KILL_GRACE: Duration = Duration::from_secs(2);
 /// Delay between the child exiting and the exit being published, so the reader
@@ -57,7 +80,13 @@ struct ChildState {
 }
 
 pub struct Pty {
-    writer: Box<dyn Write + Send>,
+    /// Input queue for the `pty-writer` thread, in write order.
+    tx: mpsc::Sender<Vec<u8>>,
+    /// Bytes queued but not yet handed to the master fd by the writer thread.
+    pending_input: Arc<AtomicUsize>,
+    /// Set once (until consumed) when input had to be dropped because the
+    /// shell stopped reading; consumed by the UI as a toast.
+    write_error: Arc<Mutex<Option<String>>>,
     master: Box<dyn MasterPty + Send>,
     rx: mpsc::Receiver<Vec<u8>>,
     /// True while a wake-up for pending data is already in flight; keeps the
@@ -73,6 +102,9 @@ pub struct Pty {
     /// the leak-regression test below polls `is_finished()` on it.
     #[allow(dead_code)]
     reader_thread: Option<thread::JoinHandle<()>>,
+    /// Same detach-on-drop contract as `reader_thread`.
+    #[allow(dead_code)]
+    writer_thread: Option<thread::JoinHandle<()>>,
 }
 
 impl Pty {
@@ -127,7 +159,7 @@ impl Pty {
             return Err(format!("dup master fd: {}", std::io::Error::last_os_error()));
         }
         let mut reader = unsafe { File::from_raw_fd(reader_fd) };
-        let writer = pair.master.take_writer().map_err(|e| format!("take writer: {e}"))?;
+        let mut writer = pair.master.take_writer().map_err(|e| format!("take writer: {e}"))?;
 
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(CHANNEL_CHUNKS);
         let wake_pending = Arc::new(AtomicBool::new(false));
@@ -194,6 +226,39 @@ impl Pty {
             })
             .map_err(|e| format!("reader thread: {e}"))?;
 
+        // The writer thread owns the master-side writer: input writes used to
+        // run a blocking `write_all` on the caller's (always main/UI) thread,
+        // and a child that stops reading stdin - Ctrl+S flow control, or a
+        // child blocked on a full output queue of its own - filled the tty's
+        // canonical read queue and froze the whole app inside that write (the
+        // unquittable 178 s hang of 2026-11-07). Enqueue + drain here instead,
+        // the same shape the SSH panes already use (network/ssh/session.rs).
+        let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>();
+        let pending_input = Arc::new(AtomicUsize::new(0));
+        let write_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let writer_shutdown = shutdown.clone();
+        let writer_pending = pending_input.clone();
+        let writer_thread = thread::Builder::new()
+            .name("pty-writer".into())
+            .spawn(move || {
+                // Dropping the `Pty` drops the sender, so `recv` errs once the
+                // queued jobs are drained and the loop exits - the writer then
+                // drops HERE, inside this thread. Its `Drop` writes `\n` + the
+                // VEOF char (portable-pty's UnixMasterWriter), which is the EOF
+                // a foreground reader gets when a pane closes.
+                while let Ok(job) = input_rx.recv() {
+                    if writer_shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if writer.write_all(&job).and_then(|_| writer.flush()).is_err() {
+                        break; // EIO: slave closed (child gone). Stay silent;
+                        // the rx side is gone too, so queued jobs free up.
+                    }
+                    writer_pending.fetch_sub(job.len(), Ordering::Relaxed);
+                }
+            })
+            .map_err(|e| format!("writer thread: {e}"))?;
+
         let state = Arc::new(ChildState { code: AtomicI64::new(RUNNING), reaped: AtomicBool::new(false) });
         {
             let state = state.clone();
@@ -212,7 +277,19 @@ impl Pty {
                 .map_err(|e| format!("reaper thread: {e}"))?;
         }
 
-        Ok(Self { writer, master: pair.master, rx, wake_pending, shutdown, pid, state, reader_thread: Some(reader_thread) })
+        Ok(Self {
+            tx: input_tx,
+            pending_input,
+            write_error,
+            master: pair.master,
+            rx,
+            wake_pending,
+            shutdown,
+            pid,
+            state,
+            reader_thread: Some(reader_thread),
+            writer_thread: Some(writer_thread),
+        })
     }
 
     #[allow(dead_code)]
@@ -283,9 +360,45 @@ impl Pty {
         }
     }
 
+    /// Queue input for the `pty-writer` thread; never blocks the caller
+    /// (always the main/UI thread), whatever the child is doing with its
+    /// stdin. Hard I/O errors stay silent, as they always have - a dead child
+    /// is already announced by the exit banner.
+    ///
+    /// Once more than [`INPUT_HIGH_WATER`] is queued the tail is dropped
+    /// (flagged via [`Self::take_write_error`]) instead of ballooning the
+    /// queue: a shell that stopped reading input must not cost the main
+    /// thread anything, but it cannot be allowed unbounded memory either.
     pub fn write(&mut self, data: &[u8]) {
-        let _ = self.writer.write_all(data);
-        let _ = self.writer.flush();
+        for chunk in data.chunks(INPUT_CHUNK) {
+            if self.pending_input.load(Ordering::Relaxed) >= INPUT_HIGH_WATER {
+                self.flag_write_error();
+                return;
+            }
+            self.pending_input.fetch_add(chunk.len(), Ordering::Relaxed);
+            if self.tx.send(chunk.to_vec()).is_err() {
+                // Pane is closing; the writer thread already exited.
+                self.pending_input.fetch_sub(chunk.len(), Ordering::Relaxed);
+                return;
+            }
+        }
+    }
+
+    /// Why input was dropped recently, if it was (consumes the flag, so the
+    /// UI surfaces one toast per episode, not one per keystroke).
+    pub fn take_write_error(&self) -> Option<String> {
+        self.write_error.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    fn flag_write_error(&mut self) {
+        let mut slot = self.write_error.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some("Shell isn't reading input (Ctrl+S flow control or a hung program) - excess input was dropped; Ctrl+Q resumes output".into());
+            drop(slot);
+            // Insurance: the writer is normally drained from `about_to_wait`
+            // on the same main thread that just called `write`, but be safe.
+            crate::wake::wake();
+        }
     }
 
     pub fn resize(&self, cols: u16, rows: u16, pixel_width: u16, pixel_height: u16) {
@@ -365,5 +478,90 @@ mod tests {
             done.is_finished(),
             "reader thread leaked: still parked 1.5 s after the pane was dropped while an orphan held the slave tty open"
         );
+    }
+
+    /// Regression for the 2026-11-07 178 s `.hang`: `write` used to run a
+    /// blocking `write_all` on the caller's (always main/UI) thread. The tty
+    /// is canonical: newline-terminated lines move into the read queue, which
+    /// fills within ~1 MB when the child is not reading stdin (Ctrl+S flow
+    /// control, or a child blocked writing output of its own) - and then every
+    /// later master write blocks in the kernel. The main thread froze inside
+    /// that write and could not even quit, because quit handling lives on the
+    /// same thread. `write` must only enqueue and return, whatever the child
+    /// is doing.
+    ///
+    /// (Measured on macOS 26.7: unterminated lines never block - excess chars
+    /// are discarded - so the test input MUST contain newlines to reproduce.)
+    #[test]
+    fn write_returns_promptly_when_child_never_reads() {
+        // `exec sleep 30` never reads stdin; the canonical read queue fills
+        // and every later write would block until the child exits.
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg("exec sleep 30");
+        let mut pty = Pty::spawn_cmd(80, 24, cmd, Arc::new(|| {})).expect("spawn shell");
+
+        let mut block = vec![0u8; 8 * 1024];
+        for (i, b) in block.iter_mut().enumerate() {
+            *b = if i % 64 == 63 { b'\n' } else { b'a' };
+        }
+        let total = 5 * 1024 * 1024;
+        let start = Instant::now();
+        let mut sent = 0;
+        while sent < total {
+            pty.write(&block);
+            sent += block.len();
+        }
+        let elapsed = start.elapsed();
+        let error = pty.take_write_error();
+        drop(pty);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "pty.write blocked for {elapsed:?} on a child that never reads stdin"
+        );
+        // 5 MB of unread input must trip the high-water cap, not balloon the
+        // queue: the tail is dropped and flagged for the UI to surface.
+        assert!(
+            error.is_some(),
+            "no high-water error after pushing {total} bytes into a stdin that is never read"
+        );
+    }
+
+    /// The exact 2026-11-07 `.hang` scene: one pane floods output (`yes`)
+    /// while the user keeps typing. Whether or not anything drains the output
+    /// channel, every input write must stay prompt - the enqueue path must
+    /// not couple to the child's progress.
+    #[test]
+    fn writes_stay_prompt_while_child_floods_output() {
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg("exec yes");
+        let mut pty = Pty::spawn_cmd(80, 24, cmd, Arc::new(|| {})).expect("spawn shell");
+
+        let mut block = vec![0u8; 8 * 1024];
+        for (i, b) in block.iter_mut().enumerate() {
+            *b = if i % 64 == 63 { b'\n' } else { b'a' };
+        }
+        let start = Instant::now();
+        let mut worst = Duration::ZERO;
+        // Phase 1: drain output the way the UI does, keep typing.
+        while start.elapsed() < Duration::from_millis(700) {
+            let t = Instant::now();
+            pty.write(&block);
+            worst = worst.max(t.elapsed());
+            while pty.try_read().is_some() {}
+        }
+        // Phase 2: stop draining entirely (XOFF + paste) and keep typing.
+        while start.elapsed() < Duration::from_millis(1000) {
+            let t = Instant::now();
+            pty.write(&block);
+            worst = worst.max(t.elapsed());
+        }
+        let total = start.elapsed();
+        let error = pty.take_write_error();
+        drop(pty);
+        assert!(worst < Duration::from_millis(20), "a single write took {worst:?}");
+        assert!(total < Duration::from_secs(2), "the whole loop took {total:?}");
+        assert!(error.is_some(), "no high-water error after ~1 s of unread input");
     }
 }
