@@ -1,0 +1,87 @@
+src/review/git.rs
+  dd6b64af35acb473 16-18,39-54,104-107,122-130,646-674
+src/platform/spawn.rs
+  dd6b64af35acb473 9-14,16-17,36-78
+src/workflow/deliver.rs
+  dd6b64af35acb473 9-11,58-62,88
+src/workflow/gitops.rs
+  dd6b64af35acb473 18-20,110-111,122-127,150
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.2.8-ntes.9",
+  "base_commit_sha": "69ad3a2500283e91fe53953ee387f1e7b38b4049",
+  "prompts": {
+    "21a05321224f99d4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "0020f2f1-f523-4169-9e0d-520ce1d7d346",
+        "model": "glm-5.3-flash"
+      },
+      "human_author": "nongjiawu",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 44,
+      "overriden_lines": 0,
+      "per_file_stats": {
+        "docs/index.html": {
+          "accepted_lines": 4
+        },
+        "README.md": {
+          "accepted_lines": 3
+        },
+        "src/network/browser/mod.rs": {
+          "accepted_lines": 2
+        },
+        "scripts/bundle_macos.sh": {
+          "accepted_lines": 35
+        }
+      }
+    },
+    "dd6b64af35acb473": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "92765a11-b6dc-465e-a488-d5ed20f51720",
+        "model": "glm-5.3-flash"
+      },
+      "human_author": "nongjiawu",
+      "messages": [],
+      "total_additions": 135,
+      "total_deletions": 16,
+      "accepted_lines": 145,
+      "overriden_lines": 0,
+      "per_file_stats": {
+        "src/network/browser/mod.rs": {
+          "accepted_lines": 2
+        },
+        "src/workflow/gitops.rs": {
+          "additions": 13,
+          "deletions": 7,
+          "accepted_lines": 12
+        },
+        "src/workflow/deliver.rs": {
+          "additions": 10,
+          "deletions": 4,
+          "accepted_lines": 9
+        },
+        "src/review/git.rs": {
+          "additions": 61,
+          "deletions": 4,
+          "accepted_lines": 61
+        },
+        "scripts/bundle_macos.sh": {
+          "accepted_lines": 9
+        },
+        "src/platform/spawn.rs": {
+          "additions": 51,
+          "deletions": 1,
+          "accepted_lines": 51
+        },
+        "README.md": {
+          "accepted_lines": 1
+        }
+      }
+    }
+  }
+}
