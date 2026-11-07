@@ -6,6 +6,9 @@
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
 use crate::agents::AgentKind;
 
 /// How a prompt reaches an agent.
@@ -52,7 +55,11 @@ pub fn parse_help(kind: AgentKind, help: &str) -> Delivery {
 /// failing CLIs fall back to typing.
 pub fn probe(kind: AgentKind, timeout: Duration) -> Delivery {
     let Some(bin) = crate::agents::launch::find_binary(kind.binary()) else { return Delivery::Typed };
-    let Ok(mut child) = Command::new(bin).arg("--help").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() else {
+    let mut command = Command::new(bin);
+    command.arg("--help").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    command.process_group(0);
+    let Ok(mut child) = command.spawn() else {
         return Delivery::Typed;
     };
     let mut out = child.stdout.take();
@@ -78,8 +85,7 @@ pub fn probe(kind: AgentKind, timeout: Duration) -> Delivery {
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) if start.elapsed() > timeout => {
-                let _ = child.kill();
-                let _ = child.wait();
+                crate::platform::spawn::kill_group(&mut child, Duration::from_secs(2));
                 return Delivery::Typed;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),

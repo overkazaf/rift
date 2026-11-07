@@ -15,6 +15,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
 use super::bestof::{is_candidate_branch, DiffStat, TestStatus};
 use crate::review::diff::{self, ParsedDiff};
 use crate::review::git as rg;
@@ -104,7 +107,8 @@ pub fn run_tests(dir: &Path, cmd: &str, timeout: Duration) -> TestStatus {
 /// `(success, combined output)`.
 pub fn run_shell(dir: &Path, cmd: &str, timeout: Duration) -> Result<(bool, String), String> {
     let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty() && Path::new(s).exists()).unwrap_or_else(|| "/bin/sh".into());
-    let mut child = Command::new(&shell)
+    let mut command = Command::new(&shell);
+    command
         .arg("-l")
         .arg("-c")
         .arg(format!("({cmd}) 2>&1"))
@@ -115,9 +119,12 @@ pub fn run_shell(dir: &Path, cmd: &str, timeout: Duration) -> Result<(bool, Stri
         .env("TERM", "dumb")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("cannot run `{cmd}`: {e}"))?;
+        .stderr(Stdio::null());
+    // Own process group, so a timeout tears down the whole tree (see
+    // platform::spawn::kill_group).
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command.spawn().map_err(|e| format!("cannot run `{cmd}`: {e}"))?;
     let mut stdout = child.stdout.take().ok_or("no stdout")?;
     let reader = std::thread::spawn(move || {
         // Keep the last 256 KB: failures are at the end.
@@ -140,8 +147,7 @@ pub fn run_shell(dir: &Path, cmd: &str, timeout: Duration) -> Result<(bool, Stri
         match child.try_wait() {
             Ok(Some(s)) => break s,
             Ok(None) if start.elapsed() > timeout => {
-                let _ = child.kill();
-                let _ = child.wait();
+                crate::platform::spawn::kill_group(&mut child, Duration::from_secs(2));
                 return Err(format!("`{cmd}` timed out after {} minutes", timeout.as_secs() / 60));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),

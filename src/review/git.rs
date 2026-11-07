@@ -13,6 +13,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
 use super::diff::{FileDiff, FileStatus};
 
 pub const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(90);
@@ -30,6 +33,22 @@ pub struct Output {
 impl Output {
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+}
+
+/// Join a thread, but give up after `limit` (detaching it). After the group
+/// kill the pipes are closed, so the drain ends on its own almost at once;
+/// the bound only covers pathological timing.
+fn join_bounded<T>(handle: std::thread::JoinHandle<T>, limit: Duration) -> Option<T> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if handle.is_finished() {
+            return handle.join().ok();
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -82,6 +101,10 @@ pub fn run(
     for (k, v) in env {
         cmd.env(k, v);
     }
+    // Own process group, so a timeout can kill hooks and filters (which
+    // inherit the group and hold our pipes) instead of just the `git` pid.
+    #[cfg(unix)]
+    cmd.process_group(0);
     let mut child = cmd.spawn().map_err(|e| format!("cannot run git: {e}"))?;
     if let (Some(data), Some(mut si)) = (stdin, child.stdin.take()) {
         std::thread::spawn(move || {
@@ -96,10 +119,15 @@ pub fn run(
             Ok(Some(s)) => break s,
             Ok(None) => {
                 if start.elapsed() > timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    // Do not join the readers: a grandchild (hook, filter) may still hold the
-                    // pipes open; the threads end by themselves when it exits.
+                    // The whole group goes down (git owns it): SIGHUP, then
+                    // SIGKILL after a grace period, so a hook or filter
+                    // holding the pipes dies with git instead of outliving
+                    // the timeout.
+                    crate::platform::spawn::kill_group(&mut child, Duration::from_secs(2));
+                    // Readers now hit EOF; give them a bounded moment to
+                    // finish rather than leaving the join dangling forever.
+                    let _ = join_bounded(out_h, Duration::from_secs(2));
+                    let _ = join_bounded(err_h, Duration::from_secs(2));
                     return Err(format!("git {} timed out after {}s", args.first().unwrap_or(&""), timeout.as_secs()));
                 }
                 std::thread::sleep(Duration::from_millis(5));
@@ -614,5 +642,34 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10), "the child was killed, not waited for");
         let big = run(&r.dir, &["--version"], &[], None, Duration::from_secs(5), 3).unwrap();
         assert!(big.truncated && big.stdout.len() == 3, "output cap flags truncation");
+    }
+
+    #[test]
+    fn timeout_kills_the_hook_process_group_too() {
+        let r = TempRepo::new("hook-group");
+        // A pre-commit hook that sleeps far past the timeout. It is a
+        // grandchild holding our pipes: killing the `git` pid alone leaves it
+        // running (and its `sleep` keeps draining nothing for 20s).
+        let hook = r.dir.join(".git/hooks/pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\necho $$ > hook.pid; sleep 20\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = Instant::now();
+        let e = run(&r.dir, &["commit", "--allow-empty", "-m", "x"], &[], None, Duration::from_secs(1), 4096);
+        assert!(e.unwrap_err().contains("timed out"));
+        assert!(started.elapsed() < Duration::from_secs(10), "the child was killed, not waited for");
+        // The hook must be gone shortly after the timeout. It recorded its
+        // pid before sleeping; poll briefly so the file write is not raced.
+        let pid_file = r.dir.join("hook.pid");
+        for _ in 0..60 {
+            if let Some(pid) = std::fs::read_to_string(&pid_file).ok().and_then(|s| s.trim().parse::<i32>().ok()) {
+                // kill(pid, 0) succeeds only while the process exists.
+                let alive = unsafe { libc::kill(pid, 0) } == 0;
+                assert!(!alive, "pre-commit hook pid {pid} survived the git timeout");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("hook never wrote its pid file");
     }
 }
