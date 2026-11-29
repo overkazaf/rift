@@ -1,5 +1,8 @@
 pub mod toml;
 
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
 #[allow(dead_code)]
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[allow(dead_code)]
@@ -8,6 +11,34 @@ pub const APP_NAME: &str = "rift";
 pub const AUTHOR: &str = "overkazaf";
 #[allow(dead_code)]
 pub const REPO_URL: &str = "https://github.com/overkazaf/rift";
+
+/// Rift's configuration directory (`~/.config/rift`, or platform config dir fallback).
+pub fn rift_dir() -> Option<PathBuf> {
+    dirs::home_dir()
+        .map(|h| h.join(".config").join("rift"))
+        .or_else(|| dirs::config_dir().map(|d| d.join("rift")))
+}
+
+/// Atomically write `bytes` to `path` via a PID- and sequence-unique temporary
+/// file in the same directory followed by `rename`, avoiding partial writes and
+/// multi-instance `.tmp` filename races.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("rift");
+    let tmp = path.with_file_name(format!(".{fname}.{pid}.{seq}.tmp"));
+    let res = std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, path));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
 
 pub fn mod_key() -> &'static str {
     #[cfg(target_os = "macos")]
@@ -132,6 +163,11 @@ pub struct Config {
     /// Notify when a command (OSC 133 block) ran at least this many seconds and
     /// its pane is not in view (`notify_after_secs`, default 10; 0 disables).
     pub notify_after_secs: f64,
+    /// Automatically copy mouse selection to the clipboard on release
+    /// (`copy_on_select`, default `false` on macOS, `true` elsewhere).
+    pub copy_on_select: bool,
+    /// Snap scrollback viewport to the bottom when typing (`scroll_on_input`, default `true`).
+    pub scroll_on_input: bool,
     /// Keyboard settings: `shift_enter`, `option_as_meta`, `[keybindings]` (read-only here).
     pub input: crate::input::InputConfig,
     /// `[ai] consent`: the user's answer to the one-time cloud-AI prompt.
@@ -216,6 +252,8 @@ impl Default for Config {
             font_ligatures: None,
             scrollback_lines: 10_000,
             notify_after_secs: 10.0,
+            copy_on_select: !cfg!(target_os = "macos"),
+            scroll_on_input: true,
             input: crate::input::InputConfig::default(),
             ai_consent: crate::ai::consent::Consent::Unset,
             llm_explicit: false,
@@ -653,5 +691,26 @@ mod tests {
         assert_eq!(c.theme.name, "rift-neon");
         assert_eq!(c.effect, None);
         assert!(c.startup_animation);
+        assert_eq!(c.copy_on_select, !cfg!(target_os = "macos"));
+        assert!(c.scroll_on_input);
+    }
+
+    #[test]
+    fn write_atomic_creates_and_replaces_without_leaving_temp_files() {
+        let dir = std::env::temp_dir().join(format!("rift-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("nested").join("config.toml");
+        write_atomic(&file, b"v1").expect("first write");
+        assert_eq!(std::fs::read(&file).unwrap(), b"v1");
+        write_atomic(&file, b"v2").expect("second write");
+        assert_eq!(std::fs::read(&file).unwrap(), b"v2");
+        let leftovers: Vec<_> = std::fs::read_dir(file.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+        assert!(rift_dir().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

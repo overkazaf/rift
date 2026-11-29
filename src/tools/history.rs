@@ -57,9 +57,11 @@ pub enum HistoryAction {
     Insert(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ShellKind {
     Zsh,
     Bash,
+    Fish,
 }
 
 impl HistorySearch {
@@ -129,18 +131,19 @@ impl HistorySearch {
         self.entries.get(idx).map(|e| e.command.clone())
     }
 
-    /// Read `~/.zsh_history` or `~/.bash_history` (whichever matches `$SHELL`,
-    /// falling back to the other if that file doesn't exist), aggregating
-    /// repeated commands into a single entry with a running `frequency`.
+    /// Read `~/.zsh_history`, `~/.bash_history`, or `~/.local/share/fish/fish_history`
+    /// (whichever matches `$HISTFILE`/`$SHELL`, falling back to the others if
+    /// missing), aggregating repeated commands into a single entry with a running
+    /// `frequency`.
     pub fn load_history(&mut self) {
         self.entries.clear();
 
         let Some((path, kind)) = detect_shell_history_path() else {
-            log::warn!("Smart History: no shell history file found (~/.zsh_history or ~/.bash_history)");
+            log::warn!("Smart History: no shell history file found (~/.zsh_history, ~/.bash_history, or fish_history)");
             return;
         };
-        let content = match std::fs::read_to_string(&path) {
-            Ok(c) => c,
+        let raw = match std::fs::read(&path) {
+            Ok(b) => b,
             Err(e) => {
                 log::warn!("Smart History: failed to read {}: {e}", path.display());
                 return;
@@ -148,8 +151,9 @@ impl HistorySearch {
         };
 
         let mut parsed = match kind {
-            ShellKind::Zsh => parse_zsh_history(&content),
-            ShellKind::Bash => parse_bash_history(&content),
+            ShellKind::Zsh => parse_zsh_history_bytes(&raw),
+            ShellKind::Bash => parse_bash_history(&String::from_utf8_lossy(&raw)),
+            ShellKind::Fish => parse_fish_history(&String::from_utf8_lossy(&raw)),
         };
 
         // Keep only the most recent N logical lines (oldest-first order, so
@@ -256,7 +260,7 @@ impl HistorySearch {
         let rows_area = Rect::new(body.x, body.y + tk.input_h + tk.sp.sm, body.w, body.h.saturating_sub(tk.input_h + tk.sp.sm));
 
         if self.entries.is_empty() {
-            cx.empty_state(rows_area, "No shell history found", "Looked in ~/.zsh_history and ~/.bash_history");
+            cx.empty_state(rows_area, "No shell history found", "Looked in zsh, bash, and fish history files");
             return;
         }
         if self.filtered.is_empty() {
@@ -413,12 +417,14 @@ fn format_time_ago(timestamp: u64) -> String {
 }
 
 /// Find the user's shell history file, preferring the shell named by
-/// `$HISTFILE`/`$SHELL`, falling back to whichever of the two exists.
+/// `$HISTFILE`/`$SHELL`, falling back to whichever of zsh/bash/fish exists.
 fn detect_shell_history_path() -> Option<(PathBuf, ShellKind)> {
     if let Ok(histfile) = std::env::var("HISTFILE") {
         let p = PathBuf::from(&histfile);
         if p.exists() {
-            let kind = if histfile.contains("bash") {
+            let kind = if histfile.contains("fish") {
+                ShellKind::Fish
+            } else if histfile.contains("bash") {
                 ShellKind::Bash
             } else {
                 ShellKind::Zsh
@@ -431,35 +437,72 @@ fn detect_shell_history_path() -> Option<(PathBuf, ShellKind)> {
     let preferred = shell_kind_from_env();
     let zsh_path = home.join(".zsh_history");
     let bash_path = home.join(".bash_history");
+    let fish_path = fish_history_path(&home);
 
-    match preferred {
-        ShellKind::Zsh => {
-            if zsh_path.exists() {
-                return Some((zsh_path, ShellKind::Zsh));
-            }
-            if bash_path.exists() {
-                return Some((bash_path, ShellKind::Bash));
-            }
-        }
-        ShellKind::Bash => {
-            if bash_path.exists() {
-                return Some((bash_path, ShellKind::Bash));
-            }
-            if zsh_path.exists() {
-                return Some((zsh_path, ShellKind::Zsh));
-            }
+    let candidates = match preferred {
+        ShellKind::Zsh => [
+            (zsh_path, ShellKind::Zsh),
+            (bash_path, ShellKind::Bash),
+            (fish_path, ShellKind::Fish),
+        ],
+        ShellKind::Bash => [
+            (bash_path, ShellKind::Bash),
+            (zsh_path, ShellKind::Zsh),
+            (fish_path, ShellKind::Fish),
+        ],
+        ShellKind::Fish => [
+            (fish_path, ShellKind::Fish),
+            (zsh_path, ShellKind::Zsh),
+            (bash_path, ShellKind::Bash),
+        ],
+    };
+    candidates.into_iter().find(|(p, _)| p.exists())
+}
+
+fn fish_history_path(home: &std::path::Path) -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        if !xdg.trim().is_empty() {
+            return PathBuf::from(xdg).join("fish").join("fish_history");
         }
     }
-    None
+    home.join(".local").join("share").join("fish").join("fish_history")
 }
 
 fn shell_kind_from_env() -> ShellKind {
     if let Ok(shell) = std::env::var("SHELL") {
+        if shell.contains("fish") {
+            return ShellKind::Fish;
+        }
         if shell.contains("bash") {
             return ShellKind::Bash;
         }
     }
     ShellKind::Zsh // macOS default since Catalina; also the more feature-rich format to prefer
+}
+
+/// Decode zsh's internal metafication (`0x83` followed by `b` -> `b ^ 0x20`).
+/// Real `~/.zsh_history` files routinely contain metafied bytes for non-ASCII
+/// UTF-8 sequences and special chars, which causes `read_to_string` to fail.
+pub(crate) fn unmetafy_zsh(raw: &[u8]) -> Vec<u8> {
+    const META: u8 = 0x83;
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == META && i + 1 < raw.len() {
+            out.push(raw[i + 1] ^ 0x20);
+            i += 2;
+        } else {
+            out.push(raw[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn parse_zsh_history_bytes(raw: &[u8]) -> Vec<(String, Option<u64>)> {
+    let decoded = unmetafy_zsh(raw);
+    let content = String::from_utf8_lossy(&decoded);
+    parse_zsh_history(&content)
 }
 
 /// Parse a zsh history file. Supports both plain (`command`) and extended
@@ -525,4 +568,103 @@ fn parse_bash_history(content: &str) -> Vec<(String, Option<u64>)> {
     }
 
     result
+}
+
+/// Parse fish's YAML-like `~/.local/share/fish/fish_history` format:
+/// ```text
+/// - cmd: git status
+///   when: 1700000000
+/// ```
+fn parse_fish_history(content: &str) -> Vec<(String, Option<u64>)> {
+    let mut result: Vec<(String, Option<u64>)> = Vec::new();
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("- cmd: ") {
+            let cmd = unescape_fish_cmd(rest);
+            if !cmd.trim().is_empty() {
+                result.push((cmd, None));
+            }
+        } else if let Some(rest) = line.trim_start().strip_prefix("when:") {
+            if let Ok(ts) = rest.trim().parse::<u64>() {
+                if let Some(last) = result.last_mut() {
+                    last.1 = Some(ts);
+                }
+            }
+        }
+    }
+    result
+}
+
+fn unescape_fish_cmd(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zsh_unmetafy_decodes_utf8_and_extended_history() {
+        // "echo 中文" in UTF-8 has bytes 0xe4 0xb8 0xad 0xe6 0x96 0x87;
+        // zsh metafies bytes like 0x83..0xa2 (e.g. 0x96 -> 0x83, 0x96^0x20=0xb6;
+        // 0x87 -> 0x83, 0x87^0x20=0xa7).
+        let mut raw = b": 1700000001:0;echo ".to_vec();
+        raw.extend_from_slice(&[0xe4, 0xb8, 0xad, 0xe6, 0x83, 0x96 ^ 0x20, 0x83, 0x87 ^ 0x20]);
+        raw.extend_from_slice(b"\n: 1700000002:0;git log \\\n--oneline\n");
+
+        let parsed = parse_zsh_history_bytes(&raw);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0], ("echo 中文".to_string(), Some(1700000001)));
+        assert_eq!(parsed[1], ("git log \n--oneline".to_string(), Some(1700000002)));
+    }
+
+    #[test]
+    fn bash_history_handles_timestamps_and_plain_lines() {
+        let raw = "#1700000010\ncargo test\n# not a timestamp\nls -la\n";
+        let parsed = parse_bash_history(raw);
+        assert_eq!(
+            parsed,
+            vec![
+                ("cargo test".into(), Some(1700000010)),
+                ("# not a timestamp".into(), None),
+                ("ls -la".into(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn fish_history_parses_commands_timestamps_and_escapes() {
+        let raw = "\
+- cmd: echo hello\\nworld
+  when: 1700000100
+- cmd: printf 'a\\\\b'
+  when: 1700000200
+  paths:
+    - /tmp
+";
+        let parsed = parse_fish_history(raw);
+        assert_eq!(
+            parsed,
+            vec![
+                ("echo hello\nworld".into(), Some(1700000100)),
+                ("printf 'a\\b'".into(), Some(1700000200)),
+            ]
+        );
+    }
 }

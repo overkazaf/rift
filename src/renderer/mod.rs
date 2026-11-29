@@ -220,27 +220,87 @@ impl Profiler {
     }
 }
 
-/// `dst.copy_from_slice(src)`, split over a few threads for large frames: the
-/// copy is memory-bandwidth bound and a single core cannot saturate the bus.
+/// Zero-spawn frame copy (`memcpy` is SIMD-vectorized and avoids OS thread
+/// creation overhead on every frame).
+#[inline]
 fn copy_frame(dst: &mut [u32], src: &[u32]) {
-    const PAR_MIN: usize = 1 << 21;
-    let n = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4);
-    if dst.len() < PAR_MIN || n < 2 {
-        dst.copy_from_slice(src);
-        return;
-    }
-    let chunk = dst.len().div_ceil(n);
-    std::thread::scope(|sc| {
-        let mut parts = dst.chunks_mut(chunk).zip(src.chunks(chunk));
-        let first = parts.next();
-        for (d, s) in parts {
-            sc.spawn(move || d.copy_from_slice(s));
-        }
-        if let Some((d, s)) = first {
-            d.copy_from_slice(s);
-        }
-    });
+    dst.copy_from_slice(src);
 }
+
+/// Borrowed view of visible terminal rows without allocating a `Vec` in the
+/// common live-screen (non-scrolled, non-folded) case.
+pub(super) enum VisibleRows<'a> {
+    Slice(&'a [Vec<Cell>]),
+    Vec(Vec<&'a Vec<Cell>>),
+}
+
+impl<'a> VisibleRows<'a> {
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Slice(s) => s.len(),
+            Self::Vec(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    pub fn row(&self, i: usize) -> &'a [Cell] {
+        match self {
+            Self::Slice(s) => &s[i],
+            Self::Vec(v) => v[i],
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, i: usize) -> Option<&'a [Cell]> {
+        match self {
+            Self::Slice(s) => s.get(i).map(Vec::as_slice),
+            Self::Vec(v) => v.get(i).map(|r| r.as_slice()),
+        }
+    }
+}
+
+/// Detect whether `new_hashes` is a vertical scroll of `old_hashes` by `delta`
+/// rows (`> 0` = scrolled up, `< 0` = scrolled down). Returns the shift that
+/// maximizes matching rows when at least 2 rows match.
+fn detect_scroll_shift(old: &[u64], new: &[u64]) -> Option<isize> {
+    let n = new.len();
+    if old.len() != n || n < 4 {
+        return None;
+    }
+    let max_k = (n / 2).min(16);
+    let mut best_delta = 0isize;
+    let mut best_matches = 1usize;
+    // Scroll up (+k): new[r] == old[r + k]
+    for k in 1..=max_k {
+        let mut m = 0usize;
+        for r in 0..(n - k) {
+            if new[r] == old[r + k] {
+                m += 1;
+            }
+        }
+        if m > best_matches {
+            best_matches = m;
+            best_delta = k as isize;
+        }
+    }
+    // Scroll down (-k): new[r + k] == old[r]
+    for k in 1..=max_k {
+        let mut m = 0usize;
+        for r in 0..(n - k) {
+            if new[r + k] == old[r] {
+                m += 1;
+            }
+        }
+        if m > best_matches {
+            best_matches = m;
+            best_delta = -(k as isize);
+        }
+    }
+    (best_delta != 0).then_some(best_delta)
+}
+
+const GID_CACHE_CAP: usize = 2048;
 
 /// Marker for "no damage cache" (external buffers, tests): every row is dirty.
 const NO_CACHE: usize = usize::MAX;
@@ -263,8 +323,20 @@ pub struct Renderer {
     /// True while the current frame is a full redraw (all rows dirty).
     full_frame: bool,
     tab_sig: u64,
+    /// Signature of split chrome & scrollbar state (detects when the GPU UI
+    /// layer needs repainting vs terminal-only frames).
+    chrome_sig: u64,
+    /// True when the CPU UI layer (tab bar, overlays, borders, scrollbar,
+    /// Kitty images) needs repainting & upload on the GPU path.
+    ui_dirty: bool,
     /// Per pane (index within the active tab) -> per visible row hash.
     pane_rows: HashMap<usize, Vec<u64>>,
+    /// Per pane -> pure row hashes (excluding scrollback-indicator overlay)
+    /// used for vertical scroll-shift reuse.
+    pane_base_rows: HashMap<usize, Vec<u64>>,
+    /// Per pane -> whether the scrollback indicator was painted on `0..ind_rows`
+    /// in the previous frame.
+    pane_had_indicator: HashMap<usize, bool>,
     cur_pane: usize,
     /// View row holding the live cursor in the pane being rendered (differs
     /// from `cursor_row` when collapsed blocks shift rows).
@@ -285,6 +357,10 @@ pub struct Renderer {
     /// Hover / drag / scrollbar state for the software-drawn chrome; set by
     /// the app right before each frame.
     pub chrome: crate::ui::tabbar::ChromeUi,
+    /// Horizontal tab-bar scroll offset when tabs overflow `MIN_TAB_COLS`.
+    pub tab_scroll: usize,
+    /// Extra vertical padding added to `cell_height()` for the tab bar (scaled for DPI).
+    pub tab_bar_pad: usize,
     pub prof: Option<Profiler>,
     /// Shaping engine and cache for programming ligatures.
     shaper: shape::Shaper,
@@ -306,8 +382,10 @@ pub struct Renderer {
     hl_rows: HashMap<usize, Vec<cells::HlRect>>,
     #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     hl_hash: HashMap<usize, u64>,
-    /// Glyph bitmaps of shaped (ligature) glyphs for the CPU path.
-    gid_cache: HashMap<(usize, u16, u8), font::GidBitmap>,
+    /// Glyph bitmaps of shaped (ligature) glyphs for the CPU path (bounded LRU).
+    gid_cache: font::TwoGenCache<(usize, u16, u8), font::GidBitmap>,
+    /// Reusable per-row scratch buffers (zero heap allocations per dirty row).
+    scratch: cells::RowScratch,
     /// Text selection painted *behind* the glyphs of pane `sel_pane` (cell
     /// background pass, both CPU and GPU paths). Set by the app each frame.
     sel: Option<crate::window::Selection>,
@@ -349,7 +427,11 @@ impl Renderer {
             force_full: true,
             full_frame: true,
             tab_sig: 0,
+            chrome_sig: 0,
+            ui_dirty: true,
             pane_rows: HashMap::new(),
+            pane_base_rows: HashMap::new(),
+            pane_had_indicator: HashMap::new(),
             cur_pane: NO_CACHE,
             view_cursor_row: 0,
             dirty_rows: Vec::new(),
@@ -360,6 +442,8 @@ impl Renderer {
             pal_over: Vec::new(),
             link_hover: None,
             chrome: Default::default(),
+            tab_scroll: 0,
+            tab_bar_pad: 16,
             prof: if std::env::var("RIFT_PROFILE").map_or(false, |v| v == "1") {
                 Some(Profiler::default())
             } else {
@@ -376,7 +460,8 @@ impl Renderer {
             hl_pane: usize::MAX,
             hl_rows: HashMap::new(),
             hl_hash: HashMap::new(),
-            gid_cache: HashMap::new(),
+            gid_cache: font::TwoGenCache::new(GID_CACHE_CAP),
+            scratch: cells::RowScratch::default(),
             sel: None,
             sel_pane: usize::MAX,
             sel_bg: (0, 0, 0),
@@ -395,6 +480,32 @@ impl Renderer {
             g.color_atlas.clear();
         }
         self.invalidate();
+    }
+
+    /// Re-initialize the font only when the resolved path or pixel size
+    /// actually changed (eliminates redundant font reloads during startup).
+    #[allow(dead_code)] // Called by Wave 2 `app-integrator`
+    pub fn reinit_font_if_needed(&mut self, font_path: &str, font_size: f32) -> bool {
+        if self.font.primary_path() == std::path::Path::new(font_path)
+            && (self.font.font_size() - font_size).abs() < 0.01
+        {
+            return false;
+        }
+        self.reinit_font(font_path, font_size);
+        true
+    }
+
+    /// Whether the CPU UI layer (tab bar, overlays, split chrome, scrollbar,
+    /// Kitty images) needs repainting & upload on the GPU path.
+    #[allow(dead_code)] // Called by Wave 2 `app-integrator`
+    pub fn ui_dirty(&self) -> bool {
+        self.ui_dirty
+    }
+
+    /// Force the next GPU frame to repaint & upload the CPU UI layer.
+    #[allow(dead_code)] // Called by Wave 2 `app-integrator`
+    pub fn mark_ui_dirty(&mut self) {
+        self.ui_dirty = true;
     }
 
     /// Enable / disable ligature shaping (config `font_ligatures`).
@@ -428,6 +539,7 @@ impl Renderer {
     /// Drop all cached pixels/hashes; the next frame is a full redraw.
     pub fn invalidate(&mut self) {
         self.force_full = true;
+        self.ui_dirty = true;
         self.tiles.clear();
     }
 
@@ -437,10 +549,14 @@ impl Renderer {
     /// stay (they do not depend on geometry).
     pub fn invalidate_all(&mut self) {
         self.force_full = true;
+        self.ui_dirty = true;
         self.back.clear();
         self.pane_rows.clear();
+        self.pane_base_rows.clear();
+        self.pane_had_indicator.clear();
         self.frame_sig = u64::MAX;
         self.tab_sig = u64::MAX;
+        self.chrome_sig = u64::MAX;
     }
 
     /// Record a profiling sample (no-op unless RIFT_PROFILE=1).
@@ -470,6 +586,130 @@ impl Renderer {
         self.render_tabbed_with_cmd(wm, content_area, buffer, width, height, false, blocks, SplitUiState::default());
     }
 
+    fn compute_frame_sigs(
+        &self,
+        wm: &WindowManager,
+        content_area: PaneRect,
+        layouts: &[(usize, PaneRect, bool)],
+        w: usize,
+        h: usize,
+        n: usize,
+        cmd_held: bool,
+        split_ui: SplitUiState,
+    ) -> (u64, u64, u64) {
+        let tabs = wm.tab_bar_info();
+        let cw = self.font.cell_width;
+        let ch = self.font.cell_height;
+        let mut sig = mix(0, w as u64);
+        sig = mix(sig, h as u64);
+        sig = mix(sig, n as u64);
+        sig = mix(sig, cw as u64);
+        sig = mix(sig, ch as u64);
+        sig = mix(sig, cmd_held as u64);
+        sig = mix(sig, rgb_bits(self.theme.fg));
+        sig = mix(sig, rgb_bits(self.theme.bg));
+        sig = mix(sig, rgb_bits(self.theme.cursor));
+        for c in self.theme.palette { sig = mix(sig, rgb_bits(c)); }
+        for v in [content_area.x, content_area.y, content_area.width, content_area.height] {
+            sig = mix(sig, v as u64);
+        }
+        for (idx, rect, is_active) in layouts {
+            for v in [*idx, rect.x, rect.y, rect.width, rect.height, *is_active as usize] {
+                sig = mix(sig, v as u64);
+            }
+        }
+        let mut tsig = mix(sig, tabs.len() as u64);
+        for (title, active) in &tabs {
+            for b in title.bytes() { tsig = mix(tsig, b as u64); }
+            tsig = mix(tsig, *active as u64 + 0x100);
+        }
+        tsig = mix(tsig, self.chrome.tab_sig());
+        tsig = mix(tsig, self.tab_scroll as u64);
+        tsig = mix(tsig, self.tab_bar_pad as u64);
+
+        let mut csig = mix(sig, split_ui.zoomed as u64);
+        csig = mix(csig, split_ui.hover_pane.map_or(u64::MAX, |v| v as u64));
+        csig = mix(csig, split_ui.hover_border.map_or(u64::MAX, |v| v as u64));
+        csig = mix(csig, split_ui.dragging_border.map_or(u64::MAX, |v| v as u64));
+        if let Some(bar) = self.chrome.scrollbar {
+            csig = mix(csig, bar.pane as u64);
+            csig = mix(csig, bar.alpha as u64);
+            csig = mix(csig, bar.emphasized as u64);
+            if let Some(pane) = wm.active_tab().pane(bar.pane) {
+                csig = mix(csig, pane.terminal.scroll_offset as u64);
+                csig = mix(csig, pane.terminal.scrollback_len() as u64);
+            }
+        }
+        (sig, tsig, csig)
+    }
+
+    /// GPU terminal-only fast path: when GPU text is active and neither the
+    /// layout, tab bar, split chrome, scrollbar, nor Kitty images changed (and
+    /// the caller has no dirty UI overlays), updates ONLY the GPU instance
+    /// slots and returns `false` — skipping `copy_frame` and `GpuCore::sync_ui`
+    /// completely (zero CPU framebuffer touch / upload).
+    ///
+    /// Returns `true` when the CPU UI layer must be rendered and uploaded via
+    /// [`Self::render_tabbed_with_cmd`].
+    #[cfg(feature = "gpu")]
+    #[allow(dead_code)] // Called by Wave 2 `app-integrator`
+    pub fn render_terminal_only(
+        &mut self,
+        wm: &WindowManager,
+        content_area: PaneRect,
+        width: u32,
+        height: u32,
+        cmd_held: bool,
+        split_ui: SplitUiState,
+    ) -> bool {
+        if !self.gpu_text_active() {
+            return true;
+        }
+        let w = width as usize;
+        let h = height as usize;
+        let n = w * h;
+        let layouts = wm.pane_layouts(content_area);
+        let slots = wm.active_tab().layouts(content_area);
+        let active_tab = wm.active_tab();
+        let (sig, tsig, csig) = self.compute_frame_sigs(wm, content_area, &layouts, w, h, n, cmd_held, split_ui);
+
+        let any_images_or_scroll_ind = layouts.iter().any(|(idx, _, _)| {
+            active_tab.pane(*idx).is_some_and(|p| {
+                let t = &p.terminal;
+                t.image_store.has_placements()
+                    || t.is_scrolled_back()
+                    || self.pane_had_indicator.get(idx).copied().unwrap_or(false)
+            })
+        });
+        let full = self.force_full || self.back.len() != n || sig != self.frame_sig;
+        if full || self.ui_dirty || tsig != self.tab_sig || csig != self.chrome_sig || any_images_or_scroll_ind {
+            self.ui_dirty = true;
+            return true;
+        }
+
+        let t_start = Instant::now();
+        self.full_frame = false;
+        if let Some(g) = &mut self.gpu {
+            g.atlas.begin_frame();
+            g.color_atlas.begin_frame();
+        }
+        for (idx, rect, is_active) in layouts.iter() {
+            if let Some(pane) = active_tab.pane(*idx) {
+                self.cur_pane = *idx;
+                self.render_pane_core(&pane.terminal, None, w, h, *rect, *is_active, cmd_held);
+            }
+        }
+        self.cur_pane = NO_CACHE;
+        self.gpu_frame_tail(&layouts, &slots, wm, split_ui.hover_pane);
+        if self.gpu.as_mut().map_or(false, |g| g.take_stale()) {
+            self.force_full = true;
+            self.ui_dirty = true;
+            self.redraw_requested = true;
+        }
+        self.prof_add(Phase::Render, t_start.elapsed());
+        false
+    }
+
     pub fn render_tabbed_with_cmd(
         &mut self,
         wm: &WindowManager,
@@ -488,42 +728,19 @@ impl Renderer {
 
         let bg = pack(self.theme.bg.0, self.theme.bg.1, self.theme.bg.2);
         // The pane area starts below the tab bar plus the window padding.
-        let tab_bar_h = (self.font.cell_height + 16).min(content_area.y);
+        let tab_bar_h = (self.font.cell_height + self.tab_bar_pad).min(content_area.y);
 
         // Text rects (divider inset applied) and the raw split slots they sit
         // in: dimming and divider tints cover the whole slot.
         let layouts = wm.pane_layouts(content_area);
         let slots = wm.active_tab().layouts(content_area);
         let active_tab = wm.active_tab();
-        let tabs = wm.tab_bar_info();
 
         // Everything that forces a full repaint is folded into one signature.
         let cw = self.font.cell_width;
+        #[cfg(feature = "gpu")]
         let ch = self.font.cell_height;
-        let mut sig = mix(0, w as u64);
-        sig = mix(sig, h as u64);
-        sig = mix(sig, n as u64);
-        sig = mix(sig, cw as u64);
-        sig = mix(sig, ch as u64);
-        sig = mix(sig, cmd_held as u64);
-        sig = mix(sig, rgb_bits(self.theme.fg));
-        sig = mix(sig, rgb_bits(self.theme.bg));
-        sig = mix(sig, rgb_bits(self.theme.cursor));
-        for c in self.theme.palette { sig = mix(sig, rgb_bits(c)); }
-        for v in [content_area.x, content_area.y, content_area.width, content_area.height] {
-            sig = mix(sig, v as u64);
-        }
-        for (idx, rect, is_active) in &layouts {
-            for v in [*idx, rect.x, rect.y, rect.width, rect.height, *is_active as usize] {
-                sig = mix(sig, v as u64);
-            }
-        }
-        let mut tsig = mix(sig, tabs.len() as u64);
-        for (title, active) in &tabs {
-            for b in title.bytes() { tsig = mix(tsig, b as u64); }
-            tsig = mix(tsig, *active as u64 + 0x100);
-        }
-        tsig = mix(tsig, self.chrome.tab_sig());
+        let (sig, tsig, csig) = self.compute_frame_sigs(wm, content_area, &layouts, w, h, n, cmd_held, split_ui);
 
         // Effects (GPU shader, or the cheap CPU fallback) post-process the
         // output copy only; the back buffer stays unshaded, so damage
@@ -533,6 +750,7 @@ impl Renderer {
             || sig != self.frame_sig;
         self.force_full = false;
         self.frame_sig = sig;
+        self.chrome_sig = csig;
         self.full_frame = full;
 
         #[cfg(feature = "gpu")]
@@ -545,6 +763,8 @@ impl Renderer {
             back.clear();
             back.resize(n, bg);
             self.pane_rows.clear();
+            self.pane_base_rows.clear();
+            self.pane_had_indicator.clear();
             #[cfg(feature = "gpu")]
             if let (true, Some(g)) = (gpu_on, &mut self.gpu) {
                 // GPU text: pane areas are transparent in the UI layer and
@@ -571,7 +791,7 @@ impl Renderer {
             if let Some(pane) = active_tab.pane(*idx) {
                 let terminal = &pane.terminal;
                 self.cur_pane = *idx;
-                self.render_pane_inner(terminal, &mut back, w, h, *rect, *is_active, cmd_held);
+                self.render_pane_core(terminal, Some(&mut back), w, h, *rect, *is_active, cmd_held);
             }
         }
         self.cur_pane = NO_CACHE;
@@ -586,6 +806,7 @@ impl Renderer {
         // persistent frame into it (cheap memcpy), overlays go on top of that.
         copy_frame(buffer, &back);
         self.back = back;
+        self.ui_dirty = false;
 
         #[cfg(feature = "gpu")]
         if gpu_on {
@@ -679,7 +900,7 @@ impl Renderer {
         let drag_px = pack_rgb(lighten(bar_bg, 22));
 
         let tab_count = tabs.len().max(1);
-        let layout = tabbar::layout(buf_width, tab_count, bar_height);
+        let vp = tabbar::layout_scrolled(buf_width, tab_count, bar_height, cw, self.tab_scroll);
         let show_close = tab_count > 1;
         let close_w = cw * 2;
         let hover = self.chrome.tab_hover;
@@ -687,8 +908,18 @@ impl Renderer {
         // Find active tab index for separator logic
         let active_idx = tabs.iter().position(|(_, a)| *a);
 
-        for (i, (title, is_active)) in tabs.iter().enumerate() {
-            let (x0, x1) = layout.tabs[i];
+        // Overflow scroll chevrons when tabs exceed MIN_TAB_COLS
+        if let Some((a0, a1)) = vp.left_arrow {
+            let gx = a0 + (a1 - a0).saturating_sub(cw) / 2;
+            tabbar::draw_text(buffer, buf_width, buf_height, &mut self.font, "\u{2039}", gx, text_y, a1, active_text);
+        }
+        if let Some((a0, a1)) = vp.right_arrow {
+            let gx = a0 + (a1 - a0).saturating_sub(cw) / 2;
+            tabbar::draw_text(buffer, buf_width, buf_height, &mut self.font, "\u{203a}", gx, text_y, a1, active_text);
+        }
+
+        for &(i, (x0, x1)) in &vp.tabs {
+            let Some((title, is_active)) = tabs.get(i) else { continue };
             if x0 >= buf_width { break; }
             let hovered = hover.and_then(|h| h.tab()) == Some(i);
             let dragging = self.chrome.dragging_tab == Some(i);
@@ -701,11 +932,11 @@ impl Renderer {
                 fill_tab_shape(buffer, buf_width, x0, x1, bar_height, hover_px);
             }
 
-            // Title centered, measured in terminal cells (CJK = 2 cells).
+            // Title centered, measured in terminal cells (CJK = 2 cells), ellipsized on overflow.
             let text_color = if *is_active || hovered { active_text } else { inactive_text };
             let reserve = if show_close { 4 } else { 2 };
             let max_cols = ((x1 - x0) / cw.max(1)).saturating_sub(reserve);
-            let (title_str, cols) = tabbar::fit_title(title, max_cols);
+            let (title_str, cols) = tabbar::fit_title_ellipsized(title, max_cols);
             let text_x = x0 + ((x1 - x0).saturating_sub(cols * cw)) / 2;
             tabbar::draw_text(buffer, buf_width, buf_height, &mut self.font, &title_str, text_x, text_y, x1, text_color);
 
@@ -727,7 +958,7 @@ impl Renderer {
 
         // "+" new-tab button
         {
-            let (p0, p1) = layout.plus;
+            let (p0, p1) = vp.plus;
             let hot = hover == Some(TabHit::Plus);
             let s = (ch + 2).min(p1 - p0).min(bar_height);
             let bx = p0 + (p1 - p0).saturating_sub(s) / 2;
@@ -746,7 +977,7 @@ impl Renderer {
             let label = crate::mcp::overlay::indicator(self.chrome.mcp_clients as usize);
             let w = (tabbar::text_cols(&label) + 2) * cw;
             let x0 = buf_width.saturating_sub(w + cw / 2);
-            if x0 > layout.plus.1 + cw {
+            if x0 > vp.plus.1 + cw {
                 let h = (ch + 2).min(bar_height);
                 let y0 = bar_height.saturating_sub(h) / 2;
                 crate::ui::fill_rect(buffer, buf_width, x0, y0, w, h, pack_rgb(lighten(bar_bg, 14)));
@@ -757,13 +988,12 @@ impl Renderer {
         // Bottom border: 1px line under inactive regions only
         let sep_px = pack_rgb(darken(self.theme.bg, 10));
         let sep_y = bar_height.saturating_sub(1);
-        let (ax0, ax1) = match active_idx {
-            Some(ai) => {
+        let (ax0, ax1) = active_idx
+            .and_then(|ai| vp.tabs.iter().find(|&&(idx, _)| idx == ai).map(|&(_, slot)| slot))
+            .map_or((0, 0), |(x0, x1)| {
                 let m = 4;
-                (layout.tabs[ai].0 + m, layout.tabs[ai].1.saturating_sub(m))
-            }
-            None => (0, 0),
-        };
+                (x0 + m, x1.saturating_sub(m))
+            });
         if ax0 > 0 {
             let off = sep_y * buf_width;
             let end = (off + ax0).min(buffer.len());
@@ -841,10 +1071,25 @@ impl Renderer {
     /// pixels produced for the identical hash last time (the persistent back
     /// buffer), and that anything affecting all rows (theme, font metrics,
     /// layout, Cmd state) is covered by the frame signature.
+    #[allow(clippy::too_many_arguments)]
     fn render_pane_inner(
         &mut self,
         terminal: &Terminal,
         buffer: &mut [u32],
+        buf_width: usize,
+        buf_height: usize,
+        rect: PaneRect,
+        is_active: bool,
+        cmd_held: bool,
+    ) {
+        self.render_pane_core(terminal, Some(buffer), buf_width, buf_height, rect, is_active, cmd_held);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_pane_core(
+        &mut self,
+        terminal: &Terminal,
+        mut buffer: Option<&mut [u32]>,
         buf_width: usize,
         buf_height: usize,
         rect: PaneRect,
@@ -856,11 +1101,13 @@ impl Renderer {
         self.set_screen_state(terminal);
 
         // Collapsed command blocks change which lines are shown (see
-        // blocks_ui::view); otherwise this is the plain screen / scrollback view.
+        // blocks_ui::view); otherwise borrow `terminal.grid` directly when
+        // live (zero Vec allocation) or slice scrollback when scrolled back.
         let folded = crate::blocks_ui::view::folded_view(terminal);
         let visible = match &folded {
-            Some(f) => f.cell_rows(terminal),
-            None => terminal.visible_rows(),
+            Some(f) => VisibleRows::Vec(f.cell_rows(terminal)),
+            None if !terminal.is_scrolled_back() => VisibleRows::Slice(terminal.grid.as_slice()),
+            None => VisibleRows::Vec(terminal.visible_rows()),
         };
         self.view_cursor_row = match &folded {
             Some(f) => crate::blocks_ui::view::row_of_line(&f.rows, terminal.abs_cursor_line())
@@ -911,38 +1158,45 @@ impl Renderer {
         let key = self.cur_pane;
         let use_cache = key != NO_CACHE && !self.full_frame;
         let old_hashes = if use_cache { self.pane_rows.remove(&key).unwrap_or_default() } else { Vec::new() };
+        let old_base = if use_cache { self.pane_base_rows.remove(&key).unwrap_or_default() } else { Vec::new() };
+        let old_had_ind = if use_cache { self.pane_had_indicator.get(&key).copied().unwrap_or(false) } else { false };
         let nrows = visible.len();
         let mut new_hashes: Vec<u64> = Vec::with_capacity(nrows);
+        let mut new_base: Vec<u64> = Vec::with_capacity(nrows);
         let mut dirty = std::mem::take(&mut self.dirty_rows);
         dirty.clear();
         // Selection spans of this pane (the visual shape, see `Selection::row_span`).
         self.sel_spans.clear();
         if let Some(sel) = self.sel.filter(|_| self.sel_pane == self.cur_pane) {
             let row_abs = crate::blocks_ui::view::view_abs_rows(terminal);
-            self.sel_spans.extend(visible.iter().enumerate().map(|(row, cells)| {
-                row_abs.get(row).copied().flatten().and_then(|abs| sel.row_span(abs, cells, terminal.cols))
-            }));
+            for row in 0..nrows {
+                let cells = visible.row(row);
+                self.sel_spans.push(
+                    row_abs.get(row).copied().flatten().and_then(|abs| sel.row_span(abs, cells, terminal.cols)),
+                );
+            }
         }
         let sel_bits = rgb_bits(self.sel_bg);
-        for (row, cells) in visible.iter().enumerate() {
-            let mut h = hash_cells(mix(mix(0, cells.len() as u64), screen_sig), cells, hover_link);
+        for row in 0..nrows {
+            let cells = visible.row(row);
+            let mut base_h = hash_cells(mix(mix(0, cells.len() as u64), screen_sig), cells, hover_link);
             if let Some((c0, c1)) = self.sel_span(row) {
-                h = mix(mix(h, 0x5e1 << 52 | (c0 as u64) << 26 | c1 as u64), sel_bits);
+                base_h = mix(mix(base_h, 0x5e1 << 52 | (c0 as u64) << 26 | c1 as u64), sel_bits);
             }
             if show_cursor && row == view_cursor_row {
-                h = mix(h, 1 << 40 | (terminal.cursor_col as u64) << 8 | terminal.cursor_style as u64);
+                base_h = mix(base_h, 1 << 40 | (terminal.cursor_col as u64) << 8 | terminal.cursor_style as u64);
             }
             if has_images {
                 for col in 0..cells.len() {
                     if let Some(ic) = terminal.image_store.get_cell(row, col) {
-                        h = mix(h, ic.image_id as u64 | (ic.offset_x as u64) << 32);
-                        h = mix(h, ic.offset_y as u64 | (col as u64) << 32);
+                        base_h = mix(base_h, ic.image_id as u64 | (ic.offset_x as u64) << 32);
+                        base_h = mix(base_h, ic.offset_y as u64 | (col as u64) << 32);
                         if let Some(img) = terminal.image_store.get_image(ic.image_id) {
-                            h = mix(h, img.data.as_ptr() as u64);
-                            h = mix(h, (img.width as u64) << 32 | img.height as u64);
-                            h = mix(h, img.data.len() as u64);
+                            base_h = mix(base_h, img.data.as_ptr() as u64);
+                            base_h = mix(base_h, (img.width as u64) << 32 | img.height as u64);
+                            base_h = mix(base_h, img.data.len() as u64);
                             if let Some(p) = &img.placement {
-                                h = mix(h, (p.cell_rows as u64) << 32 | p.cell_cols as u64);
+                                base_h = mix(base_h, (p.cell_rows as u64) << 32 | p.cell_cols as u64);
                             }
                         }
                     }
@@ -951,62 +1205,162 @@ impl Renderer {
             #[cfg(feature = "gpu")]
             {
                 let hl = self.hl_row_hash(row);
-                if hl != 0 { h = mix(h, hl); }
+                if hl != 0 { base_h = mix(base_h, hl); }
             }
+            let mut h = base_h;
             if row < ind_rows { h = mix(h, ind_hash); }
             // Edge rows may carry pane-border pixels that interior rows don't.
             if row == 0 || row + 1 == nrows { h = mix(h, 0xed9e + row.min(1) as u64); }
             dirty.push(old_hashes.get(row) != Some(&h));
             new_hashes.push(h);
+            new_base.push(base_h);
         }
 
         #[cfg(feature = "gpu")]
         let gpu_paint = self.gpu_text_on();
         #[cfg(not(feature = "gpu"))]
         let gpu_paint = false;
+
+        // ── Vertical scroll-shift reuse (CPU `copy_within` / GPU `RowSlot` shift) ──
+        if use_cache && !has_images && old_base.len() == nrows && nrows >= 4 {
+            let unshifted_clean = dirty.iter().filter(|d| !**d).count();
+            if unshifted_clean < nrows {
+                if let Some(delta) = detect_scroll_shift(&old_base, &new_base) {
+                    let k = delta.unsigned_abs();
+                    let mut keep_mask = vec![false; nrows];
+                    let mut shifted_clean = 0usize;
+                    let has_ind_now = indicator.is_some();
+                    if delta > 0 {
+                        for r in 0..(nrows - k) {
+                            let src = r + k;
+                            let ind_safe = (gpu_paint || !old_had_ind || src >= ind_rows)
+                                && (gpu_paint || !has_ind_now || r >= ind_rows);
+                            if ind_safe && new_base[r] == old_base[src] {
+                                keep_mask[r] = true;
+                                shifted_clean += 1;
+                            }
+                        }
+                    } else {
+                        for r in 0..(nrows - k) {
+                            let dst = r + k;
+                            let ind_safe = (gpu_paint || !old_had_ind || r >= ind_rows)
+                                && (gpu_paint || !has_ind_now || dst >= ind_rows);
+                            if ind_safe && new_base[dst] == old_base[r] {
+                                keep_mask[dst] = true;
+                                shifted_clean += 1;
+                            }
+                        }
+                    }
+                    if shifted_clean > unshifted_clean {
+                        let applied = if gpu_paint {
+                            #[cfg(feature = "gpu")]
+                            {
+                                let dy_px = -(delta as f32) * ch as f32;
+                                self.gpu.as_mut().map_or(false, |g| g.shift_pane_rows(key, nrows, delta, dy_px, &keep_mask))
+                            }
+                            #[cfg(not(feature = "gpu"))]
+                            {
+                                false
+                            }
+                        } else if let Some(buf) = buffer.as_deref_mut() {
+                            let x1 = (rect.x + rect.width).min(buf_width);
+                            let copy_w = x1.saturating_sub(rect.x);
+                            let max_y = rect.bottom().min(buf_height);
+                            if copy_w > 0 && rect.y + nrows * ch <= max_y {
+                                if delta > 0 {
+                                    for r in 0..(nrows - k) {
+                                        if !keep_mask[r] { continue; }
+                                        let src_y = rect.y + (r + k) * ch;
+                                        let dst_y = rect.y + r * ch;
+                                        for cy in 0..ch {
+                                            let s = (src_y + cy) * buf_width + rect.x;
+                                            let d = (dst_y + cy) * buf_width + rect.x;
+                                            buf.copy_within(s..s + copy_w, d);
+                                        }
+                                    }
+                                } else {
+                                    for r in (0..(nrows - k)).rev() {
+                                        let dst_r = r + k;
+                                        if !keep_mask[dst_r] { continue; }
+                                        let src_y = rect.y + r * ch;
+                                        let dst_y = rect.y + dst_r * ch;
+                                        for cy in 0..ch {
+                                            let s = (src_y + cy) * buf_width + rect.x;
+                                            let d = (dst_y + cy) * buf_width + rect.x;
+                                            buf.copy_within(s..s + copy_w, d);
+                                        }
+                                    }
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if applied {
+                            for r in 0..nrows {
+                                dirty[r] = !keep_mask[r];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         #[cfg(feature = "gpu")]
         if gpu_paint {
             self.gpu_paint_pane(
-                terminal, &visible, &dirty, old_hashes.len(), buffer, buf_width, buf_height,
+                terminal, &visible, &dirty, old_hashes.len(), buffer.as_deref_mut(), buf_width, buf_height,
                 rect, show_cursor, images_visible, cmd_held,
             );
         }
 
-        for (row, cells) in visible.iter().enumerate() {
-            if gpu_paint || !dirty[row] { continue; }
-            let url_ranges: Vec<(usize, usize)> = if cmd_held {
-                let line: String = cells.iter().map(|c| c.c).collect();
-                crate::tools::url_detect::detect_urls(&line)
-                    .into_iter()
-                    .map(|(start, end, _)| (start, end))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            self.render_row(
-                terminal, row, cells, buffer, buf_width, buf_height, rect,
-                show_cursor, images_visible, &url_ranges, cmd_held,
-            );
+        if !gpu_paint {
+            if let Some(buf) = buffer.as_deref_mut() {
+                for row in 0..nrows {
+                    if !dirty[row] { continue; }
+                    let cells = visible.row(row);
+                    let mut url_ranges = std::mem::take(&mut self.scratch.url_ranges);
+                    url_ranges.clear();
+                    if cmd_held {
+                        let line: String = cells.iter().map(|c| c.c).collect();
+                        url_ranges.extend(
+                            crate::tools::url_detect::detect_urls(&line)
+                                .into_iter()
+                                .map(|(start, end, _)| (start, end)),
+                        );
+                    }
+                    self.render_row(
+                        terminal, row, cells, buf, buf_width, buf_height, rect,
+                        show_cursor, images_visible, &url_ranges, cmd_held,
+                    );
+                    self.scratch.url_ranges = url_ranges;
+                }
+            }
         }
 
         // Rows that existed last frame but are gone now (short scrollback view):
         // clear their bands, as the old whole-frame fill did.
         if old_hashes.len() > nrows && !gpu_paint {
-            let dbg = self.def_bg();
-            let bg_px = pack(dbg.0, dbg.1, dbg.2);
-            let x1 = (rect.x + rect.width).min(buf_width);
-            for row in nrows..old_hashes.len() {
-                let y0 = rect.y + row * ch;
-                if y0 + ch > rect.y + rect.height || y0 + ch > buf_height || x1 <= rect.x { continue; }
-                for cy in 0..ch {
-                    let o = (y0 + cy) * buf_width;
-                    buffer[o + rect.x..o + x1].fill(bg_px);
+            if let Some(buf) = buffer.as_deref_mut() {
+                let dbg = self.def_bg();
+                let bg_px = pack(dbg.0, dbg.1, dbg.2);
+                let x1 = (rect.x + rect.width).min(buf_width);
+                for row in nrows..old_hashes.len() {
+                    let y0 = rect.y + row * ch;
+                    if y0 + ch > rect.y + rect.height || y0 + ch > buf_height || x1 <= rect.x { continue; }
+                    for cy in 0..ch {
+                        let o = (y0 + cy) * buf_width;
+                        buf[o + rect.x..o + x1].fill(bg_px);
+                    }
                 }
             }
         }
 
         // Scrollback indicator: repaint whenever any row under it was repainted
-        if let Some(indicator) = indicator {
+        let has_indicator = indicator.is_some();
+        if let (Some(indicator), Some(buf)) = (indicator, buffer.as_deref_mut()) {
             if dirty.iter().take(ind_rows).any(|d| *d) {
                 let ix = rect.x + rect.width.saturating_sub(indicator.len() * cw + 8);
                 let iy = rect.y + 4;
@@ -1015,16 +1369,18 @@ impl Renderer {
                     for x in ix.saturating_sub(4)..ix + indicator.len() * cw + 4 {
                         if x < buf_width && y < buf_height {
                             let idx = y * buf_width + x;
-                            if idx < buffer.len() { buffer[idx] = ind_bg; }
+                            if idx < buf.len() { buf[idx] = ind_bg; }
                         }
                     }
                 }
-                self.draw_char_seq(buffer, buf_width, buf_height, &indicator, ix, iy + 2, (200, 200, 255));
+                self.draw_char_seq(buf, buf_width, buf_height, &indicator, ix, iy + 2, (200, 200, 255));
             }
         }
 
         if key != NO_CACHE {
             self.pane_rows.insert(key, new_hashes);
+            self.pane_base_rows.insert(key, new_base);
+            self.pane_had_indicator.insert(key, has_indicator);
         }
         self.dirty_rows = dirty;
         self.sel_spans.clear();
@@ -1070,13 +1426,20 @@ impl Renderer {
         // the shaped glyphs are blended on top after the row.
         let sel_span = self.sel_span(row);
         let sel_bg = self.sel_bg;
-        let mut lig_cds: Vec<cells::Cd> = Vec::new();
-        let mut covered: Vec<bool> = Vec::new();
-        let mut shaped: Vec<(usize, font::ShapeFace, std::sync::Arc<shape::ShapedRun>)> = Vec::new();
+        let mut lig_cds = std::mem::take(&mut self.scratch.cds);
+        let mut covered = std::mem::take(&mut self.scratch.covered);
+        let mut shaped = std::mem::take(&mut self.scratch.shaped);
+        let mut brk = std::mem::take(&mut self.scratch.brk);
+        let mut text = std::mem::take(&mut self.scratch.text);
+        covered.clear();
+        shaped.clear();
         if self.ligatures {
-            lig_cds = self.resolve_row_cells(terminal, row, cells, rect, buf_width, show_cursor, images_visible, url_ranges, None);
-            covered = vec![false; lig_cds.len()];
-            self.find_ligatures(cells, &lig_cds, row, &mut covered, &mut shaped);
+            self.resolve_row_cells_into(
+                terminal, row, cells, rect, buf_width, show_cursor, images_visible, url_ranges,
+                None, &mut lig_cds,
+            );
+            covered.resize(lig_cds.len(), false);
+            self.find_ligatures_into(cells, &lig_cds, row, &mut covered, &mut shaped, &mut brk, &mut text);
         }
 
         for (col, cell) in cells.iter().enumerate() {
@@ -1217,6 +1580,11 @@ impl Renderer {
         if !shaped.is_empty() {
             self.draw_shaped_cpu(buffer, buf_width, buf_height, rect, y0, &lig_cds, &shaped);
         }
+        self.scratch.cds = lig_cds;
+        self.scratch.covered = covered;
+        self.scratch.shaped = shaped;
+        self.scratch.brk = brk;
+        self.scratch.text = text;
     }
 
     /// Pixel columns `x0..x1` of the selection on view `row` that lie past
@@ -1248,10 +1616,11 @@ impl Renderer {
             for sg in &run.glyphs {
                 let Some(cd) = cds.get(start + sg.cell as usize) else { continue };
                 let key = (face.slot, sg.gid, synth);
-                let font = &mut self.font;
-                let bm = self.gid_cache.entry(key).or_insert_with(|| {
-                    font.rasterize_gid(face.slot, sg.gid, face.synth_bold, face.synth_italic)
-                });
+                if !self.gid_cache.promote(&key) {
+                    let bmp = self.font.rasterize_gid(face.slot, sg.gid, face.synth_bold, face.synth_italic);
+                    self.gid_cache.insert(key, bmp);
+                }
+                let bm = self.gid_cache.get_cur(&key);
                 let ox = cd.x0 as i32 + sg.x_off as i32 + bm.x;
                 let oy = y0 as i32 + sg.y_off as i32 + bm.y;
                 let fg_px = pack(cd.text.0, cd.text.1, cd.text.2);

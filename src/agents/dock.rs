@@ -1019,8 +1019,8 @@ fn draw_empty(cx: &mut Ctx, fr: &mut Frame, area: Rect) {
     let tk = cx.tk;
     let lp = ui::line_pitch(tk);
     let cols = cx.cols(area.w.saturating_sub(2 * tk.sp.lg));
-    let hook_lines = ui::wrap("Hooks make state exact: call rift agent-event from Claude Code's hooks.", cols);
-    let intro = ui::wrap("Run claude, codex or gemini in any pane", cols);
+    let hook_lines = ui::wrap("Hooks make state exact: call rift agent-event from Claude Code or Antigravity hooks.", cols);
+    let intro = ui::wrap(&format!("Run {} in any pane", super::supported_agents_summary(5)), cols);
     let total = tk.row_h + lp * intro.len() + tk.sp.md + tk.button_h + tk.sp.xl + lp * (hook_lines.len() + 1);
     let mut y = area.y + area.h.saturating_sub(total) / 2;
     cx.text_center(area.x, cx.text_y(y, tk.row_h), area.w, "No agents running", tk.text_muted);

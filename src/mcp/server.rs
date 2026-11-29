@@ -7,7 +7,7 @@
 //!   request lines capped at [`MAX_LINE_BYTES`], [`RATE_PER_SEC`] requests/s.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -115,9 +115,20 @@ fn peer_is_us(s: &UnixStream) -> bool {
 
 // ---- socket setup -------------------------------------------------------------
 
-/// Bind `path` as a private (0600) socket, reclaiming a stale one.
+/// True when `dir` is a real directory owned by our effective UID and has no
+/// group/other permission bits (`mode & 0o077 == 0`).
+fn dir_is_private_to_us(dir: &Path) -> bool {
+    let Ok(md) = std::fs::symlink_metadata(dir) else { return false };
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() } as u32;
+    md.is_dir() && md.uid() == euid && (md.permissions().mode() & 0o077) == 0
+}
+
+/// Bind `path` as a private (0600) socket, reclaiming a stale one, without
+/// mutating process-global `umask` (which would race with other threads).
 pub fn bind_private(path: &Path) -> io::Result<UnixListener> {
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+    let parent = path.parent().filter(|d| !d.as_os_str().is_empty());
+    if let Some(dir) = parent {
         if !dir.exists() {
             std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
         }
@@ -135,14 +146,30 @@ pub fn bind_private(path: &Path) -> io::Result<UnixListener> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    // Create it 0600 from the start (umask), then make that explicit.
-    // SAFETY: umask is always safe to call; the old mask is restored right away.
-    let old = unsafe { libc::umask(0o177) };
-    let bound = UnixListener::bind(path);
-    // SAFETY: as above.
-    unsafe { libc::umask(old) };
-    let listener = bound?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+
+    // If the parent directory is already 0700 and owned by us, no other user
+    // can traverse it while we bind + chmod 0600. Otherwise (e.g. a shared
+    // temp dir), bind inside a fresh 0700 staging directory, chmod 0600, and
+    // atomically rename the socket into place — zero global `umask` mutation.
+    let listener = if parent.is_some_and(dir_is_private_to_us) {
+        let l = UnixListener::bind(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        l
+    } else {
+        let base = parent.unwrap_or_else(|| Path::new("."));
+        let stage_dir = base.join(format!(".rm{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        std::fs::DirBuilder::new().mode(0o700).create(&stage_dir)?;
+        let stage_sock = stage_dir.join("s");
+        let bound = (|| -> io::Result<UnixListener> {
+            let l = UnixListener::bind(&stage_sock)?;
+            std::fs::set_permissions(&stage_sock, std::fs::Permissions::from_mode(0o600))?;
+            std::fs::rename(&stage_sock, path)?;
+            Ok(l)
+        })();
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        bound?
+    };
     Ok(listener)
 }
 
@@ -439,5 +466,17 @@ mod tests {
         assert!(out.contains("Request too large"), "{out}");
         t.join().unwrap();
         let _ = writer.join();
+    }
+
+    #[test]
+    fn dir_privacy_check_distinguishes_private_and_shared_dirs() {
+        let dir = std::env::temp_dir().join(format!("rift-mcp-priv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        assert!(dir_is_private_to_us(&dir));
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!dir_is_private_to_us(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

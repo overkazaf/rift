@@ -11,7 +11,7 @@ keywords = ["terminal", "emulator", "cyberpunk", "ai", "ssh"]
 categories = ["command-line-utilities"]
 
 [features]
-default = []
+default = ["gpu"]
 plugins = ["wasmtime"]
 webview = ["wry"]
 gpu = ["wgpu", "pollster", "bytemuck"]

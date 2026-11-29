@@ -16,11 +16,80 @@
 //!   by glyph id through [`FontManager::rasterize_gid`].
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 use unicode_width::UnicodeWidthChar;
 
+use super::FxBuild;
 use crate::terminal::grid::UnderlineStyle;
+
+/// Bounded two-generation (approximate LRU) cache keyed with FxHash.
+///
+/// Lookups promote hits from `old` into `cur`. When `cur` reaches `half_cap`,
+/// `old` is dropped and `cur` rotates into `old`, keeping total entries
+/// bounded to at most `2 * half_cap`.
+pub(super) struct TwoGenCache<K, V> {
+    cur: HashMap<K, V, FxBuild>,
+    old: HashMap<K, V, FxBuild>,
+    half_cap: usize,
+}
+
+impl<K: Eq + Hash, V> TwoGenCache<K, V> {
+    pub(super) fn new(cap: usize) -> Self {
+        Self {
+            cur: HashMap::default(),
+            old: HashMap::default(),
+            half_cap: (cap / 2).max(1),
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.cur.clear();
+        self.old.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.cur.len() + self.old.len()
+    }
+
+    /// Ensure `key` lives in `cur`; returns `false` when it must be built.
+    #[inline]
+    pub(super) fn promote(&mut self, key: &K) -> bool
+    where
+        K: Copy,
+    {
+        if self.cur.contains_key(key) {
+            return true;
+        }
+        if let Some(v) = self.old.remove(key) {
+            self.insert(*key, v);
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    pub(super) fn insert(&mut self, key: K, val: V) {
+        if self.cur.len() >= self.half_cap {
+            self.old = std::mem::take(&mut self.cur);
+        }
+        self.cur.insert(key, val);
+    }
+
+    /// Fetch an entry already promoted into `cur`.
+    #[inline]
+    pub(super) fn get_cur(&self, key: &K) -> &V {
+        &self.cur[key]
+    }
+}
+
+const NARROW_CACHE_CAP: usize = 4096;
+const WIDE_CACHE_CAP: usize = 2048;
+const MARK_CACHE_CAP: usize = 1024;
 
 /// Whether `c` occupies two terminal cells.
 pub fn is_wide(c: char) -> bool {
@@ -172,6 +241,28 @@ pub fn discover_fallbacks(dirs: &[PathBuf], exclude: Option<&Path>) -> Vec<PathB
         .collect()
 }
 
+/// Process-wide cached system fallback font scan (avoids walking `/System/Library/Fonts`
+/// on every window / DPI change / font re-init).
+fn cached_system_fallbacks() -> &'static [PathBuf] {
+    static FALLBACKS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    FALLBACKS.get_or_init(|| discover_fallbacks(&system_font_dirs(), None))
+}
+
+/// Kick off system fallback font discovery on a background thread at startup so
+/// the first `FontManager::new` never blocks on recursive directory walks.
+/// Safe to call multiple times (only spawns once).
+#[allow(dead_code)] // Called by Wave 2 startup integration
+pub fn prewarm_fallbacks() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if !STARTED.swap(true, Ordering::AcqRel) {
+        let _ = std::thread::Builder::new()
+            .name("font-fallback-scan".into())
+            .spawn(|| {
+                let _ = cached_system_fallbacks();
+            });
+    }
+}
+
 /// A fontdue font plus a corrected glyph map for U+0080..=U+00FF.
 ///
 /// fontdue 0.9 merges every cmap subtable, so fonts that also ship a Mac
@@ -277,9 +368,9 @@ pub struct FontManager {
     pub cell_width: usize,
     pub cell_height: usize,
     pub baseline: usize,
-    cache: HashMap<(char, u8), Vec<u8>>,
-    wide_cache: HashMap<(char, u8), Vec<u8>>,
-    mark_cache: HashMap<(char, bool), Vec<u8>>,
+    cache: TwoGenCache<(char, u8), Vec<u8>>,
+    wide_cache: TwoGenCache<(char, u8), Vec<u8>>,
+    mark_cache: TwoGenCache<(char, bool), Vec<u8>>,
     primary_path: PathBuf,
     /// Lazily loaded bold / italic / bold-italic faces (index = style bits;
     /// slot 0 unused). Outer `None` = not tried yet, inner `None` = no such
@@ -293,31 +384,47 @@ pub struct FontManager {
 }
 
 fn load_font(path: &Path, size: f32) -> Option<GFont> {
-    let data = std::fs::read(path).ok()?;
-    GFont::from_bytes(&data, size, 0)
+    let data = static_font_data(path)?;
+    GFont::from_static(data, size, 0)
+}
+
+fn try_load_primary(path: &Path, font_size: f32) -> Option<(&'static [u8], GFont, fontdue::LineMetrics)> {
+    let data = static_font_data(path)?;
+    let font = GFont::from_static(data, font_size, 0)?;
+    let metrics = font.font.horizontal_line_metrics(font_size)?;
+    Some((data, font, metrics))
 }
 
 impl FontManager {
     pub fn new(font_path: &str, font_size: f32) -> Self {
-        let font_data = static_font_data(Path::new(font_path))
-            .unwrap_or_else(|| panic!("Failed to read font {font_path}"));
-        log::info!("Loaded font: {font_path}");
+        let requested = Path::new(font_path);
+        let (resolved_path, font_data, font, metrics) = if let Some((data, f, m)) = try_load_primary(requested, font_size) {
+            (requested.to_path_buf(), data, f, m)
+        } else {
+            log::warn!("Font '{font_path}' could not be loaded or parsed; falling back to system monospace font");
+            let sys_path = PathBuf::from(crate::config::find_font_path());
+            if let Some((data, f, m)) = try_load_primary(&sys_path, font_size) {
+                (sys_path, data, f, m)
+            } else {
+                cached_system_fallbacks()
+                    .iter()
+                    .find_map(|p| try_load_primary(p, font_size).map(|(data, f, m)| (p.clone(), data, f, m)))
+                    .unwrap_or_else(|| panic!("Failed to load requested font '{font_path}' or any system fallback font"))
+            }
+        };
+        log::info!("Loaded font: {}", resolved_path.display());
 
-        let font = GFont::from_static(font_data, font_size, 0).expect("Failed to parse font");
-
-        let metrics = font
-            .font
-            .horizontal_line_metrics(font_size)
-            .expect("Font missing horizontal metrics");
-        let cell_height = (metrics.ascent - metrics.descent + metrics.line_gap).ceil() as usize;
-        let baseline = metrics.ascent.ceil() as usize;
+        let cell_height = (metrics.ascent - metrics.descent + metrics.line_gap).ceil().max(1.0) as usize;
+        let baseline = metrics.ascent.ceil().max(1.0) as usize;
 
         let (m_metrics, _) = font.font.rasterize('M', font_size);
-        let cell_width = m_metrics.advance_width.ceil() as usize;
+        let cell_width = m_metrics.advance_width.ceil().max(1.0) as usize;
         let deco = deco_metrics(font_data, font_size, baseline, cell_height, cell_width);
 
-        let fallbacks = discover_fallbacks(&system_font_dirs(), Some(Path::new(font_path)))
-            .into_iter()
+        let fallbacks = cached_system_fallbacks()
+            .iter()
+            .filter(|p| p.as_path() != resolved_path.as_path())
+            .cloned()
             .map(|path| Fallback { path, slot: Slot::Unloaded })
             .collect::<Vec<_>>();
         log::debug!("Font fallback candidates: {}", fallbacks.len());
@@ -330,14 +437,18 @@ impl FontManager {
             cell_width,
             cell_height,
             baseline,
-            cache: HashMap::new(),
-            wide_cache: HashMap::new(),
-            mark_cache: HashMap::new(),
-            primary_path: PathBuf::from(font_path),
+            cache: TwoGenCache::new(NARROW_CACHE_CAP),
+            wide_cache: TwoGenCache::new(WIDE_CACHE_CAP),
+            mark_cache: TwoGenCache::new(MARK_CACHE_CAP),
+            primary_path: resolved_path,
             styled: [None, None, None, None],
             deco,
             ascii_has: [None; 4],
         }
+    }
+
+    pub fn primary_path(&self) -> &Path {
+        &self.primary_path
     }
 
     /// Load (once) the real bold / italic / bold-italic face for `slot`.
@@ -487,11 +598,11 @@ impl FontManager {
     /// Like [`rasterize`] for a style (`BOLD | ITALIC` bits).
     pub fn rasterize_styled(&mut self, c: char, style: u8) -> &[u8] {
         let key = (c, style);
-        if !self.cache.contains_key(&key) {
+        if !self.cache.promote(&key) {
             let bmp = self.render(c, false, style);
             self.cache.insert(key, bmp);
         }
-        &self.cache[&key]
+        self.cache.get_cur(&key)
     }
 
     /// Coverage bitmap `2 * cell_width * cell_height` for a double-width
@@ -502,11 +613,11 @@ impl FontManager {
 
     pub fn rasterize_wide_styled(&mut self, c: char, style: u8) -> &[u8] {
         let key = (c, style);
-        if !self.wide_cache.contains_key(&key) {
+        if !self.wide_cache.promote(&key) {
             let bmp = self.render(c, true, style);
             self.wide_cache.insert(key, bmp);
         }
-        &self.wide_cache[&key]
+        self.wide_cache.get_cur(&key)
     }
 }
 
@@ -516,11 +627,11 @@ impl FontManager {
     /// own metrics so it can be overlaid on the base glyph.
     pub fn rasterize_mark(&mut self, c: char, wide: bool) -> &[u8] {
         let key = (c, wide);
-        if !self.mark_cache.contains_key(&key) {
+        if !self.mark_cache.promote(&key) {
             let bmp = self.render_mark(c, wide);
             self.mark_cache.insert(key, bmp);
         }
-        &self.mark_cache[&key]
+        self.mark_cache.get_cur(&key)
     }
 
     fn render_mark(&mut self, c: char, wide: bool) -> Vec<u8> {
@@ -747,10 +858,10 @@ pub fn find_face(primary: &Path, bold: bool, italic: bool) -> Option<(PathBuf, u
     }
     let ext = primary.extension()?.to_str()?.to_string();
     if matches!(ext.to_ascii_lowercase().as_str(), "ttc" | "otc") {
-        let data = std::fs::read(primary).ok()?;
-        let n = ttf_parser::fonts_in_collection(&data)?;
+        let data = static_font_data(primary)?;
+        let n = ttf_parser::fonts_in_collection(data)?;
         for i in 0..n {
-            let Ok(face) = ttf_parser::Face::parse(&data, i) else { continue };
+            let Ok(face) = ttf_parser::Face::parse(data, i) else { continue };
             let is_it = face.is_italic() || face.is_oblique();
             if face.is_bold() == bold && is_it == italic {
                 return Some((primary.to_path_buf(), i));
@@ -1149,4 +1260,30 @@ mod tests {
         assert!(ink(&dot) * 3 < ink(&sum));
     }
 
+    #[test]
+    fn invalid_font_path_falls_back_gracefully() {
+        let Some(_) = test_font() else {
+            eprintln!("skipping: no system font");
+            return;
+        };
+        let mut fm = FontManager::new("/nonexistent/rift/invalid_user_font.ttf", 16.0);
+        assert!(fm.cell_width > 0 && fm.cell_height > 0);
+        assert!(fm.rasterize('A').iter().any(|&v| v > 0));
+    }
+
+    #[test]
+    fn two_gen_cache_bounds_size_and_promotes() {
+        let mut c: TwoGenCache<u32, u32> = TwoGenCache::new(8);
+        for i in 0..100 {
+            c.insert(i, i * 10);
+            assert!(c.len() <= 8, "cache exceeded cap: {}", c.len());
+        }
+        assert!(c.promote(&99));
+        assert_eq!(*c.get_cur(&99), 990);
+        assert!(!c.promote(&0));
+        // Promote an entry from the old generation and verify it survives the next rotation.
+        let old_key = *c.old.keys().next().unwrap();
+        assert!(c.promote(&old_key));
+        assert_eq!(*c.get_cur(&old_key), old_key * 10);
+    }
 }

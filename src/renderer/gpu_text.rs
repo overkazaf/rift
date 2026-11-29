@@ -25,11 +25,9 @@
 //! search highlights.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use super::atlas::{Atlas, AtlasEntry, Bitmap, GlyphKey};
-use super::font::{self, Deco, FontManager, ShapeFace};
-use super::shape::ShapedRun;
+use super::font::{self, Deco, FontManager};
 use super::*;
 use crate::terminal::CursorStyle;
 
@@ -124,6 +122,10 @@ pub struct GpuText {
     /// Start the next full rebuild from an empty atlas (pages could not be
     /// recycled one by one because the frame's working set was spread over all).
     reset_atlas: bool,
+    /// Per-pane flag: whether Kitty image pixels were blitted into the CPU UI
+    /// layer on the previous frame (so `key_band` only runs when images exist
+    /// or just cleared, avoiding redundant CPU writes on plain text rows).
+    pane_had_images: HashMap<usize, bool>,
 }
 
 /// Room for per-frame quads after the row slots.
@@ -149,6 +151,7 @@ impl GpuText {
             grow_cap: false,
             starved: false,
             reset_atlas: false,
+            pane_had_images: HashMap::new(),
         }
     }
 
@@ -156,6 +159,7 @@ impl GpuText {
     /// everything dirty.
     pub fn layout(&mut self, panes: &[(usize, PaneRect)], cw: usize, ch: usize) {
         self.panes.clear();
+        self.pane_had_images.clear();
         let mut total = 0;
         let mut max_cols = 1;
         for (idx, r) in panes {
@@ -169,6 +173,48 @@ impl GpuText {
         let cap = self.cap as u32;
         self.slots.resize_with(total, || RowSlot { dirty: true, gpu_len: cap, ..Default::default() });
         self.layout_gen += 1;
+    }
+
+    /// Shift unchanged row slots vertically by `delta` rows (`> 0`: content
+    /// moved up, so new row `r` inherits old row `r + delta`; `< 0`: content
+    /// moved down, so new row `r + |delta|` inherits old row `r`), updating
+    /// each moved instance's `pos[1]` by `dy_px` in place.
+    ///
+    /// Caller guarantees every row with `keep_mask[r] == false` will be rebuilt
+    /// in this frame (including any source slot emptied by a move).
+    pub(super) fn shift_pane_rows(&mut self, pane: usize, nrows: usize, delta: isize, dy_px: f32, keep_mask: &[bool]) -> bool {
+        let Some((base, slot_rows)) = self.panes.get(&pane).copied() else { return false };
+        let k = delta.unsigned_abs();
+        if k == 0 || nrows > slot_rows || k >= nrows || keep_mask.len() < nrows {
+            return false;
+        }
+        if delta > 0 {
+            for r in 0..(nrows - k) {
+                if keep_mask[r] {
+                    let mut moved = std::mem::take(&mut self.slots[base + r + k].inst);
+                    for inst in &mut moved {
+                        inst.pos[1] += dy_px;
+                    }
+                    let dst = &mut self.slots[base + r];
+                    dst.inst = moved;
+                    dst.dirty = true;
+                }
+            }
+        } else {
+            for r in (0..(nrows - k)).rev() {
+                let dst_r = r + k;
+                if keep_mask[dst_r] {
+                    let mut moved = std::mem::take(&mut self.slots[base + r].inst);
+                    for inst in &mut moved {
+                        inst.pos[1] += dy_px;
+                    }
+                    let dst = &mut self.slots[base + dst_r];
+                    dst.inst = moved;
+                    dst.dirty = true;
+                }
+            }
+        }
+        true
     }
 
     #[inline]
@@ -402,15 +448,15 @@ impl Renderer {
     }
 
     /// Build the instances for every dirty row of one pane and keep the CPU
-    /// UI layer (`buffer`) transparent under them.
+    /// UI layer (`buffer`, when present) transparent under Kitty image regions.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn gpu_paint_pane(
         &mut self,
         terminal: &Terminal,
-        visible: &[&Vec<Cell>],
+        visible: &VisibleRows<'_>,
         dirty: &[bool],
         old_rows: usize,
-        buffer: &mut [u32],
+        mut buffer: Option<&mut [u32]>,
         buf_width: usize,
         buf_height: usize,
         rect: PaneRect,
@@ -421,6 +467,9 @@ impl Renderer {
         let Some(mut g) = self.gpu.take() else { return };
         let ch = self.font.cell_height;
         let pane = self.cur_pane;
+        let has_images = images_visible && terminal.image_store.has_placements();
+        let had_images_prev = g.pane_had_images.get(&pane).copied().unwrap_or(false);
+        let need_key_band = has_images || had_images_prev;
         let key_px = KEY | pack_rgb(self.def_bg());
         let x1 = rect.right().min(buf_width);
         let key_band = |buffer: &mut [u32], y0: usize| {
@@ -433,33 +482,43 @@ impl Renderer {
             }
         };
 
-        for (row, cells) in visible.iter().enumerate() {
+        let nrows = visible.len();
+        for row in 0..nrows {
             if !dirty[row] {
                 continue;
             }
+            let cells = visible.row(row);
             let Some(slot) = g.slot_index(pane, row) else { continue };
             let y0 = rect.y + row * ch;
-            // Kitty image slices from a previous frame live in the UI layer.
-            key_band(buffer, y0);
-            let url_ranges: Vec<(usize, usize)> = if cmd_held {
+            // Only clear Kitty image pixels in the UI layer when images are
+            // active or were present on the previous frame.
+            if need_key_band {
+                if let Some(buf) = buffer.as_deref_mut() {
+                    key_band(buf, y0);
+                }
+            }
+            let mut url_ranges = std::mem::take(&mut self.scratch.url_ranges);
+            url_ranges.clear();
+            if cmd_held {
                 let line: String = cells.iter().map(|c| c.c).collect();
-                crate::tools::url_detect::detect_urls(&line)
-                    .into_iter()
-                    .map(|(start, end, _)| (start, end))
-                    .collect()
-            } else {
-                Vec::new()
-            };
+                url_ranges.extend(
+                    crate::tools::url_detect::detect_urls(&line)
+                        .into_iter()
+                        .map(|(start, end, _)| (start, end)),
+                );
+            }
             let mut out = std::mem::take(&mut g.slots[slot].inst);
             out.clear();
             self.gpu_build_row(
-                &mut g, &mut out, terminal, row, cells, buffer, buf_width, buf_height, rect,
-                show_cursor, images_visible, &url_ranges, cmd_held,
+                &mut g, &mut out, terminal, row, cells, buffer.as_deref_mut(), buf_width, buf_height, rect,
+                show_cursor, has_images, &url_ranges, cmd_held,
             );
+            self.scratch.url_ranges = url_ranges;
             g.set_slot(slot, out);
         }
+        g.pane_had_images.insert(pane, has_images);
         // Rows that existed last frame but are gone now.
-        for row in visible.len()..old_rows {
+        for row in nrows..old_rows {
             if let Some(slot) = g.slot_index(pane, row) {
                 g.clear_slot(slot);
             }
@@ -467,7 +526,7 @@ impl Renderer {
         // Rows can also vanish from the layout without a hash entry; make
         // sure unused slots of this pane are empty.
         if let Some((base, rows)) = g.pane_rows(pane) {
-            for row in visible.len()..rows {
+            for row in nrows..rows {
                 g.clear_slot(base + row);
             }
         }
@@ -482,7 +541,7 @@ impl Renderer {
         terminal: &Terminal,
         row: usize,
         cells: &[Cell],
-        buffer: &mut [u32],
+        buffer: Option<&mut [u32]>,
         buf_width: usize,
         buf_height: usize,
         rect: PaneRect,
@@ -502,14 +561,22 @@ impl Renderer {
         let accent = self.theme.cursor;
         out.push(Inst::solid_rgb(rect.x, y0, rect.width, ch, dbg));
 
-        // ── Resolve every cell once ──
-        let cds = self.resolve_row_cells(
+        // ── Resolve every cell once (reusing hoisted scratch vectors) ──
+        let mut cds = std::mem::take(&mut self.scratch.cds);
+        let mut covered = std::mem::take(&mut self.scratch.covered);
+        let mut shaped = std::mem::take(&mut self.scratch.shaped);
+        let mut brk = std::mem::take(&mut self.scratch.brk);
+        let mut text = std::mem::take(&mut self.scratch.text);
+        let mut cursor_quads = std::mem::take(&mut self.scratch.cursor_quads);
+
+        let blit = if images_visible { buffer.map(|b| (b, buf_height)) } else { None };
+        self.resolve_row_cells_into(
             terminal, row, cells, rect, buf_width, show_cursor, images_visible, url_ranges,
-            Some((&mut *buffer, buf_height)),
+            blit, &mut cds,
         );
 
         // ── Pass 1: cell backgrounds (merged runs) and cursor shapes ──
-        let mut cursor_quads: Vec<Inst> = Vec::new();
+        cursor_quads.clear();
         let mut run: Option<(usize, usize, Rgb)> = None; // x start, x end, color
         for cd in &cds {
             if cd.skip {
@@ -544,13 +611,14 @@ impl Renderer {
         if let Some((x0, x1)) = self.sel_tail_px(row, cells.len(), rect, buf_width) {
             out.push(Inst::solid_rgb(x0, y0, x1 - x0, ch, self.sel_bg));
         }
-        out.append(&mut cursor_quads);
+        out.extend_from_slice(&cursor_quads);
 
         // ── Ligature runs ──
-        let mut covered = vec![false; cds.len()];
-        let mut shaped: Vec<(usize, ShapeFace, Arc<ShapedRun>)> = Vec::new();
+        covered.clear();
+        covered.resize(cds.len(), false);
+        shaped.clear();
         if self.ligatures {
-            self.find_ligatures(cells, &cds, row, &mut covered, &mut shaped);
+            self.find_ligatures_into(cells, &cds, row, &mut covered, &mut shaped, &mut brk, &mut text);
         }
 
         // ── Pass 2: glyphs ──
@@ -672,5 +740,12 @@ impl Renderer {
                 }
             }
         }
+
+        self.scratch.cds = cds;
+        self.scratch.covered = covered;
+        self.scratch.shaped = shaped;
+        self.scratch.brk = brk;
+        self.scratch.text = text;
+        self.scratch.cursor_quads = cursor_quads;
     }
 }

@@ -9,7 +9,8 @@ pub mod images;
 pub mod semantic;
 
 pub use ansi::AnsiHandler;
-pub use grid::{Attrs, Cell, Color, Grid};
+#[allow(unused_imports)]
+pub use grid::{Attrs, Cell, Color, ExtraRef, Grid};
 pub use extras::{Hyperlink, Notification};
 pub use reflow::{MAX_COLS, MAX_ROWS};
 pub use images::{ImageCell, ImageStore, TermImage};
@@ -196,14 +197,27 @@ pub struct Terminal {
     pen_x: u16,
     pen_link: u16,
     pen_ulc: Option<Color>,
-    /// Spare scrollback row buffers by capacity class (see `take_row_buf`).
+    /// Per-terminal mirror of interned `Extra` entries created by this terminal,
+    /// enabling lock-free, zero-allocation borrowing via [`Terminal::cell_extra`].
+    pub(crate) local_extras: std::collections::HashMap<u16, grid::Extra>,
+    /// Monotonic counter bumped on any scroll operation (content or viewport).
+    scroll_gen: u64,
+    /// Net full-screen scroll lines since the last [`Terminal::take_scroll_delta`]
+    /// (`>0` = scrolled up / content moved up, `<0` = scrolled down).
+    scroll_delta: i32,
+    /// True while `scroll_delta` accurately represents a pure full-screen shift
+    /// that a renderer may apply via pixel memmove / GPU row-slot rotation.
+    scroll_shift_valid: bool,
+    /// Spare scrollback row buffers by coarse capacity class (see `take_row_buf`).
     row_pool: Vec<Vec<Vec<Cell>>>,
 }
 
-/// Scrollback rows are allocated in multiples of this many cells.
-const ROW_GRANULE: usize = 8;
+/// Coarse scrollback row capacity classes (in cells). Fewer classes than a
+/// fine 8-cell granule dramatically improves buffer reuse across mixed-length
+/// log lines while bounding internal slack to <= ~33%.
+const ROW_CLASSES: [usize; 12] = [0, 16, 32, 64, 96, 128, 192, 256, 384, 512, 1024, 2048];
 /// Spare buffers kept per capacity class.
-const ROW_POOL_PER_CLASS: usize = 32;
+const ROW_POOL_PER_CLASS: usize = 128;
 
 impl Terminal {
     pub fn new(cols: usize, rows: usize) -> Self {
@@ -286,19 +300,183 @@ impl Terminal {
             pen_x: 0,
             pen_link: 0,
             pen_ulc: None,
+            local_extras: std::collections::HashMap::new(),
+            scroll_gen: 0,
+            scroll_delta: 0,
+            scroll_shift_valid: false,
             row_pool: Vec::new(),
         }
     }
 
     /// Extra id (hyperlink + SGR 58 colour) for newly written cells.
     #[inline]
-    fn pen_extra(&mut self) -> u16 {
+    pub(crate) fn pen_extra(&mut self) -> u16 {
         if self.pen_link != self.cur_link || self.pen_ulc != self.attrs.underline_color {
             self.pen_link = self.cur_link;
             self.pen_ulc = self.attrs.underline_color;
-            self.pen_x = grid::intern_extra("", self.cur_link, self.pen_ulc).unwrap_or(0);
+            let id = grid::intern_extra("", self.cur_link, self.pen_ulc).unwrap_or(0);
+            self.pen_x = id;
+            if id != 0 {
+                self.record_local_extra(id, "", self.cur_link, self.pen_ulc);
+            }
         }
         self.pen_x
+    }
+
+    #[inline]
+    pub(crate) fn record_local_extra(&mut self, id: u16, cluster: &str, link: u16, ulc: Option<Color>) {
+        if id == 0 {
+            return;
+        }
+        let ulc_packed = grid::pack_ulc(ulc);
+        if let Some(existing) = self.local_extras.get(&id) {
+            if existing.link == link && existing.ulc_packed == ulc_packed && existing.cluster == cluster {
+                return;
+            }
+        }
+        self.local_extras.insert(id, grid::Extra {
+            cluster: cluster.to_string(),
+            link,
+            ulc,
+            ulc_packed,
+        });
+    }
+
+    /// Lock-free, zero-allocation lookup of a cell's extra data (combining
+    /// cluster, OSC 8 hyperlink id, SGR 58 underline colour) for renderers.
+    #[allow(dead_code)]
+    #[inline]
+    pub fn cell_extra(&self, cell: &Cell) -> ExtraRef<'_> {
+        let id = cell.extra_id();
+        if id == 0 {
+            return ExtraRef::EMPTY;
+        }
+        if let Some(e) = self.local_extras.get(&id) {
+            return ExtraRef { cluster: e.cluster.as_str(), link: e.link, ulc: e.ulc };
+        }
+        ExtraRef::EMPTY
+    }
+
+    /// Lock-free OSC 8 hyperlink id lookup for a cell belonging to this terminal.
+    #[inline]
+    pub fn cell_link(&self, cell: &Cell) -> u16 {
+        let id = cell.extra_id();
+        if id == 0 {
+            return 0;
+        }
+        if let Some(e) = self.local_extras.get(&id) {
+            return e.link;
+        }
+        cell.link()
+    }
+
+    /// Lock-free SGR 58 underline colour lookup for a cell belonging to this terminal.
+    #[allow(dead_code)]
+    #[inline]
+    pub fn cell_underline_color(&self, cell: &Cell) -> Option<Color> {
+        let id = cell.extra_id();
+        if id == 0 {
+            return None;
+        }
+        if let Some(e) = self.local_extras.get(&id) {
+            return e.ulc;
+        }
+        cell.underline_color()
+    }
+
+    /// Lock-free grapheme-cluster extra string lookup (`""` if none).
+    #[allow(dead_code)]
+    #[inline]
+    pub fn cell_cluster(&self, cell: &Cell) -> &str {
+        let id = cell.extra_id();
+        if id == 0 {
+            return "";
+        }
+        if let Some(e) = self.local_extras.get(&id) {
+            return e.cluster.as_str();
+        }
+        ""
+    }
+
+    // ── Dirty / scroll damage tracking (for incremental CPU & GPU renderers) ──
+
+    /// Fast composite generation signature of all visually observable state
+    /// (grid cells, cursor, scrollback offset, reverse video, palette, images).
+    /// Renderers can compare this against their last painted generation to skip
+    /// unchanged panes in O(1).
+    #[allow(dead_code)]
+    #[inline]
+    pub fn content_gen(&self) -> u64 {
+        const SEED: u64 = 0x517c_c1b7_2722_0a95;
+        let mix = |h: u64, v: u64| (h.rotate_left(5) ^ v).wrapping_mul(SEED);
+        let mut h = mix(self.grid.content_gen(), self.scroll_gen);
+        h = mix(h, (self.cursor_row as u64) << 32 | self.cursor_col as u64);
+        h = mix(
+            h,
+            (self.cursor_visible as u64)
+                | (self.cursor_style as u64) << 1
+                | (self.reverse_screen as u64) << 4
+                | (self.using_alt_screen as u64) << 5
+                | (self.palette_gen as u64) << 32,
+        );
+        h = mix(h, (self.scroll_offset as u64) << 32 | self.scrollback.len() as u64);
+        mix(h, self.image_store.generation())
+    }
+
+    /// Monotonic counter bumped on every scroll operation.
+    #[allow(dead_code)]
+    #[inline]
+    pub fn scroll_gen(&self) -> u64 {
+        self.scroll_gen
+    }
+
+    /// Whether [`Terminal::take_scroll_delta`] reflects a pure full-screen
+    /// scroll shift (no intervening partial-region scroll, clear, or resize).
+    #[allow(dead_code)]
+    #[inline]
+    pub fn can_scroll_shift(&self) -> bool {
+        self.scroll_shift_valid && self.scroll_delta != 0 && self.scroll_offset == 0
+    }
+
+    /// Inspect the accumulated full-screen scroll delta without consuming it.
+    #[allow(dead_code)]
+    #[inline]
+    pub fn peek_scroll_delta(&self) -> i32 {
+        if self.scroll_shift_valid { self.scroll_delta } else { 0 }
+    }
+
+    /// Consume and reset the accumulated full-screen scroll delta (`>0` lines
+    /// scrolled up, `<0` lines scrolled down; `0` if none or invalidated).
+    #[allow(dead_code)]
+    #[inline]
+    pub fn take_scroll_delta(&mut self) -> i32 {
+        let d = if self.scroll_shift_valid { self.scroll_delta } else { 0 };
+        self.scroll_delta = 0;
+        self.scroll_shift_valid = true;
+        d
+    }
+
+    /// Mark that the accumulated scroll delta cannot be used for a pixel shift.
+    #[inline]
+    pub(crate) fn invalidate_scroll_shift(&mut self) {
+        self.scroll_shift_valid = false;
+        self.scroll_delta = 0;
+    }
+
+    /// Whether visible row `row` has been mutated since [`Terminal::clear_dirty`].
+    #[allow(dead_code)]
+    #[inline]
+    pub fn row_dirty(&self, row: usize) -> bool {
+        self.grid.row_dirty(row)
+    }
+
+    /// Clear per-row dirty flags and re-arm pure scroll-delta accumulation.
+    #[allow(dead_code)]
+    #[inline]
+    pub fn clear_dirty(&mut self) {
+        self.grid.clear_dirty();
+        self.scroll_delta = 0;
+        self.scroll_shift_valid = true;
     }
 
     // ── Character output ──
@@ -458,7 +636,14 @@ impl Terminal {
         if prev_extra.chars().count() < 16 {
             let mut ne = prev_extra;
             ne.push(c);
-            self.grid[r][col].set_cluster(&ne);
+            self.grid.rows[r][col].set_cluster(&ne);
+            let x = self.grid.rows[r][col].extra_id();
+            if x != 0 {
+                let link = prev.link();
+                let ulc = prev.underline_color();
+                self.record_local_extra(x, &ne, link, ulc);
+            }
+            self.grid.mark_row_dirty(r);
         }
         // Emoji presentation (VS16) and regional-indicator pairs are wide.
         let widen = (c == '\u{fe0f}' && prev.c as u32 >= 0xA9) || ri;
@@ -473,7 +658,8 @@ impl Terminal {
             cont.c = '\0';
             cont.clear_cluster();
             cont.set_wrap(false);
-            self.grid[r][col + 1] = cont;
+            self.grid.rows[r][col + 1] = cont;
+            self.grid.raise(r, (col + 2).min(self.cols));
             self.cursor_col += 1;
             if self.cursor_col >= self.cols {
                 self.cursor_col = self.cols - 1;
@@ -677,6 +863,7 @@ impl Terminal {
             3 => self.clear_scrollback(),
             2 => {
                 self.frame_top = None;
+                self.invalidate_scroll_shift();
                 for row in 0..self.grid.rows.len() {
                     self.grid.fill_row(row, blank);
                 }
@@ -740,6 +927,8 @@ impl Terminal {
         row[cols - n..].fill(blank);
         if !blank.is_default_blank() {
             self.grid.raise(r, cols);
+        } else {
+            self.grid.mark_row_dirty(r);
         }
         self.wrap_next = false;
     }
@@ -755,9 +944,11 @@ impl Terminal {
             self.grid.refresh_hints();
             self.grid.rows[top..=bottom].rotate_right(n);
             self.grid.hi[top..=bottom].rotate_right(n);
+            self.grid.dirty_rows[top..=bottom].fill(true);
             for r in top..top + n {
                 self.grid.fill_row(r, blank);
             }
+            self.invalidate_scroll_shift();
         }
     }
 
@@ -771,9 +962,11 @@ impl Terminal {
             self.grid.refresh_hints();
             self.grid.rows[top..=bottom].rotate_left(n);
             self.grid.hi[top..=bottom].rotate_left(n);
+            self.grid.dirty_rows[top..=bottom].fill(true);
             for r in bottom + 1 - n..=bottom {
                 self.grid.fill_row(r, blank);
             }
+            self.invalidate_scroll_shift();
         }
     }
 
@@ -781,10 +974,11 @@ impl Terminal {
 
     pub fn scroll_up(&mut self, n: usize) {
         let n = n.min(self.scroll_bottom - self.scroll_top + 1);
-        if self.scroll_top >= self.scroll_bottom {
+        if self.scroll_top >= self.scroll_bottom || n == 0 {
             return;
         }
         let (top, bottom) = (self.scroll_top, self.scroll_bottom);
+        let full_screen = top == 0 && bottom + 1 == self.rows;
         let blank = Cell::blank_with(self.fg, self.bg);
         let blank_is_default = blank.is_default_blank();
         let keep_history = !self.using_alt_screen && self.max_scrollback > 0;
@@ -794,6 +988,7 @@ impl Terminal {
             // cell storage stays put and is recycled as the new blank line.
             self.grid.rows[top..=bottom].rotate_left(1);
             self.grid.hi[top..=bottom].rotate_left(1);
+            self.grid.dirty_rows[top..=bottom].rotate_left(1);
             if !keep_history {
                 if !self.using_alt_screen {
                     self.blocks.shift_lines(1);
@@ -821,37 +1016,58 @@ impl Terminal {
             if blank_is_default {
                 self.grid.rows[bottom][..hi].fill(blank);
                 self.grid.hi[bottom] = 0;
+                self.grid.mark_row_dirty(bottom);
             } else {
                 self.grid.fill_row(bottom, blank);
             }
         }
+        self.scroll_gen = self.scroll_gen.wrapping_add(1);
+        if full_screen && self.scroll_shift_valid {
+            self.scroll_delta = self.scroll_delta.saturating_add(n as i32);
+        } else {
+            if !full_screen {
+                self.grid.dirty_rows[top..=bottom].fill(true);
+            }
+            self.invalidate_scroll_shift();
+        }
     }
 
-    /// Capacity class (granule of 8 cells) a scrollback row of `len` cells is allocated in.
+    /// Coarse capacity class index for a scrollback row of `len` cells.
     #[inline]
-    fn row_class(len: usize) -> usize {
-        len.div_ceil(ROW_GRANULE)
+    fn row_class(len: usize) -> Option<usize> {
+        ROW_CLASSES.iter().position(|&cap| cap >= len)
+    }
+
+    /// Exact capacity class index for a pooled buffer's capacity (only buffers
+    /// matching one of `ROW_CLASSES` are recycled).
+    #[inline]
+    fn exact_row_class(cap: usize) -> Option<usize> {
+        if cap == 0 {
+            return None;
+        }
+        ROW_CLASSES.binary_search(&cap).ok()
     }
 
     /// An empty buffer able to hold `len` cells, from the spare pool when possible.
-    fn take_row_buf(&mut self, len: usize) -> Vec<Cell> {
-        let class = Self::row_class(len);
-        if let Some(v) = self.row_pool.get_mut(class).and_then(|p| p.pop()) {
-            return v;
+    pub(crate) fn take_row_buf(&mut self, len: usize) -> Vec<Cell> {
+        if len == 0 {
+            return Vec::new();
         }
-        Vec::with_capacity(class * ROW_GRANULE)
+        if let Some(class) = Self::row_class(len) {
+            if let Some(v) = self.row_pool.get_mut(class).and_then(|p| p.pop()) {
+                return v;
+            }
+            return Vec::with_capacity(ROW_CLASSES[class]);
+        }
+        Vec::with_capacity(len)
     }
 
     /// Return an evicted scrollback row's buffer to the spare pool.
-    fn recycle_row(&mut self, mut v: Vec<Cell>) {
+    pub(crate) fn recycle_row(&mut self, mut v: Vec<Cell>) {
         v.clear();
-        // Only buffers allocated by `take_row_buf` (capacity an exact class
-        // multiple) are pooled; others (reflow, session restore) are freed.
-        let cap = v.capacity();
-        if cap == 0 || cap % ROW_GRANULE != 0 {
+        let Some(class) = Self::exact_row_class(v.capacity()) else {
             return;
-        }
-        let class = cap / ROW_GRANULE;
+        };
         if self.row_pool.len() <= class {
             self.row_pool.resize_with(class + 1, Vec::new);
         }
@@ -862,15 +1078,27 @@ impl Terminal {
 
     pub fn scroll_down(&mut self, n: usize) {
         let n = n.min(self.scroll_bottom - self.scroll_top + 1);
-        if self.scroll_top >= self.scroll_bottom {
+        if self.scroll_top >= self.scroll_bottom || n == 0 {
             return;
         }
+        let (top, bottom) = (self.scroll_top, self.scroll_bottom);
+        let full_screen = top == 0 && bottom + 1 == self.rows;
         let blank = Cell::blank_with(self.fg, self.bg);
         self.grid.refresh_hints();
         for _ in 0..n {
-            self.grid.rows[self.scroll_top..=self.scroll_bottom].rotate_right(1);
-            self.grid.hi[self.scroll_top..=self.scroll_bottom].rotate_right(1);
-            self.grid.fill_row(self.scroll_top, blank);
+            self.grid.rows[top..=bottom].rotate_right(1);
+            self.grid.hi[top..=bottom].rotate_right(1);
+            self.grid.dirty_rows[top..=bottom].rotate_right(1);
+            self.grid.fill_row(top, blank);
+        }
+        self.scroll_gen = self.scroll_gen.wrapping_add(1);
+        if full_screen && self.scroll_shift_valid {
+            self.scroll_delta = self.scroll_delta.saturating_sub(n as i32);
+        } else {
+            if !full_screen {
+                self.grid.dirty_rows[top..=bottom].fill(true);
+            }
+            self.invalidate_scroll_shift();
         }
     }
 
@@ -896,6 +1124,8 @@ impl Terminal {
             for r in 0..self.grid.rows.len() {
                 self.grid.fill_row(r, Cell::default());
             }
+            self.grid.mark_all_dirty();
+            self.invalidate_scroll_shift();
         }
     }
 
@@ -905,6 +1135,8 @@ impl Terminal {
             self.cursor_row = self.alt_cursor.0.min(self.rows - 1);
             self.cursor_col = self.alt_cursor.1.min(self.cols - 1);
             self.using_alt_screen = false;
+            self.grid.mark_all_dirty();
+            self.invalidate_scroll_shift();
         }
     }
 
@@ -924,38 +1156,60 @@ impl Terminal {
 
     // ── Scrollback ──
 
-    pub fn visible_rows(&self) -> Vec<&Vec<Cell>> {
+    /// Fill `out` with references to the currently visible rows without
+    /// allocating a fresh `Vec` each frame.
+    pub fn visible_rows_into<'a>(&'a self, out: &mut Vec<&'a Vec<Cell>>) {
+        out.clear();
         if self.scroll_offset == 0 {
-            self.grid.iter().collect()
+            out.extend(self.grid.iter());
         } else {
             let total = self.scrollback.len() + self.grid.len();
             let end = total.saturating_sub(self.scroll_offset);
             let start = end.saturating_sub(self.rows);
-            let mut rows = Vec::with_capacity(self.rows);
+            out.reserve(end.saturating_sub(start));
             for i in start..end {
                 if i < self.scrollback.len() {
-                    rows.push(&self.scrollback[i]);
+                    out.push(&self.scrollback[i]);
                 } else {
                     let grid_idx = i - self.scrollback.len();
                     if grid_idx < self.grid.len() {
-                        rows.push(&self.grid[grid_idx]);
+                        out.push(&self.grid[grid_idx]);
                     }
                 }
             }
-            rows
         }
     }
 
+    pub fn visible_rows(&self) -> Vec<&Vec<Cell>> {
+        let mut rows = Vec::with_capacity(self.rows);
+        self.visible_rows_into(&mut rows);
+        rows
+    }
+
     pub fn scroll_view_up(&mut self, n: usize) {
+        let prev = self.scroll_offset;
         self.scroll_offset = (self.scroll_offset + n).min(self.scrollback.len());
+        if self.scroll_offset != prev {
+            self.scroll_gen = self.scroll_gen.wrapping_add(1);
+            self.invalidate_scroll_shift();
+        }
     }
 
     pub fn scroll_view_down(&mut self, n: usize) {
+        let prev = self.scroll_offset;
         self.scroll_offset = self.scroll_offset.saturating_sub(n);
+        if self.scroll_offset != prev {
+            self.scroll_gen = self.scroll_gen.wrapping_add(1);
+            self.invalidate_scroll_shift();
+        }
     }
 
     pub fn scroll_to_bottom(&mut self) {
-        self.scroll_offset = 0;
+        if self.scroll_offset != 0 {
+            self.scroll_offset = 0;
+            self.scroll_gen = self.scroll_gen.wrapping_add(1);
+            self.invalidate_scroll_shift();
+        }
     }
 
     pub fn is_scrolled_back(&self) -> bool {
@@ -993,20 +1247,27 @@ impl Terminal {
     pub fn clear_buffer(&mut self) {
         // Absolute line numbers (command blocks) shift down by what we drop.
         let dropped = self.scrollback.len();
-        self.scrollback.clear();
+        while let Some(old) = self.scrollback.pop_front() {
+            self.recycle_row(old);
+        }
         self.scroll_offset = 0;
         let blank = Cell::blank_with(self.fg, self.bg);
         for r in 0..self.grid.rows.len() {
             self.grid.fill_row(r, blank);
         }
+        self.invalidate_scroll_shift();
+        self.scroll_gen = self.scroll_gen.wrapping_add(1);
         self.blocks.on_buffer_cleared(dropped);
     }
 
     /// ED 3: drop the scrollback only (the visible screen is untouched).
     pub fn clear_scrollback(&mut self) {
         let dropped = self.scrollback.len();
-        self.scrollback.clear();
+        while let Some(old) = self.scrollback.pop_front() {
+            self.recycle_row(old);
+        }
         self.scroll_offset = 0;
+        self.scroll_gen = self.scroll_gen.wrapping_add(1);
         self.blocks.shift_lines(dropped);
         self.shift_frame_top(dropped);
     }

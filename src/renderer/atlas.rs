@@ -17,6 +17,7 @@ use super::FxBuild;
 /// Identity of an atlas entry. The pixel size is fixed per atlas (it is
 /// cleared when the font changes), so it is not part of the key.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 pub enum GlyphKey {
     /// A character rendered through the regular per-cell path
     /// (`wide`: two-cell glyph).
@@ -171,6 +172,7 @@ pub struct Atlas {
     pending: Vec<Upload>,
     frame: u64,
     /// Pages reclaimed so far.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub evictions: u64,
     /// Set when a page was evicted: cached instances that point into the
     /// atlas may be stale. Cleared by [`Atlas::take_evicted`].

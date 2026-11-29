@@ -34,16 +34,49 @@ impl Notifier {
         format!("Command finished: {cmd} (exit {exit}, {})", format_duration(done.duration_ms))
     }
 
+    /// Escape a notification string for an AppleScript double-quoted literal:
+    /// collapses newlines/tabs to spaces, strips remaining C0/DEL control chars,
+    /// and escapes backslashes and double quotes so multiline messages never
+    /// fail with an `osascript` syntax error.
+    pub fn escape_applescript(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut prev_space = false;
+        for c in s.chars() {
+            match c {
+                '\r' | '\n' | '\t' => {
+                    if !prev_space && !out.is_empty() {
+                        out.push(' ');
+                        prev_space = true;
+                    }
+                }
+                c if (c as u32) < 0x20 || c == '\x7f' => {}
+                '\\' => {
+                    out.push_str("\\\\");
+                    prev_space = false;
+                }
+                '"' => {
+                    out.push_str("\\\"");
+                    prev_space = false;
+                }
+                c => {
+                    out.push(c);
+                    prev_space = c == ' ';
+                }
+            }
+        }
+        out.trim_end().to_string()
+    }
+
     /// Send a desktop notification.
     pub fn send(title: &str, message: &str) {
         log::info!("Notification: {} — {}", title, message);
 
         #[cfg(target_os = "macos")]
         {
+            let esc_msg = Self::escape_applescript(message);
+            let esc_title = Self::escape_applescript(title);
             let script = format!(
-                "display notification \"{}\" with title \"{}\" sound name \"Glass\"",
-                message.replace('\\', "\\\\").replace('"', "\\\""),
-                title.replace('\\', "\\\\").replace('"', "\\\""),
+                "display notification \"{esc_msg}\" with title \"{esc_title}\" sound name \"Glass\""
             );
             // Reaped on a detached thread: one zombie per notification would
             // otherwise linger until exit.
@@ -52,7 +85,15 @@ impl Notifier {
 
         #[cfg(target_os = "linux")]
         {
-            let _ = crate::platform::spawn::spawn_reaped(std::process::Command::new("notify-send").arg(title).arg(message));
+            let clean = |s: &str| -> String {
+                s.chars()
+                    .map(|c| if matches!(c, '\r' | '\n' | '\t') { ' ' } else { c })
+                    .filter(|&c| (c as u32) >= 0x20 && c != '\x7f')
+                    .collect()
+            };
+            let _ = crate::platform::spawn::spawn_reaped(
+                std::process::Command::new("notify-send").arg(clean(title)).arg(clean(message)),
+            );
         }
     }
 }
@@ -94,5 +135,15 @@ mod tests {
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].command, "sleep 20");
         assert!(m.take_finished().is_empty());
+    }
+
+    #[test]
+    fn applescript_escaping_sanitizes_newlines_quotes_and_controls() {
+        let raw = "Build \"ok\"\nline2\r\nC:\\tmp\x07\x1b[31m\t端";
+        let esc = Notifier::escape_applescript(raw);
+        assert!(!esc.contains('\n') && !esc.contains('\r') && !esc.contains('\x07') && !esc.contains('\x1b'));
+        assert!(esc.contains("\\\"ok\\\""));
+        assert!(esc.contains("C:\\\\tmp"));
+        assert!(esc.contains("端"));
     }
 }

@@ -1,4 +1,9 @@
-#[allow(dead_code)]
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use crate::tools::bg_cmd::{run_spec_cancel, BgTask, CmdSpec};
+
+const DOCKER_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub struct DockerPanel {
     pub visible: bool,
@@ -6,17 +11,21 @@ pub struct DockerPanel {
     images: Vec<DockerImage>,
     selected: usize,
     active_tab: usize,
+    task: BgTask<(Vec<Container>, Vec<DockerImage>)>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct Container {
     id: String,
     name: String,
     image: String,
+    #[allow(dead_code)]
     status: String,
     ports: String,
     running: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct DockerImage {
     id: String,
     repo: String,
@@ -24,83 +33,101 @@ struct DockerImage {
     size: String,
 }
 
+impl Default for DockerPanel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl DockerPanel {
     pub fn new() -> Self {
-        Self { visible: false, containers: Vec::new(), images: Vec::new(), selected: 0, active_tab: 0 }
+        Self {
+            visible: false,
+            containers: Vec::new(),
+            images: Vec::new(),
+            selected: 0,
+            active_tab: 0,
+            task: BgTask::new(),
+        }
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.task.is_loading()
     }
 
     pub fn toggle(&mut self) {
         self.visible = !self.visible;
-        if self.visible { self.fetch(); }
+        if self.visible {
+            self.fetch();
+        } else {
+            self.task.cancel();
+        }
     }
 
+    /// Kick off an asynchronous `docker ps` + `docker images` refresh.
+    /// Never blocks the UI thread; call [`poll_async`] to adopt results.
     pub fn fetch(&mut self) {
-        self.fetch_containers();
-        self.fetch_images();
+        self.task.spawn("docker-panel", true, move |cancel| {
+            let containers = fetch_containers(cancel);
+            let images = fetch_images(cancel);
+            (containers, images)
+        });
     }
 
-    fn fetch_containers(&mut self) {
-        self.containers.clear();
-        if let Ok(out) = std::process::Command::new("docker")
-            .args(["ps", "-a", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}"])
-            .output()
-        {
-            if out.status.success() {
-                for line in String::from_utf8_lossy(&out.stdout).lines() {
-                    let cols: Vec<&str> = line.split('\t').collect();
-                    if cols.len() >= 4 {
-                        self.containers.push(Container {
-                            id: cols[0].to_string(),
-                            name: cols[1].to_string(),
-                            image: cols[2].to_string(),
-                            status: cols[3].to_string(),
-                            ports: cols.get(4).unwrap_or(&"").to_string(),
-                            running: cols[3].starts_with("Up"),
-                        });
-                    }
-                }
-            }
+    /// Adopt completed background results. Returns `true` when state changed.
+    pub fn poll_async(&mut self) -> bool {
+        let Some((containers, images)) = self.task.poll() else {
+            return false;
+        };
+        self.containers = containers;
+        self.images = images;
+        let max = if self.active_tab == 0 {
+            self.containers.len()
+        } else {
+            self.images.len()
+        };
+        if self.selected >= max {
+            self.selected = max.saturating_sub(1);
         }
-    }
-
-    fn fetch_images(&mut self) {
-        self.images.clear();
-        if let Ok(out) = std::process::Command::new("docker")
-            .args(["images", "--format", "{{.ID}}\t{{.Repository}}\t{{.Tag}}\t{{.Size}}"])
-            .output()
-        {
-            if out.status.success() {
-                for line in String::from_utf8_lossy(&out.stdout).lines() {
-                    let cols: Vec<&str> = line.split('\t').collect();
-                    if cols.len() >= 4 {
-                        self.images.push(DockerImage {
-                            id: cols[0].to_string(),
-                            repo: cols[1].to_string(),
-                            tag: cols[2].to_string(),
-                            size: cols[3].to_string(),
-                        });
-                    }
-                }
-            }
-        }
+        true
     }
 
     pub fn handle_key(&mut self, key: DockerKey) -> Option<DockerAction> {
         match key {
-            DockerKey::Escape => { self.visible = false; None }
-            DockerKey::Up => { self.selected = self.selected.saturating_sub(1); None }
-            DockerKey::Down => {
-                let max = if self.active_tab == 0 { self.containers.len() } else { self.images.len() };
-                if self.selected + 1 < max { self.selected += 1; }
+            DockerKey::Escape => {
+                self.visible = false;
+                self.task.cancel();
                 None
             }
-            DockerKey::Tab => { self.active_tab = 1 - self.active_tab; self.selected = 0; None }
-            DockerKey::Char('r') => { self.fetch(); None }
+            DockerKey::Up => {
+                self.selected = self.selected.saturating_sub(1);
+                None
+            }
+            DockerKey::Down => {
+                let max = if self.active_tab == 0 { self.containers.len() } else { self.images.len() };
+                if self.selected + 1 < max {
+                    self.selected += 1;
+                }
+                None
+            }
+            DockerKey::Tab => {
+                self.active_tab = 1 - self.active_tab;
+                self.selected = 0;
+                None
+            }
+            DockerKey::Char('r') => {
+                self.fetch();
+                None
+            }
             DockerKey::Char('s') => {
                 if self.active_tab == 0 {
                     if let Some(c) = self.containers.get(self.selected) {
                         let action = if c.running { "stop" } else { "start" };
-                        return Some(DockerAction::RunCommand(format!("docker {} {}", action, c.name)));
+                        return Some(DockerAction::RunCommand(format!(
+                            "docker {} {}",
+                            action,
+                            shell_quote(&c.name)
+                        )));
                     }
                 }
                 None
@@ -108,7 +135,10 @@ impl DockerPanel {
             DockerKey::Char('l') => {
                 if self.active_tab == 0 {
                     if let Some(c) = self.containers.get(self.selected) {
-                        return Some(DockerAction::RunCommand(format!("docker logs -f --tail 100 {}", c.name)));
+                        return Some(DockerAction::RunCommand(format!(
+                            "docker logs -f --tail 100 {}",
+                            shell_quote(&c.name)
+                        )));
                     }
                 }
                 None
@@ -117,10 +147,18 @@ impl DockerPanel {
         }
     }
 
-    pub fn render(&self, buffer: &mut [u32], width: usize, height: usize,
-                  font: &mut crate::renderer::font::FontManager, theme: &crate::config::Theme) {
+    pub fn render(
+        &self,
+        buffer: &mut [u32],
+        width: usize,
+        height: usize,
+        font: &mut crate::renderer::font::FontManager,
+        theme: &crate::config::Theme,
+    ) {
         use crate::ui::kit::{center_scroll, Column, Ctx, PanelSpec, Rect, TableRow, Tokens, Tone, Width};
-        if !self.visible { return; }
+        if !self.visible {
+            return;
+        }
         let tk = Tokens::new(theme, font.cell_width, font.cell_height);
         let mut cx = Ctx::new(buffer, width, height, font, &tk);
         cx.backdrop(tk.backdrop);
@@ -129,10 +167,21 @@ impl DockerPanel {
         let want = cx.title_h() + cx.footer_h() + 3 * tk.sp.md + (items.max(3) + 2) * tk.row_h;
         let rect = cx.centered_cols(78, want.min(height * 3 / 4));
         let running = self.containers.iter().filter(|c| c.running).count();
-        let badge = format!("{} running", running);
+        let badge = if self.is_loading() {
+            "loading".to_string()
+        } else {
+            format!("{running} running")
+        };
+        let badge_tone = if self.is_loading() {
+            Tone::Accent
+        } else if running > 0 {
+            Tone::Success
+        } else {
+            Tone::Neutral
+        };
         let spec = PanelSpec::new("Docker")
             .sub(if self.active_tab == 0 { "containers" } else { "images" })
-            .badge(&badge, if running > 0 { Tone::Success } else { Tone::Neutral })
+            .badge(&badge, badge_tone)
             .hints(&[("Tab", "switch"), ("s", "start/stop"), ("l", "logs"), ("r", "refresh"), ("Esc", "close")]);
         let body = cx.panel(rect, &spec);
 
@@ -143,44 +192,161 @@ impl DockerPanel {
 
         if self.active_tab == 0 {
             if self.containers.is_empty() {
-                cx.empty_state(content, "No containers", "Is the Docker daemon running?");
+                if self.is_loading() {
+                    cx.empty_state(content, "Loading containers...", "Querying Docker daemon in background");
+                } else {
+                    cx.empty_state(content, "No containers", "Is the Docker daemon running?");
+                }
                 return;
             }
-            let rows: Vec<TableRow> = self.containers.iter().map(|c| {
-                TableRow::new(vec![
-                    if c.running { "running".to_string() } else { "stopped".to_string() },
-                    c.name.clone(), c.image.clone(), c.ports.clone(),
-                ]).tone(if c.running { Tone::Success } else { Tone::Danger })
-            }).collect();
+            let rows: Vec<TableRow> = self
+                .containers
+                .iter()
+                .map(|c| {
+                    TableRow::new(vec![
+                        if c.running { "running".to_string() } else { "stopped".to_string() },
+                        c.name.clone(),
+                        c.image.clone(),
+                        c.ports.clone(),
+                    ])
+                    .tone(if c.running { Tone::Success } else { Tone::Danger })
+                })
+                .collect();
             let scroll = center_scroll(self.selected, rows.len(), vis);
-            cx.table(content, &[
-                Column::new("State", Width::Cols(8)), Column::new("Name", Width::Flex(2)),
-                Column::new("Image", Width::Flex(2)), Column::new("Ports", Width::Flex(2)),
-            ], &rows, Some(self.selected), scroll);
+            cx.table(
+                content,
+                &[
+                    Column::new("State", Width::Cols(8)),
+                    Column::new("Name", Width::Flex(2)),
+                    Column::new("Image", Width::Flex(2)),
+                    Column::new("Ports", Width::Flex(2)),
+                ],
+                &rows,
+                Some(self.selected),
+                scroll,
+            );
         } else {
             if self.images.is_empty() {
-                cx.empty_state(content, "No images", "");
+                if self.is_loading() {
+                    cx.empty_state(content, "Loading images...", "Querying Docker daemon in background");
+                } else {
+                    cx.empty_state(content, "No images", "");
+                }
                 return;
             }
-            let rows: Vec<TableRow> = self.images.iter().map(|i| {
-                TableRow::new(vec![format!("{}:{}", i.repo, i.tag), i.id.clone(), i.size.clone()])
-            }).collect();
+            let rows: Vec<TableRow> = self
+                .images
+                .iter()
+                .map(|i| TableRow::new(vec![format!("{}:{}", i.repo, i.tag), i.id.clone(), i.size.clone()]))
+                .collect();
             let scroll = center_scroll(self.selected, rows.len(), vis);
-            cx.table(content, &[
-                Column::new("Repository", Width::Flex(3)), Column::new("ID", Width::Cols(13)),
-                Column::new("Size", Width::Cols(9)).right(),
-            ], &rows, Some(self.selected), scroll);
+            cx.table(
+                content,
+                &[
+                    Column::new("Repository", Width::Flex(3)),
+                    Column::new("ID", Width::Cols(13)),
+                    Column::new("Size", Width::Cols(9)).right(),
+                ],
+                &rows,
+                Some(self.selected),
+                scroll,
+            );
         }
     }
 }
 
-pub enum DockerKey { Up, Down, Tab, Escape, Char(char) }
-pub enum DockerAction { RunCommand(String) }
+pub enum DockerKey {
+    Up,
+    Down,
+    Tab,
+    Escape,
+    Char(char),
+}
+
+pub enum DockerAction {
+    RunCommand(String),
+}
+
+fn fetch_containers(cancel: &AtomicBool) -> Vec<Container> {
+    let spec = CmdSpec::new("docker")
+        .args(["ps", "-a", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}"])
+        .timeout(DOCKER_TIMEOUT);
+    match run_spec_cancel(&spec, Some(cancel)) {
+        Ok(out) if out.success => parse_containers(&out.stdout_str()),
+        _ => Vec::new(),
+    }
+}
+
+fn fetch_images(cancel: &AtomicBool) -> Vec<DockerImage> {
+    let spec = CmdSpec::new("docker")
+        .args(["images", "--format", "{{.ID}}\t{{.Repository}}\t{{.Tag}}\t{{.Size}}"])
+        .timeout(DOCKER_TIMEOUT);
+    match run_spec_cancel(&spec, Some(cancel)) {
+        Ok(out) if out.success => parse_images(&out.stdout_str()),
+        _ => Vec::new(),
+    }
+}
+
+fn parse_containers(text: &str) -> Vec<Container> {
+    let mut containers = Vec::new();
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() >= 4 {
+            containers.push(Container {
+                id: cols[0].to_string(),
+                name: cols[1].to_string(),
+                image: cols[2].to_string(),
+                status: cols[3].to_string(),
+                ports: cols.get(4).copied().unwrap_or("").to_string(),
+                running: cols[3].starts_with("Up"),
+            });
+        }
+    }
+    containers
+}
+
+fn parse_images(text: &str) -> Vec<DockerImage> {
+    let mut images = Vec::new();
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() >= 4 {
+            images.push(DockerImage {
+                id: cols[0].to_string(),
+                repo: cols[1].to_string(),
+                tag: cols[2].to_string(),
+                size: cols[3].to_string(),
+            });
+        }
+    }
+    images
+}
+
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c)) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
 
 #[cfg(test)]
-mod qa_tests {
+mod tests {
     use super::*;
     use crate::ui::kit::gallery::qa::each_theme;
+
+    #[test]
+    fn parses_containers_and_images() {
+        let cs = parse_containers("abc\tweb\tnginx:latest\tUp 2h\t0.0.0.0:80->80/tcp\ndef\tdb\tpostgres:16\tExited (0)\t\n");
+        assert_eq!(cs.len(), 2);
+        assert!(cs[0].running);
+        assert!(!cs[1].running);
+        assert_eq!(cs[0].ports, "0.0.0.0:80->80/tcp");
+
+        let imgs = parse_images("1234567890ab\tnginx\tlatest\t187MB\n");
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].repo, "nginx");
+        assert_eq!(imgs[0].size, "187MB");
+    }
 
     #[test]
     fn renders_tabs_and_empty() {

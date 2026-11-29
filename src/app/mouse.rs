@@ -83,6 +83,7 @@ pub fn pixel_lines(accum: &mut f64, dy: f64, cell_h: f64) -> i32 {
 }
 
 /// Mouse-wheel report for mouse-tracking apps (button 64 up / 65 down).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn wheel_report(enc: MouseEncoding, up: bool, row: usize, col: usize) -> Vec<u8> {
     let b: u8 = if up { 64 } else { 65 };
     match enc {
@@ -173,14 +174,17 @@ pub fn copy_selection(app: &mut App) -> bool {
     true
 }
 
-/// Explicit copy (Cmd+C, right-click Copy): copy and toast the char count so
-/// the action confirms itself. Drag-select copies silently (`finish_selection`).
+/// Explicit copy (Cmd+C, right-click Copy): copy once and toast the char count.
 pub fn copy_selection_toast(app: &mut App) -> bool {
-    if !copy_selection(app) {
+    if !app.win.selection.active {
         return false;
     }
-    let chars = selection_text(app).chars().count();
-    app.win.blocks_ui.show_toast(format!("Copied {chars} characters"));
+    let text = selection_text(app);
+    if text.is_empty() {
+        return false;
+    }
+    let chars = selection::copy_and_count(&text);
+    app.toast(format!("Copied {chars} characters"), crate::ui::toast::ToastSeverity::Success);
     true
 }
 
@@ -256,7 +260,7 @@ fn ask_ai_about(app: &mut App, text: &str) {
 // ── Wheel / trackpad ────────────────────────────────────────────────────
 
 pub fn handle_wheel(app: &mut App, delta: MouseScrollDelta) {
-    if app.win.mui.menu.visible {
+    if app.win.mui.menu.visible || app.win.tab_menu.visible {
         return;
     }
     let lines = match delta {
@@ -275,18 +279,47 @@ pub fn handle_wheel(app: &mut App, delta: MouseScrollDelta) {
     let up = lines > 0;
     let n = lines.unsigned_abs() as usize;
 
+    // Route wheel to the pane under the cursor WITHOUT stealing keyboard focus.
+    let target_idx = app
+        .pane_at_point(app.win.cursor_x, app.win.cursor_y)
+        .unwrap_or_else(|| app.win.wm.active_tab().active);
+    let area = app.content_area();
+    let pane_rect = app
+        .win
+        .wm
+        .pane_layouts(area)
+        .into_iter()
+        .find(|(i, _, _)| *i == target_idx)
+        .map(|(_, r, _)| r)
+        .unwrap_or(area);
+
     let (mode, enc, alt, alt_scroll, app_cursor) = {
-        let t = &app.win.wm.active_pane().terminal;
+        let Some(p) = app.win.wm.active_tab().pane(target_idx) else { return };
+        let t = &p.terminal;
         (t.mouse_mode, t.mouse_encoding, t.is_alt_screen(), t.alt_scroll, t.app_cursor_keys)
     };
 
     // 1. Mouse-tracking apps get wheel events (Shift bypasses to the terminal).
     if mode != MouseMode::None && !app.win.modifiers.shift_key() {
-        let (row, col) = app.pixel_to_cell(app.win.cursor_x, app.win.cursor_y);
-        let seq = wheel_report(enc, up, row, col);
-        let pane = app.win.wm.active_pane_mut();
-        for _ in 0..n.min(20) {
-            pane.write(&seq);
+        let cw = app.win.renderer.cell_width().max(1);
+        let ch = app.win.renderer.cell_height().max(1);
+        let (row, col) = pane_rect.cell_at(app.win.cursor_x, app.win.cursor_y, cw, ch);
+        let btn = if up { crate::input::MouseBtn::WheelUp } else { crate::input::MouseBtn::WheelDown };
+        let mods = crate::input::Mods::from_state(app.win.modifiers);
+        if let Some(seq) = crate::input::encode_mouse_event(
+            crate::input::MouseAction::Press(btn),
+            None,
+            row,
+            col,
+            mods,
+            mode,
+            enc,
+        ) {
+            if let Some(pane) = app.win.wm.active_tab_mut().pane_mut(target_idx) {
+                for _ in 0..n.min(20) {
+                    pane.write(&seq);
+                }
+            }
         }
         return;
     }
@@ -299,22 +332,24 @@ pub fn handle_wheel(app: &mut App, delta: MouseScrollDelta) {
                 (false, true) => b"\x1bOB",
                 (false, false) => b"\x1b[B",
             };
-            let pane = app.win.wm.active_pane_mut();
-            for _ in 0..n.min(30) {
-                pane.write(key);
+            if let Some(pane) = app.win.wm.active_tab_mut().pane_mut(target_idx) {
+                for _ in 0..n.min(30) {
+                    pane.write(key);
+                }
             }
         }
         return;
     }
-    // 3. Normal screen: scroll the view through scrollback.
-    let idx = app.win.wm.active_tab().active;
-    let term = &mut app.win.wm.active_pane_mut().terminal;
-    if up {
-        term.scroll_view_up(n);
-    } else {
-        term.scroll_view_down(n);
+    // 3. Normal screen: scroll the hovered pane's scrollback without stealing focus.
+    if let Some(pane) = app.win.wm.active_tab_mut().pane_mut(target_idx) {
+        let term = &mut pane.terminal;
+        if up {
+            term.scroll_view_up(n);
+        } else {
+            term.scroll_view_down(n);
+        }
     }
-    app.win.mui.scrollbar.note_activity(idx, Instant::now());
+    app.win.mui.scrollbar.note_activity(target_idx, Instant::now());
     app.request_redraw();
 }
 
@@ -469,10 +504,13 @@ pub fn drag_selection(app: &mut App) {
     app.request_redraw();
 }
 
-/// Mouse released after a selection drag: finalize and copy.
+/// Mouse released after a selection drag: finalize and optionally copy
+/// (honoring `config.copy_on_select`).
 pub fn finish_selection(app: &mut App) {
     app.win.selection.finish();
-    copy_selection(app);
+    if app.config.copy_on_select {
+        copy_selection(app);
+    }
     app.request_redraw();
 }
 
@@ -522,10 +560,11 @@ pub fn open_context_menu(app: &mut App) {
         }
     }
     let link = url_at_cursor(app);
-    let items = context_menu::build_items(
+    let items = context_menu::build_items_with_keymap(
         app.win.selection.active,
         link.as_deref(),
         app.win.wm.active_tab().is_zoomed(),
+        &app.keymap,
     );
     app.win.mui.menu.open(x, y, items);
     app.request_redraw();

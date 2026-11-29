@@ -356,13 +356,32 @@ pub fn send_text(app: &mut App, uids: &[usize], text: &str) {
 /// Re-run the agent's launch command in its pane (stopping it first if needed).
 pub fn restart(app: &mut App, uid: usize) {
     let Some((kind, live)) = app.agents.session(uid).map(|s| (s.kind, s.state.is_live())) else { return };
-    let cmd = app.win.agents_ui.info.get(&uid).and_then(|i| i.launch.clone()).or_else(|| app.agents_rt.console.launch_of(uid).map(str::to_string)).unwrap_or_else(|| super::launch::launch_command(kind));
+    let cmd = app
+        .win
+        .agents_ui
+        .info
+        .get(&uid)
+        .and_then(|i| i.launch.clone())
+        .or_else(|| app.agents_rt.console.launch_of(uid).map(str::to_string))
+        .unwrap_or_else(|| super::launch::launch_command(kind));
     if live {
-        // Two Ctrl+C quit every supported CLI back to the shell.
-        let one = prompt::ctrl_c_bytes(&encode_opts(app, uid));
-        let mut two = one.clone();
-        two.extend(&one);
-        send(app, uid, &two);
+        let opts = encode_opts(app, uid);
+        let quit_bytes = match kind.exit_seq() {
+            super::ExitSequence::DoubleCtrlC => {
+                let one = prompt::ctrl_c_bytes(&opts);
+                let mut two = one.clone();
+                two.extend(&one);
+                two
+            }
+            super::ExitSequence::DoubleCtrlD => {
+                let one = prompt::ctrl_d_bytes(&opts);
+                let mut two = one.clone();
+                two.extend(&one);
+                two
+            }
+            super::ExitSequence::SlashExit => prompt::reply_bytes("/exit", &opts),
+        };
+        send(app, uid, &quit_bytes);
     }
     runtime::queue_restart(app, uid, cmd);
     toast(app, format!("Restarting {}\u{2026}", kind.name()));

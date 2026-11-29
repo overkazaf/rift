@@ -7,6 +7,7 @@
 //!
 //! Everything here is pure except [`proc_info`], which asks the OS about a pid.
 
+use super::spec::BUILTINS;
 use super::{AgentKind, DetectSource};
 
 /// A recognised agent and how.
@@ -17,29 +18,6 @@ pub struct Detection {
 }
 
 // ───────────────────────────── command text ─────────────────────────────
-
-/// Executable basename -> agent.
-const BINARIES: &[(&str, AgentKind)] = &[
-    ("claude", AgentKind::ClaudeCode),
-    ("claude-code", AgentKind::ClaudeCode),
-    ("codex", AgentKind::Codex),
-    ("gemini", AgentKind::Gemini),
-    ("opencode", AgentKind::OpenCode),
-    ("aider", AgentKind::Aider),
-    ("cursor-agent", AgentKind::CursorAgent),
-];
-
-/// npm / pip package name -> agent (what `npx`, `pnpm dlx`, `uvx`, `pipx run` take).
-const PACKAGES: &[(&str, AgentKind)] = &[
-    ("@anthropic-ai/claude-code", AgentKind::ClaudeCode),
-    ("@openai/codex", AgentKind::Codex),
-    ("@google/gemini-cli", AgentKind::Gemini),
-    ("opencode-ai", AgentKind::OpenCode),
-    ("opencode", AgentKind::OpenCode),
-    ("aider-chat", AgentKind::Aider),
-    ("aider-install", AgentKind::Aider),
-    ("aider", AgentKind::Aider),
-];
 
 /// Commands that only wrap another command.
 const WRAPPERS: &[&str] = &["sudo", "env", "command", "exec", "nohup", "time", "nice", "caffeinate", "stdbuf", "builtin", "noglob", "doas"];
@@ -59,15 +37,19 @@ fn is_non_interactive(kind: AgentKind, rest: &[String]) -> bool {
     if rest.iter().any(|a| matches!(a.as_str(), "--version" | "-v" | "-V" | "--help" | "-h" | "version" | "help")) {
         return true;
     }
-    let subs: &[&str] = match kind {
-        AgentKind::ClaudeCode => &["mcp", "config", "doctor", "update", "install", "migrate-installer", "setup-token", "plugin", "plugins", "api-key"],
-        AgentKind::Codex => &["login", "logout", "mcp", "completion", "proto", "app"],
-        AgentKind::Gemini => &["mcp", "extensions"],
-        AgentKind::OpenCode => &["auth", "models", "upgrade", "uninstall", "mcp", "agent"],
-        AgentKind::Aider => &["--list-models", "--models"],
-        AgentKind::CursorAgent => &["login", "logout", "status", "update", "mcp", "about"],
-    };
-    first.is_some_and(|f| subs.contains(&f)) || rest.iter().any(|a| kind == AgentKind::Aider && subs.contains(&a.as_str()))
+    let sp = kind.spec();
+    if let Some(sub) = first {
+        let s = sub.to_ascii_lowercase();
+        if sp.non_interactive_subs.contains(&s.as_str()) {
+            return true;
+        }
+    }
+    if !sp.non_interactive_flags.is_empty() {
+        if rest.iter().any(|a| a.starts_with('-') && sp.non_interactive_flags.contains(&a.to_ascii_lowercase().as_str())) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Split a command line into segments (on `&&`, `||`, `;`, `|`, `&`) of words,
@@ -158,34 +140,48 @@ fn package_name(spec: &str) -> &str {
 
 fn kind_of_package(spec: &str) -> Option<AgentKind> {
     let name = package_name(spec).to_ascii_lowercase();
-    PACKAGES.iter().find(|(p, _)| *p == name).map(|(_, k)| *k)
+    BUILTINS
+        .iter()
+        .find(|(_, sp)| sp.packages.contains(&name.as_str()))
+        .map(|(k, _)| *k)
+        .or_else(|| super::custom::match_package(&name))
 }
 
 fn kind_of_binary(name: &str) -> Option<AgentKind> {
     let n = name.trim_end_matches(".exe").to_ascii_lowercase();
-    BINARIES.iter().find(|(b, _)| *b == n).map(|(_, k)| *k)
+    BUILTINS
+        .iter()
+        .find(|(_, sp)| sp.binaries.contains(&n.as_str()))
+        .map(|(k, _)| *k)
+        .or_else(|| super::custom::match_binary(&n))
+}
+
+fn kind_of_python_module(module: &str) -> Option<AgentKind> {
+    let m = module.to_ascii_lowercase();
+    BUILTINS
+        .iter()
+        .find(|(_, sp)| sp.python_modules.contains(&m.as_str()))
+        .map(|(k, _)| *k)
 }
 
 /// Script path / argument that names an agent (`node /usr/lib/node_modules/@google/gemini-cli/dist/index.js`).
 fn kind_of_script(arg: &str) -> Option<AgentKind> {
     let a = arg.to_ascii_lowercase();
-    if a.contains("@anthropic-ai/claude-code") || a.contains("/claude-code/") {
-        return Some(AgentKind::ClaudeCode);
+    for &(k, sp) in BUILTINS {
+        if sp.script_needles.iter().any(|n| a.contains(n)) || sp.packages.iter().any(|p| p.contains('/') && a.contains(p)) {
+            return Some(k);
+        }
     }
-    if a.contains("@openai/codex") || a.contains("/codex-cli/") {
-        return Some(AgentKind::Codex);
+    if let Some(k) = super::custom::match_script(&a) {
+        return Some(k);
     }
-    if a.contains("@google/gemini-cli") || a.contains("/gemini-cli/") {
-        return Some(AgentKind::Gemini);
-    }
-    if a.contains("opencode-ai") || a.contains("/opencode/") {
-        return Some(AgentKind::OpenCode);
-    }
-    if a.contains("cursor-agent") {
-        return Some(AgentKind::CursorAgent);
-    }
-    let base = basename(&a).trim_end_matches(".js").trim_end_matches(".mjs").trim_end_matches(".py").to_string();
-    kind_of_binary(&base).or_else(|| (base == "aider").then_some(AgentKind::Aider))
+    let base = basename(&a)
+        .trim_end_matches(".js")
+        .trim_end_matches(".mjs")
+        .trim_end_matches(".cjs")
+        .trim_end_matches(".py")
+        .to_string();
+    kind_of_binary(&base)
 }
 
 fn detect_segment(words: &[String]) -> Option<AgentKind> {
@@ -244,7 +240,7 @@ fn detect_segment(words: &[String]) -> Option<AgentKind> {
             let a = rest[j].as_str();
             if a == "-m" {
                 let m = rest.get(j + 1)?.as_str();
-                let k = (m == "aider").then_some(AgentKind::Aider)?;
+                let k = kind_of_python_module(m)?;
                 return (!is_non_interactive(k, &rest[j + 2..])).then_some(k);
             }
             if a.starts_with('-') {
@@ -293,25 +289,26 @@ pub fn detect_from_process(p: &ProcInfo) -> Option<AgentKind> {
     if let Some(k) = kind_of_binary(&name).or_else(|| kind_of_binary(&argv0)) {
         return Some(k);
     }
-    // Native installers put the real binary in a versioned dir:
-    //   ~/.local/share/claude/versions/2.0.5
+    // Native installers put the real binary in a versioned dir, e.g.
+    // `~/.local/share/claude/versions/2.0.5`.
     let lower = p.path.to_ascii_lowercase();
-    let comps: Vec<&str> = lower.split('/').collect();
-    if comps.windows(2).any(|w| (w[0] == "claude" && w[1] == "versions") || w[0] == "claude-code") {
-        return Some(AgentKind::ClaudeCode);
+    for &(k, sp) in BUILTINS {
+        if sp.script_needles.iter().any(|n| lower.contains(n)) {
+            return Some(k);
+        }
     }
     // Runtimes: node / bun / python running a known script.
     if INTERPRETERS.contains(&name.as_str()) || name.starts_with("python") || name == "tsx" {
         let mut skip_next = false;
-        for a in p.args.iter().skip(1) {
+        for (idx, a) in p.args.iter().enumerate().skip(1) {
             if skip_next {
                 skip_next = false;
                 continue;
             }
             if a == "-m" {
-                if let Some(pos) = p.args.iter().position(|x| x == a) {
-                    if p.args.get(pos + 1).map(String::as_str) == Some("aider") {
-                        return Some(AgentKind::Aider);
+                if let Some(m) = p.args.get(idx + 1) {
+                    if let Some(k) = kind_of_python_module(m) {
+                        return Some(k);
                     }
                 }
                 skip_next = true;
@@ -420,6 +417,14 @@ fn is_spinner(c: char) -> bool {
     ('\u{2800}'..='\u{28ff}').contains(&c)
 }
 
+fn title_matches_word(title_lower: &str, needle: &str) -> bool {
+    !needle.is_empty()
+        && (title_lower == needle
+            || title_lower
+                .strip_prefix(needle)
+                .is_some_and(|rest| rest.starts_with(' ') || rest.starts_with(':') || rest.starts_with(" -")))
+}
+
 /// Agent hinted by a window title. Weak evidence: only used while a command is
 /// running (or the shell has no integration).
 pub fn detect_from_title(title: &str) -> Option<AgentKind> {
@@ -429,29 +434,19 @@ pub fn detect_from_title(title: &str) -> Option<AgentKind> {
     }
     let l = t.to_ascii_lowercase();
     let first = t.chars().next()?;
-    // Claude Code titles its terminal "✳ Claude Code" and later "<spinner|✳> <task>".
-    if l.contains("claude code") || l == "claude" || l.starts_with("claude ") {
-        return Some(AgentKind::ClaudeCode);
+    for &(k, sp) in BUILTINS {
+        if sp.title_needles.iter().any(|n| l.contains(n))
+            || title_matches_word(&l, sp.slug)
+            || title_matches_word(&l, sp.binary)
+        {
+            return Some(k);
+        }
     }
+    // Claude Code titles its terminal "✳ Claude Code" and later "<spinner|✳> <task>".
     if (is_spinner(first) || first == '\u{2733}') && t.chars().nth(1) == Some(' ') {
         return Some(AgentKind::ClaudeCode);
     }
-    if l.contains("gemini cli") || l.starts_with("gemini ") || l == "gemini" || l.starts_with("\u{2726} gemini") {
-        return Some(AgentKind::Gemini);
-    }
-    if l == "codex" || l.starts_with("codex ") || l.contains("openai codex") {
-        return Some(AgentKind::Codex);
-    }
-    if l == "opencode" || l.starts_with("opencode ") || l.starts_with("oc | ") {
-        return Some(AgentKind::OpenCode);
-    }
-    if l == "aider" || l.starts_with("aider ") || l.starts_with("aider:") {
-        return Some(AgentKind::Aider);
-    }
-    if l.contains("cursor agent") || l.contains("cursor-agent") {
-        return Some(AgentKind::CursorAgent);
-    }
-    None
+    super::custom::match_title(&l)
 }
 
 /// Claude Code animates a Braille spinner in the title while it works and shows
@@ -640,5 +635,73 @@ mod tests {
     #[test]
     fn nul_split() {
         assert_eq!(split_nul(b"a\0b\0\0c\0"), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn expanded_builtin_agents_detect_commands_processes_and_titles() {
+        // Commands (interactive vs non-interactive).
+        for (cmd, want) in [
+            ("agy", Some(Agy)),
+            ("agy -i 'fix tests'", Some(Agy)),
+            ("agy --continue", Some(Agy)),
+            ("agy mcp list", None),
+            ("agy plugin list", None),
+            ("agy models", None),
+            ("pi", Some(Pi)),
+            ("pi 'refactor parser'", Some(Pi)),
+            ("pi --model sonnet:high", Some(Pi)),
+            ("npx @earendil-works/pi-coding-agent", Some(Pi)),
+            ("npx @mariozechner/pi-coding-agent", Some(Pi)),
+            ("pi install some-ext", None),
+            ("pi --list-models", None),
+            ("pi --export session.jsonl", None),
+            ("goose", Some(Goose)),
+            ("goose configure", None),
+            ("amp", Some(Amp)),
+            ("npx @sourcegraph/amp", Some(Amp)),
+            ("amp login", None),
+            ("droid", Some(Droid)),
+            ("droid doctor", None),
+            ("kiro-cli", Some(Kiro)),
+            ("kiro", Some(Kiro)),
+            ("kiro-cli login", None),
+            ("copilot", Some(Copilot)),
+            ("npx @github/copilot", Some(Copilot)),
+            ("copilot auth", None),
+            ("qwen", Some(QwenCode)),
+            ("npx @qwen-code/qwen-code", Some(QwenCode)),
+            ("qwen mcp list", None),
+        ] {
+            assert_eq!(detect_from_command(cmd), want, "{cmd}");
+        }
+
+        // Real local process shapes (node wrapper for pi and qwen, native binary for agy).
+        assert_eq!(
+            detect_from_process(&proc("/Users/me/.local/bin/agy", &["agy"])),
+            Some(Agy)
+        );
+        assert_eq!(
+            detect_from_process(&proc(
+                "/usr/local/bin/node",
+                &["node", "/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js"]
+            )),
+            Some(Pi)
+        );
+        assert_eq!(
+            detect_from_process(&proc(
+                "/usr/local/bin/node",
+                &["node", "/usr/local/lib/node_modules/@qwen-code/qwen-code/cli.js"]
+            )),
+            Some(QwenCode)
+        );
+
+        // Window titles (including pi's π - <cwd> and Antigravity).
+        assert_eq!(detect_from_title("\u{03c0} - rift"), Some(Pi));
+        assert_eq!(detect_from_title("\u{03c0} - Refactor - rift"), Some(Pi));
+        assert_eq!(detect_from_title("pi - rift"), Some(Pi));
+        assert_eq!(detect_from_title("Antigravity — rift"), Some(Agy));
+        assert_eq!(detect_from_title("agy - rift"), Some(Agy));
+        assert_eq!(detect_from_title("vim pi.rs"), None);
+        assert_eq!(detect_from_title("vim agy.toml"), None);
     }
 }

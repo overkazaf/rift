@@ -8,11 +8,152 @@ use crate::renderer::font::{self, FontManager};
 
 // ── Layout ──────────────────────────────────────────────────────────────
 
+/// Minimum width of a tab in terminal cells before horizontal overflow kicks in.
+#[allow(dead_code)]
+pub const MIN_TAB_COLS: usize = 12;
+
 /// Horizontal extents (`x0..x1`) of every tab and of the "+" button.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TabRects {
     pub tabs: Vec<(usize, usize)>,
     pub plus: (usize, usize),
+}
+
+/// Scroll-aware tab bar layout used when `tab_count * MIN_TAB_COLS` exceeds the
+/// available bar width.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabBarViewport {
+    pub scroll_offset: usize,
+    pub visible_start: usize,
+    pub visible_end: usize,
+    /// `(tab_index, (x0, x1))` for every currently visible tab.
+    pub tabs: Vec<(usize, (usize, usize))>,
+    pub left_arrow: Option<(usize, usize)>,
+    pub right_arrow: Option<(usize, usize)>,
+    pub plus: (usize, usize),
+}
+
+/// Extended hit-test result including overflow scroll chevrons.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabBarHit {
+    Tab(usize),
+    Close(usize),
+    Plus,
+    ScrollLeft,
+    ScrollRight,
+}
+
+/// Compute a scroll-aware tab bar layout enforcing [`MIN_TAB_COLS`] per tab and
+/// adding left/right overflow chevrons when needed.
+#[allow(dead_code)]
+pub fn layout_scrolled(
+    total_w: usize,
+    tab_count: usize,
+    plus_w: usize,
+    cell_w: usize,
+    scroll_offset: usize,
+) -> TabBarViewport {
+    let n = tab_count.max(1);
+    let cw = cell_w.max(1);
+    let plus_w = plus_w.min(total_w / 4);
+    let avail = total_w.saturating_sub(plus_w);
+    let min_w = (MIN_TAB_COLS * cw).min(avail.max(1));
+
+    if n * min_w <= avail {
+        let base = layout(total_w, n, plus_w);
+        return TabBarViewport {
+            scroll_offset: 0,
+            visible_start: 0,
+            visible_end: n,
+            tabs: base.tabs.into_iter().enumerate().collect(),
+            left_arrow: None,
+            right_arrow: None,
+            plus: base.plus,
+        };
+    }
+
+    let arrow_w = (cw * 3).min(avail / 6).max(1);
+    let inner_avail = avail.saturating_sub(2 * arrow_w);
+    let max_vis = (inner_avail / min_w).max(1).min(n);
+    let start = scroll_offset.min(n.saturating_sub(max_vis));
+    let end = (start + max_vis).min(n);
+    let vis_n = end - start;
+    let w = inner_avail / vis_n.max(1);
+    let x_base = arrow_w;
+    let mut tabs = Vec::with_capacity(vis_n);
+    for (k, idx) in (start..end).enumerate() {
+        let x0 = x_base + k * w;
+        let x1 = if k + 1 == vis_n { x_base + inner_avail } else { x0 + w };
+        tabs.push((idx, (x0, x1)));
+    }
+    TabBarViewport {
+        scroll_offset: start,
+        visible_start: start,
+        visible_end: end,
+        tabs,
+        left_arrow: (start > 0).then_some((0, arrow_w)),
+        right_arrow: (end < n).then_some((x_base + inner_avail, avail)),
+        plus: (avail, total_w),
+    }
+}
+
+/// Adjust `scroll_offset` so `active` tab is guaranteed inside the visible range.
+#[allow(dead_code)]
+pub fn ensure_tab_visible(
+    active: usize,
+    tab_count: usize,
+    total_w: usize,
+    plus_w: usize,
+    cell_w: usize,
+    scroll_offset: usize,
+) -> usize {
+    let vp = layout_scrolled(total_w, tab_count, plus_w, cell_w, scroll_offset);
+    let vis = vp.visible_end.saturating_sub(vp.visible_start).max(1);
+    if active < vp.visible_start {
+        active
+    } else if active >= vp.visible_end {
+        active + 1 - vis
+    } else {
+        vp.scroll_offset
+    }
+}
+
+/// Hit-test `x` against a scroll-aware [`TabBarViewport`].
+#[allow(dead_code)]
+pub fn hit_test_scrolled(
+    vp: &TabBarViewport,
+    x: usize,
+    close_w: usize,
+    show_close: bool,
+) -> Option<TabBarHit> {
+    if x >= vp.plus.0 && x < vp.plus.1 {
+        return Some(TabBarHit::Plus);
+    }
+    if let Some((a, b)) = vp.left_arrow {
+        if x >= a && x < b {
+            return Some(TabBarHit::ScrollLeft);
+        }
+    }
+    if let Some((a, b)) = vp.right_arrow {
+        if x >= a && x < b {
+            return Some(TabBarHit::ScrollRight);
+        }
+    }
+    let &(idx, slot) = vp.tabs.iter().find(|&&(_, (a, b))| x >= a && x < b)?;
+    let (c0, c1) = close_zone(slot, close_w);
+    if show_close && x >= c0 && x < c1 {
+        Some(TabBarHit::Close(idx))
+    } else {
+        Some(TabBarHit::Tab(idx))
+    }
+}
+
+/// Tab index under `x` for right-click tab context menu (ignores `+` / arrows).
+#[allow(dead_code)]
+pub fn right_click_tab(vp: &TabBarViewport, x: usize) -> Option<usize> {
+    vp.tabs.iter().find(|&&(_, (a, b))| x >= a && x < b).map(|&(idx, _)| idx)
 }
 
 /// Equal-width tabs filling the bar, with `plus_w` reserved on the right for
@@ -52,6 +193,7 @@ pub fn close_zone(tab: (usize, usize), close_w: usize) -> (usize, usize) {
 }
 
 /// Hit-test x. `show_close` is false when the tab count is 1 (no "×").
+#[allow(dead_code)]
 pub fn hit_test(l: &TabRects, x: usize, close_w: usize, show_close: bool) -> Option<TabHit> {
     if x >= l.plus.0 && x < l.plus.1 {
         return Some(TabHit::Plus);
@@ -66,6 +208,7 @@ pub fn hit_test(l: &TabRects, x: usize, close_w: usize, show_close: bool) -> Opt
 }
 
 /// Tab whose slot is under x, clamped to the first/last tab (drag targets).
+#[allow(dead_code)]
 pub fn index_at(l: &TabRects, x: usize) -> usize {
     l.tabs
         .iter()
@@ -118,6 +261,25 @@ pub fn fit_title(title: &str, max_cols: usize) -> (String, usize) {
         cols += w;
     }
     (out, cols)
+}
+
+/// Fit `title` into `max_cols` terminal cells, appending `"…"` when truncated
+/// (CJK wide-char safe; never splits a wide glyph).
+#[allow(dead_code)]
+pub fn fit_title_ellipsized(title: &str, max_cols: usize) -> (String, usize) {
+    if max_cols == 0 {
+        return (String::new(), 0);
+    }
+    let full_cols = text_cols(title);
+    if full_cols <= max_cols {
+        return fit_title(title, max_cols);
+    }
+    if max_cols == 1 {
+        return ("\u{2026}".to_string(), 1);
+    }
+    let (mut head, cols) = fit_title(title, max_cols - 1);
+    head.push('\u{2026}');
+    (head, cols + 1)
 }
 
 /// Display width in cells.
@@ -536,5 +698,40 @@ mod tests {
         e.home();
         e.backspace(); // no-op at start
         assert_eq!(e.text, "端b中");
+    }
+
+    #[test]
+    fn overflow_viewport_enforces_min_width_and_chevrons() {
+        // 800px bar, cw=10 -> min tab width = 120px. 12 tabs overflow!
+        let vp = layout_scrolled(800, 12, 40, 10, 0);
+        assert_eq!(vp.left_arrow, None);
+        assert!(vp.right_arrow.is_some());
+        assert!(vp.tabs.len() < 12);
+        for &(_, (a, b)) in &vp.tabs {
+            assert!(b - a >= MIN_TAB_COLS * 10);
+        }
+        // Scrolling to middle shows both chevrons
+        let mid = layout_scrolled(800, 12, 40, 10, 3);
+        assert!(mid.left_arrow.is_some() && mid.right_arrow.is_some());
+        let (lx, _) = mid.left_arrow.unwrap();
+        let (rx, _) = mid.right_arrow.unwrap();
+        assert_eq!(hit_test_scrolled(&mid, lx + 1, 20, true), Some(TabBarHit::ScrollLeft));
+        assert_eq!(hit_test_scrolled(&mid, rx + 1, 20, true), Some(TabBarHit::ScrollRight));
+        // Right-click hits the actual tab index (not slot 0)
+        let (tab_idx, (tx0, _)) = mid.tabs[0];
+        assert_eq!(tab_idx, 3);
+        assert_eq!(right_click_tab(&mid, tx0 + 5), Some(3));
+        // ensure_tab_visible brings offscreen active tab into view
+        let next_off = ensure_tab_visible(11, 12, 800, 40, 10, 0);
+        let vp_end = layout_scrolled(800, 12, 40, 10, next_off);
+        assert!(vp_end.visible_start <= 11 && 11 < vp_end.visible_end);
+    }
+
+    #[test]
+    fn ellipsized_title_handles_cjk_and_ascii() {
+        assert_eq!(fit_title_ellipsized("hello", 5), ("hello".into(), 5));
+        assert_eq!(fit_title_ellipsized("hello world", 6), ("hello\u{2026}".into(), 6));
+        assert_eq!(fit_title_ellipsized("终端标签管理", 5), ("终端\u{2026}".into(), 5));
+        assert_eq!(fit_title_ellipsized("终端", 1), ("\u{2026}".into(), 1));
     }
 }

@@ -286,6 +286,7 @@ impl<'a> Ctx<'a> {
     // ---- text input --------------------------------------------------------
 
     /// Single-line text field. `cursor`/`selection` are character indices.
+    /// Returns the caret pixel rectangle (for IME candidate-window placement).
     pub fn text_input(
         &mut self,
         r: Rect,
@@ -294,7 +295,25 @@ impl<'a> Ctx<'a> {
         selection: Option<(usize, usize)>,
         placeholder: &str,
         focused: bool,
-    ) {
+    ) -> Rect {
+        self.text_input_with_preedit(r, text, cursor, selection, None, placeholder, focused)
+    }
+
+    /// Single-line text field with cell-width-aware CJK cursor/scroll and
+    /// optional inline IME composition `preedit: Option<(&str, Option<(usize, usize)>)>`
+    /// (preedit text + optional UTF-8 byte range of the active clause/cursor).
+    /// Returns the caret pixel rectangle for `ime::set_cursor_area`.
+    pub fn text_input_with_preedit(
+        &mut self,
+        r: Rect,
+        text: &str,
+        cursor: usize,
+        selection: Option<(usize, usize)>,
+        preedit: Option<(&str, Option<(usize, usize)>)>,
+        placeholder: &str,
+        focused: bool,
+    ) -> Rect {
+        use unicode_width::UnicodeWidthChar;
         let tk = self.tk;
         let edge = if focused { tk.accent } else { tk.border_strong };
         self.fill_rrect(r, tk.radius_sm, edge);
@@ -302,30 +321,106 @@ impl<'a> Ctx<'a> {
         let pad = tk.sp.md;
         let tx = r.x + pad;
         let ty = r.y + r.h.saturating_sub(tk.ch) / 2;
-        let cols = self.cols(r.w.saturating_sub(2 * pad + 2 * tk.scale)).max(1);
+        let max_cols = self.cols(r.w.saturating_sub(2 * pad + 2 * tk.scale)).max(1);
+        let caret_w = tk.scale.max(1) * 2;
+
+        let pre = preedit.filter(|(s, _)| !s.is_empty());
         let chars: Vec<char> = text.chars().collect();
         let cursor = cursor.min(chars.len());
-        let start = if cursor + 1 > cols { cursor + 1 - cols } else { 0 };
-        let end = (start + cols).min(chars.len());
-        if chars.is_empty() {
+
+        // Build display sequence = text[..cursor] + preedit + text[cursor..].
+        let mut disp: Vec<char> = Vec::with_capacity(chars.len() + pre.map_or(0, |(s, _)| s.chars().count()));
+        disp.extend_from_slice(&chars[..cursor]);
+        let pre_start_idx = disp.len();
+        let mut pre_clause_chars: Option<(usize, usize)> = None;
+        let mut caret_idx = cursor;
+        if let Some((ps, clause)) = pre {
+            let mut c0 = ps.chars().count();
+            let mut c1 = c0;
+            if let Some((b0, b1)) = clause {
+                c0 = ps.char_indices().take_while(|&(bi, _)| bi < b0).count();
+                c1 = ps.char_indices().take_while(|&(bi, _)| bi < b1).count();
+                if c1 < c0 {
+                    std::mem::swap(&mut c0, &mut c1);
+                }
+                pre_clause_chars = Some((pre_start_idx + c0, pre_start_idx + c1));
+            }
+            disp.extend(ps.chars());
+            caret_idx = pre_start_idx + c1;
+        }
+        let pre_end_idx = disp.len();
+        disp.extend_from_slice(&chars[cursor..]);
+
+        // Cumulative cell-column offsets for every display char.
+        let mut col_of: Vec<usize> = Vec::with_capacity(disp.len() + 1);
+        col_of.push(0);
+        for &c in &disp {
+            let w = c.width().unwrap_or(0);
+            col_of.push(col_of.last().copied().unwrap_or(0) + w);
+        }
+
+        // Scroll horizontally by cell width so caret stays inside `max_cols`.
+        let caret_col = col_of[caret_idx];
+        let mut start = 0usize;
+        while start < caret_idx && (caret_col - col_of[start]) + 1 > max_cols {
+            start += 1;
+        }
+        let start_col = col_of[start];
+        let mut end = start;
+        while end < disp.len() && (col_of[end + 1] - start_col) <= max_cols {
+            end += 1;
+        }
+
+        if disp.is_empty() {
             if !placeholder.is_empty() {
                 self.text_fit(tx, ty, r.w.saturating_sub(2 * pad), placeholder, tk.text_faint);
             }
         } else {
-            if let Some((a, b)) = selection {
-                let (a, b) = (a.min(b).max(start), a.max(b).min(end));
-                if b > a {
-                    let sr = Rect::new(tx + (a - start) * tk.cw, ty, (b - a) * tk.cw, tk.ch);
-                    self.fill(sr, tk.selection);
+            // Selection highlight (suppressed during active IME composition).
+            if pre.is_none() {
+                if let Some((a, b)) = selection {
+                    let (a, b) = (a.min(b).max(start), a.max(b).min(end));
+                    if b > a {
+                        let sx0 = tx + (col_of[a] - start_col) * tk.cw;
+                        let sw = (col_of[b] - col_of[a]) * tk.cw;
+                        self.fill(Rect::new(sx0, ty, sw, tk.ch), tk.selection);
+                    }
                 }
             }
-            let shown: String = chars[start..end].iter().collect();
+
+            // Active preedit background tint + underline.
+            if pre.is_some() && pre_end_idx > pre_start_idx {
+                let pa = pre_start_idx.max(start);
+                let pb = pre_end_idx.min(end);
+                if pb > pa {
+                    let px0 = tx + (col_of[pa] - start_col) * tk.cw;
+                    let pw = (col_of[pb] - col_of[pa]) * tk.cw;
+                    self.fill(Rect::new(px0, ty, pw, tk.ch), tk.accent_soft);
+                    let uy = (ty + tk.ch).saturating_sub(tk.scale.max(1));
+                    self.fill(Rect::new(px0, uy, pw, tk.scale.max(1)), tk.text_muted);
+                    if let Some((ca, cb)) = pre_clause_chars {
+                        let ca = ca.max(pa);
+                        let cb = cb.min(pb);
+                        if cb > ca {
+                            let cx0 = tx + (col_of[ca] - start_col) * tk.cw;
+                            let cw_px = (col_of[cb] - col_of[ca]) * tk.cw;
+                            let thick = (2 * tk.scale).max(2);
+                            self.fill(Rect::new(cx0, (ty + tk.ch).saturating_sub(thick), cw_px, thick), tk.accent);
+                        }
+                    }
+                }
+            }
+
+            let shown: String = disp[start..end].iter().collect();
             self.text(tx, ty, &shown, tk.text);
         }
+
+        let cx = tx + (caret_col.saturating_sub(start_col)) * tk.cw;
+        let caret_rect = Rect::new(cx, ty, caret_w, tk.ch);
         if focused {
-            let cx = tx + (cursor - start) * tk.cw;
-            self.fill(Rect::new(cx, ty, (tk.scale).max(1) * 2, tk.ch), tk.accent);
+            self.fill(caret_rect, tk.accent);
         }
+        caret_rect
     }
 
     // ---- rows & lists ------------------------------------------------------
@@ -707,6 +802,24 @@ mod tests {
         cx.toast(Tone::Danger, "boom");
         cx.progress(Rect::new(0, 0, 100, 10), 0.5, Tone::Success);
         cx.empty_state(Rect::new(0, 0, 100, 80), "nothing", "try again");
+    }
+
+    #[test]
+    fn text_input_cjk_caret_uses_cell_width_and_preedit() {
+        let mut font = FontManager::new(&crate::config::find_font_path(), 14.0);
+        let cw = font.cell_width.max(1);
+        let tk = Tokens::new(&Theme::catppuccin_mocha(), cw, font.cell_height.max(1));
+        let (w, h) = (400usize, 80usize);
+        let mut buf = vec![0u32; w * h];
+        let mut cx = Ctx::new(&mut buf, w, h, &mut font, &tk);
+        let r = Rect::new(10, 10, 300, tk.input_h);
+        // "a中" = 1 + 2 = 3 cells wide (NOT 2 chars).
+        let c1 = cx.text_input(r, "a中", 2, None, "", true);
+        let expected_x = r.x + tk.sp.md + 3 * cw;
+        assert_eq!(c1.x, expected_x);
+        // With preedit "文" (2 cells) at cursor, caret shifts right by 2 cells.
+        let c2 = cx.text_input_with_preedit(r, "a中", 2, None, Some(("文", Some((0, "文".len())))), "", true);
+        assert_eq!(c2.x, expected_x + 2 * cw);
     }
 }
 

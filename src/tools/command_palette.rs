@@ -585,6 +585,8 @@ pub struct CommandPalette {
     items: Vec<PaletteItem>,
     dyn_items: Vec<PaletteItem>,
     ctx: PaletteContext,
+    /// Preferred agent for grid layouts (set via `set_default_agent`).
+    default_agent: Option<crate::agents::AgentKind>,
     results: Vec<Hit>,
     rows: Vec<Row>,
     pub selected: usize,
@@ -612,9 +614,10 @@ impl CommandPalette {
             visible: false,
             query: String::new(),
             cursor: 0,
-            items: catalog(),
+            items: catalog(&crate::app::keymap::Keymap::default()),
             dyn_items: Vec::new(),
             ctx: PaletteContext::default(),
+            default_agent: None,
             results: Vec::new(),
             rows: Vec::new(),
             selected: 0,
@@ -629,6 +632,22 @@ impl CommandPalette {
         };
         p.refilter();
         p
+    }
+
+    /// Refresh catalog shortcut labels from the active user keymap.
+    #[allow(dead_code)]
+    pub fn sync_keymap(&mut self, keymap: &crate::app::keymap::Keymap) {
+        self.items = catalog(keymap);
+        if self.visible {
+            self.refilter();
+        }
+    }
+
+    /// Set the preferred agent for `agent` grid layouts (honors user's
+    /// configured default agent instead of always taking `agents.first()`).
+    #[allow(dead_code)]
+    pub fn set_default_agent(&mut self, kind: Option<crate::agents::AgentKind>) {
+        self.default_agent = kind;
     }
 
     /// Open (or re-open) with fresh dynamic entries (tabs, saved hosts).
@@ -893,7 +912,11 @@ impl CommandPalette {
                 );
             }
         }
-        if let Some(&k) = self.ctx.agents.first() {
+        let grid_agent = self
+            .default_agent
+            .filter(|k| self.ctx.agents.contains(k))
+            .or_else(|| self.ctx.agents.first().copied());
+        if let Some(k) = grid_agent {
             for (c, r) in [(2usize, 1usize), (2, 2), (3, 2)] {
                 push(
                     format!("Layout {c}\u{d7}{r}: {} x{}", k.name(), c * r),
@@ -907,7 +930,7 @@ impl CommandPalette {
         if self.ctx.agents.is_empty() {
             out.push(mk(
                 "No agent CLI found on PATH".into(),
-                "claude, codex, gemini, opencode, aider, cursor-agent".into(),
+                supported_agents_hint(),
                 PaletteAction::Template("agent "),
                 Vec::new(),
             ));
@@ -1213,8 +1236,23 @@ impl CommandPalette {
         font: &mut FontManager,
         theme: &Theme,
     ) {
+        let _ = self.render_with_ime(buffer, width, height, font, theme, None);
+    }
+
+    /// Render the palette with optional inline IME composition `preedit` and
+    /// return the input caret `Rect` for `ime::set_cursor_area`.
+    pub fn render_with_ime(
+        &self,
+        buffer: &mut [u32],
+        width: usize,
+        height: usize,
+        font: &mut FontManager,
+        theme: &Theme,
+        preedit: Option<(&str, Option<(usize, usize)>)>,
+    ) -> Option<Rect> {
+        use unicode_width::UnicodeWidthChar;
         if !self.visible {
-            return;
+            return None;
         }
         let tk = Tokens::new(theme, font.cell_width.max(1), font.cell_height);
         let mut cx = Ctx::new(buffer, width, height, font, &tk);
@@ -1248,11 +1286,12 @@ impl CommandPalette {
 
         // ── Input ──
         let field = Rect::new(px + sp.md, py + sp.md, pw.saturating_sub(2 * sp.md), input_h);
-        cx.text_input(
+        let caret = cx.text_input_with_preedit(
             field,
             &self.query,
             self.cursor,
             None,
+            preedit,
             "Type a command, or: theme  font  open  ssh  cd  >  ?",
             true,
         );
@@ -1309,21 +1348,29 @@ impl CommandPalette {
 
                         let name_x = x0 + sp.xs + 3 * cw;
                         let right_cols = sc_col + if show_cat { cat_w } else { 0 } + cw;
-                        let name_max = right_edge.saturating_sub(name_x + right_cols) / cw;
+                        let name_max_cells = right_edge.saturating_sub(name_x + right_cols) / cw;
                         let mut nb = [0u8; 4];
-                        for (ci, c) in h.name.chars().enumerate().take(name_max) {
-                            if c == ' ' {
+                        let mut cell_col = 0usize;
+                        for (ci, c) in h.name.chars().enumerate() {
+                            let w = c.width().unwrap_or(0);
+                            if w == 0 {
                                 continue;
                             }
-                            let x = name_x + ci * cw;
-                            let s = c.encode_utf8(&mut nb);
-                            if h.matches.binary_search(&ci).is_ok() {
-                                // accent + faux bold
-                                cx.text(x, ty, s, tk.accent);
-                                cx.text(x + 1, ty, s, tk.accent);
-                            } else {
-                                cx.text(x, ty, s, tk.text);
+                            if cell_col + w > name_max_cells {
+                                break;
                             }
+                            if c != ' ' {
+                                let x = name_x + cell_col * cw;
+                                let s = c.encode_utf8(&mut nb);
+                                if h.matches.binary_search(&ci).is_ok() {
+                                    // accent + faux bold
+                                    cx.text(x, ty, s, tk.accent);
+                                    cx.text(x + 1, ty, s, tk.accent);
+                                } else {
+                                    cx.text(x, ty, s, tk.text);
+                                }
+                            }
+                            cell_col += w;
                         }
 
                         // shortcut (right-aligned) then category (muted) to its left
@@ -1331,7 +1378,7 @@ impl CommandPalette {
                         draw_shortcut(&mut cx, h, right_edge, rect.y, rect.h, pw);
                         if show_cat {
                             let cx_pos = sc_x.saturating_sub(cat_w);
-                            let name_end = name_x + h.name.chars().count().min(name_max) * cw;
+                            let name_end = name_x + cell_col * cw;
                             if cx_pos > name_end + cw {
                                 cx.text(cx_pos, ty, h.category.label(), tk.text_faint);
                             }
@@ -1360,6 +1407,7 @@ impl CommandPalette {
         ];
         cx.hint_row(px + sp.lg, foot_top + 1, pw.saturating_sub(3 * sp.lg + count_w), footer_h.saturating_sub(1), &hints);
         cx.text_right(px + pw - sp.lg, cx.text_y(foot_top, footer_h), &count, tk.text_muted);
+        Some(caret)
     }
 }
 
@@ -1446,16 +1494,32 @@ fn dynamic_items(ctx: &PaletteContext) -> Vec<PaletteItem> {
     v
 }
 
-fn catalog() -> Vec<PaletteItem> {
+/// Dynamic list of supported built-in agent CLI binaries for empty-state hints.
+pub fn supported_agents_hint() -> String {
+    let bins: Vec<&str> = crate::agents::AgentKind::ALL.iter().map(|k| k.binary()).collect();
+    if bins.len() <= 6 {
+        bins.join(", ")
+    } else {
+        format!("{}, \u{2026} (+{} more)", bins[..6].join(", "), bins.len() - 6)
+    }
+}
+
+fn catalog(keymap: &crate::app::keymap::Keymap) -> Vec<PaletteItem> {
+    use crate::app::keymap::{Action as A, ExtendedAction as EA};
     use Category::*;
     use PaletteAction::Menu;
     let m = crate::config::mod_key();
     let s = |k: &str| Some(format!("{m}+{k}"));
+    let km = |a: A| keymap.primary(a);
+    let kme = |a: EA| {
+        let l = keymap.label_for_extended(a);
+        (!l.is_empty()).then_some(l)
+    };
     let mut v: Vec<PaletteItem> = Vec::new();
 
     // Panes
-    v.push(entry("Split Right", Panes, s("D"), Menu(MenuAction::SplitH)));
-    v.push(entry("Split Down", Panes, s("Shift+D"), Menu(MenuAction::SplitV)));
+    v.push(entry("Split Right", Panes, km(A::SplitRight), Menu(MenuAction::SplitH)));
+    v.push(entry("Split Down", Panes, km(A::SplitDown), Menu(MenuAction::SplitV)));
     v.push(entry("Close Pane", Panes, s("W"), Menu(MenuAction::Pane(PaneCmd::ClosePane))));
     v.push(entry("Zoom Pane", Panes, s("Shift+Enter"), Menu(MenuAction::Pane(PaneCmd::Zoom))));
     v.push(entry("Equalize Panes", Panes, s("Ctrl+="), Menu(MenuAction::Pane(PaneCmd::Equalize))));
@@ -1470,57 +1534,57 @@ fn catalog() -> Vec<PaletteItem> {
     for (label, d, arrow) in [("Left", Direction::Left, "Left"), ("Right", Direction::Right, "Right"), ("Up", Direction::Up, "Up"), ("Down", Direction::Down, "Down")] {
         v.push(entry(&format!("Resize Pane {label}"), Panes, s(&format!("Ctrl+{arrow}")), Menu(MenuAction::Pane(PaneCmd::Resize(d)))));
     }
-    v.push(entry("Toggle Broadcast Input", Panes, s("Shift+P"), Menu(MenuAction::BroadcastToggle)));
-    v.push(entry("Compare Pane Output", Panes, s("Shift+K"), Menu(MenuAction::CompareOutput)));
+    v.push(entry("Toggle Broadcast Input", Panes, km(A::Broadcast), Menu(MenuAction::BroadcastToggle)));
+    v.push(entry("Compare Pane Output", Panes, km(A::CompareOutput), Menu(MenuAction::CompareOutput)));
 
     // Tabs
-    v.push(entry("New Tab", Tabs, s("Shift+T"), Menu(MenuAction::NewTab)));
-    v.push(entry("Close Tab", Tabs, s("Shift+W"), Menu(MenuAction::CloseTab)));
+    v.push(entry("New Tab", Tabs, km(A::NewTab), Menu(MenuAction::NewTab)));
+    v.push(entry("Close Tab", Tabs, km(A::CloseTab), Menu(MenuAction::CloseTab)));
     // Windows
-    v.push(entry("New Window", Windows, s("N"), Menu(MenuAction::NewWindow)));
-    v.push(entry("Close Window", Windows, s("Alt+W"), Menu(MenuAction::CloseWindow)));
+    v.push(entry("New Window", Windows, km(A::NewWindow), Menu(MenuAction::NewWindow)));
+    v.push(entry("Close Window", Windows, km(A::CloseWindow), Menu(MenuAction::CloseWindow)));
 
-    v.push(entry("Next Tab", Tabs, Some("Ctrl+Tab".into()), PaletteAction::NextTab));
-    v.push(entry("Previous Tab", Tabs, Some("Ctrl+Shift+Tab".into()), PaletteAction::PrevTab));
+    v.push(entry("Next Tab", Tabs, km(A::NextTab), PaletteAction::NextTab));
+    v.push(entry("Previous Tab", Tabs, km(A::PrevTab), PaletteAction::PrevTab));
 
     // Tools
-    v.push(entry("Find in Terminal", Tools, s("F"), Menu(MenuAction::Find)));
-    v.push(entry("Clear Buffer", Tools, s("Alt+K"), Menu(MenuAction::ClearBuffer)));
-    v.push(entry("SSH Connect...", Tools, s("Shift+S"), Menu(MenuAction::SshConnect)));
-    v.push(entry("Toggle Recording", Tools, s("Shift+R"), Menu(MenuAction::Recording)));
-    v.push(entry("Toggle HUD", Tools, s("Shift+H"), Menu(MenuAction::HudToggle)));
-    v.push(entry("Time Warp", Tools, s("Shift+Z"), Menu(MenuAction::TimeWarp)));
-    v.push(entry("File Manager", Tools, s("Shift+E"), Menu(MenuAction::FileManager)));
-    v.push(entry("Git Panel", Tools, s("Shift+G"), Menu(MenuAction::GitPanel)));
-    v.push(entry("Docker Panel", Tools, s("Shift+O"), Menu(MenuAction::DockerPanel)));
-    v.push(entry("CI/CD Panel", Tools, s("Shift+I"), Menu(MenuAction::CicdPanel)));
+    v.push(entry("Find in Terminal", Tools, km(A::Search), Menu(MenuAction::Find)));
+    v.push(entry("Clear Buffer", Tools, kme(EA::ClearBuffer), Menu(MenuAction::ClearBuffer)));
+    v.push(entry("SSH Connect...", Tools, km(A::Ssh), Menu(MenuAction::SshConnect)));
+    v.push(entry("Toggle Recording", Tools, km(A::Recording), Menu(MenuAction::Recording)));
+    v.push(entry("Toggle HUD", Tools, km(A::Hud), Menu(MenuAction::HudToggle)));
+    v.push(entry("Time Warp", Tools, km(A::TimeWarp), Menu(MenuAction::TimeWarp)));
+    v.push(entry("File Manager", Tools, km(A::FileManager), Menu(MenuAction::FileManager)));
+    v.push(entry("Git Panel", Tools, km(A::GitPanel), Menu(MenuAction::GitPanel)));
+    v.push(entry("Docker Panel", Tools, km(A::Docker), Menu(MenuAction::DockerPanel)));
+    v.push(entry("CI/CD Panel", Tools, km(A::Cicd), Menu(MenuAction::CicdPanel)));
     v.push(entry("Network Monitor", Tools, None, Menu(MenuAction::NetworkMonitor)));
     v.push(entry("Process Tree", Tools, None, Menu(MenuAction::ProcessTree)));
     v.push(entry("System Info", Tools, None, Menu(MenuAction::SystemInfo)));
     v.push(entry("Port Dashboard", Tools, None, Menu(MenuAction::PortDashboard)));
-    v.push(entry("Regex Playground", Tools, s("Shift+X"), Menu(MenuAction::RegexPlayground)));
-    v.push(entry("Command Heatmap", Tools, s("Shift+Y"), Menu(MenuAction::Heatmap)));
-    v.push(entry("Secret Masking", Tools, s("Shift+M"), Menu(MenuAction::SecretMask)));
-    v.push(entry("Audit Log", Tools, s("Shift+U"), Menu(MenuAction::AuditLog)));
-    v.push(entry("Teaching Mode", Tools, s("Shift+L"), Menu(MenuAction::TeachingMode)));
+    v.push(entry("Regex Playground", Tools, km(A::Regex), Menu(MenuAction::RegexPlayground)));
+    v.push(entry("Command Heatmap", Tools, km(A::Heatmap), Menu(MenuAction::Heatmap)));
+    v.push(entry("Secret Masking", Tools, km(A::SecretMask), Menu(MenuAction::SecretMask)));
+    v.push(entry("Audit Log", Tools, km(A::AuditLog), Menu(MenuAction::AuditLog)));
+    v.push(entry("Teaching Mode", Tools, km(A::Teaching), Menu(MenuAction::TeachingMode)));
 
     // AI
-    v.push(entry("AI Assistant", Ai, s("Shift+A"), Menu(MenuAction::AiAssistant)));
-    v.push(entry("Observer Mode", Ai, s("Shift+N"), Menu(MenuAction::ObserverMode)));
+    v.push(entry("AI Assistant", Ai, km(A::AiAssistant), Menu(MenuAction::AiAssistant)));
+    v.push(entry("Observer Mode", Ai, km(A::Observer), Menu(MenuAction::ObserverMode)));
     v.push(entry("Advisor Mode", Ai, None, Menu(MenuAction::AdvisorMode)));
     v.push(entry("Ask AI About This", Ai, if cfg!(target_os = "macos") { s("K") } else { None }, Menu(MenuAction::AskAboutThis)));
     // Agents (Mission Control)
-    v.push(entry("Agent Mission Control", Agents, s("Shift+;"), Menu(MenuAction::AgentMissionControl)));
-    v.push(entry("Next Agent Needing Attention", Agents, s("Shift+."), Menu(MenuAction::AgentNextAttention)));
+    v.push(entry("Agent Mission Control", Agents, km(A::AgentMissionControl), Menu(MenuAction::AgentMissionControl)));
+    v.push(entry("Next Agent Needing Attention", Agents, km(A::AgentNextAttention), Menu(MenuAction::AgentNextAttention)));
     v.push(entry("New Agent...", Agents, None, Menu(MenuAction::AgentNew)));
     v.push(entry("Agent Layout: 2\u{d7}2", Agents, None, Menu(MenuAction::AgentLayout2x2)));
     v.push(entry("Rift: Check for Updates", Settings, None, Menu(MenuAction::CheckForUpdates)));
     v.push(entry("Rift: Upgrade to Version\u{2026}", Settings, None, Menu(MenuAction::ChooseVersion)));
     {
-        use crate::agents::autopilot::AutopilotCmd as A;
-        v.push(entry("Agents: Toggle Autopilot", Agents, None, PaletteAction::Autopilot(A::Toggle)));
-        v.push(entry("Agents: Policy Log", Agents, None, PaletteAction::Autopilot(A::Log)));
-        v.push(entry("Agents: Edit Policy", Agents, None, PaletteAction::Autopilot(A::EditPolicy)));
+        use crate::agents::autopilot::AutopilotCmd as AP;
+        v.push(entry("Agents: Toggle Autopilot", Agents, None, PaletteAction::Autopilot(AP::Toggle)));
+        v.push(entry("Agents: Policy Log", Agents, None, PaletteAction::Autopilot(AP::Log)));
+        v.push(entry("Agents: Edit Policy", Agents, None, PaletteAction::Autopilot(AP::EditPolicy)));
     }
     {
         use crate::workflow::WorkflowCmd as W;
@@ -1539,7 +1603,7 @@ fn catalog() -> Vec<PaletteItem> {
 
     // Browser
     let mac = |k: &str| if cfg!(target_os = "macos") { s(k) } else { None };
-    v.push(entry("Toggle WebView", Browser, s("Shift+B"), Menu(MenuAction::WebView)));
+    v.push(entry("Toggle WebView", Browser, km(A::Browser), Menu(MenuAction::WebView)));
     v.push(entry("Browser: Back", Browser, mac("["), Menu(MenuAction::Browser(BrowserCmd::Back))));
     v.push(entry("Browser: Forward", Browser, mac("]"), Menu(MenuAction::Browser(BrowserCmd::Forward))));
     v.push(entry("Browser: Reload", Browser, mac("R"), Menu(MenuAction::Browser(BrowserCmd::Reload))));
@@ -1547,17 +1611,17 @@ fn catalog() -> Vec<PaletteItem> {
     v.push(entry("Browser: Close", Browser, mac("W"), Menu(MenuAction::Browser(BrowserCmd::Close))));
 
     // Effects
-    let effects: [(&str, MenuAction, Option<&str>); 7] = [
-        ("Effect: CRT", MenuAction::CrtEffect, Some("Ctrl+Shift+1")),
-        ("Effect: Glitch", MenuAction::GlitchEffect, Some("Ctrl+Shift+2")),
-        ("Effect: Neon Glow", MenuAction::NeonEffect, Some("Ctrl+Shift+3")),
-        ("Effect: Matrix Rain", MenuAction::MatrixEffect, Some("Ctrl+Shift+4")),
-        ("Effect: Amber", MenuAction::AmberEffect, Some("Ctrl+Shift+5")),
-        ("Effect: Hologram", MenuAction::HologramEffect, Some("Ctrl+Shift+6")),
-        ("Effect: Off", MenuAction::NoEffect, Some("Ctrl+Shift+0")),
+    let effects: [(&str, MenuAction, A); 7] = [
+        ("Effect: CRT", MenuAction::CrtEffect, A::EffectCrt),
+        ("Effect: Glitch", MenuAction::GlitchEffect, A::EffectGlitch),
+        ("Effect: Neon Glow", MenuAction::NeonEffect, A::EffectNeon),
+        ("Effect: Matrix Rain", MenuAction::MatrixEffect, A::EffectMatrix),
+        ("Effect: Amber", MenuAction::AmberEffect, A::EffectAmber),
+        ("Effect: Hologram", MenuAction::HologramEffect, A::EffectHologram),
+        ("Effect: Off", MenuAction::NoEffect, A::EffectOff),
     ];
-    for (name, act, sc) in effects {
-        v.push(entry(name, Effects, sc.map(str::to_string), Menu(act)));
+    for (name, act, a) in effects {
+        v.push(entry(name, Effects, km(a), Menu(act)));
     }
 
     // Themes
@@ -1566,21 +1630,21 @@ fn catalog() -> Vec<PaletteItem> {
     }
 
     // Settings
-    v.push(entry("Preferences", Settings, s(","), Menu(MenuAction::Preferences)));
-    v.push(entry("Welcome Guide", Settings, s("Shift+/"), Menu(MenuAction::Welcome)));
+    v.push(entry("Preferences", Settings, km(A::Preferences), Menu(MenuAction::Preferences)));
+    v.push(entry("Welcome Guide", Settings, km(A::Welcome), Menu(MenuAction::Welcome)));
     // Help > Tutorials: the list, and one entry per bundled demo.
     v.push(entry("Help: Tutorials", Settings, None, Menu(MenuAction::Tutorials)));
     for d in crate::tools::tutorial::DEMOS {
         v.push(entry(&format!("Help: Play demo: {}", d.title), Settings, None, Menu(MenuAction::PlayDemo(d.id))));
     }
     v.push(entry("Toggle Full Screen", Settings, Some(format!("Ctrl+{m}+F")), Menu(MenuAction::ToggleFullScreen)));
-    v.push(entry("Zoom In", Settings, s("="), Menu(MenuAction::ZoomIn)));
-    v.push(entry("Zoom Out", Settings, Some("Ctrl+-".into()), Menu(MenuAction::ZoomOut)));
-    v.push(entry("Reset Zoom", Settings, s("0"), Menu(MenuAction::ZoomReset)));
+    v.push(entry("Zoom In", Settings, km(A::ZoomIn), Menu(MenuAction::ZoomIn)));
+    v.push(entry("Zoom Out", Settings, km(A::ZoomOut), Menu(MenuAction::ZoomOut)));
+    v.push(entry("Reset Zoom", Settings, km(A::ZoomReset), Menu(MenuAction::ZoomReset)));
     v.push(entry("UI Gallery", Settings, None, Menu(MenuAction::UiGallery)));
     v.push(entry("MCP Activity", Tools, None, PaletteAction::McpActivity));
-    v.push(entry("Review: Changes Since Checkpoint", Tools, s("Shift+J"), Menu(MenuAction::ReviewChanges)));
-    v.push(entry("Review: Mark Checkpoint", Tools, None, Menu(MenuAction::ReviewMark)));
+    v.push(entry("Review: Changes Since Checkpoint", Tools, km(A::ReviewChanges), Menu(MenuAction::ReviewChanges)));
+    v.push(entry("Review: Mark Checkpoint", Tools, km(A::ReviewMark), Menu(MenuAction::ReviewMark)));
 
     // Parameterised commands (Tab / Enter completes the keyword)
     v.push(entry("theme <name>", Themes, None, PaletteAction::Template("theme ")));
@@ -2223,7 +2287,7 @@ mod tests {
             expected.push(M::Pane(PaneCmd::Swap(d)));
             expected.push(M::Pane(PaneCmd::Resize(d)));
         }
-        let have: Vec<String> = catalog()
+        let have: Vec<String> = catalog(&crate::app::keymap::Keymap::default())
             .iter()
             .filter_map(|it| match &it.action {
                 PaletteAction::Menu(m) => Some(format!("{m:?}")),
@@ -2305,7 +2369,7 @@ mod tests {
 
     #[test]
     fn catalog_ids_are_unique_and_themes_complete() {
-        let items = catalog();
+        let items = catalog(&crate::app::keymap::Keymap::default());
         let mut ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
         ids.sort();
         let n = ids.len();
@@ -2314,6 +2378,24 @@ mod tests {
         for t in crate::config::Config::available_themes() {
             assert!(items.iter().any(|i| matches!(&i.action, PaletteAction::Theme(n) if n == t)));
         }
+    }
+
+    #[test]
+    fn default_agent_and_keymap_sync_work() {
+        use crate::agents::runtime::Launch;
+        use crate::agents::AgentKind;
+        let mut p = pal();
+        p.set_default_agent(Some(AgentKind::Codex));
+        open(&mut p);
+        p.set_query("agent layout 2");
+        let act = p.handle_key(PaletteKey::Enter);
+        assert!(matches!(act, Some(PaletteAction::Agent(Launch::Layout { kind: AgentKind::Codex, cols: 2, .. }))), "{act:?}");
+
+        let km = crate::app::keymap::Keymap::build(&[("new_tab".into(), vec!["ctrl+shift+9".into()])]);
+        p.sync_keymap(&km);
+        let nt = p.items.iter().find(|it| it.name == "New Tab").unwrap();
+        assert_eq!(nt.shortcut.as_deref(), Some("Ctrl+Shift+9"));
+        assert!(!supported_agents_hint().is_empty());
     }
 
     /// Visual QA: `cargo test --bin rift palette_snapshot -- --ignored` writes PPMs to $RIFT_SNAP_DIR.

@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 
-#[derive(Clone)]
+use crate::ai::chat::json::{quote, Json};
+use crate::tools::session::{rift_dir, write_atomic};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snippet {
     pub name: String,
     pub command: String,
@@ -11,15 +14,32 @@ pub struct Snippet {
 pub struct SnippetManager {
     snippets: Vec<Snippet>,
     file_path: PathBuf,
+    legacy_path: Option<PathBuf>,
+}
+
+fn primary_snippets_path() -> PathBuf {
+    rift_dir()
+        .unwrap_or_else(|| PathBuf::from(".config").join("rift"))
+        .join("snippets.json")
+}
+
+fn legacy_snippets_path(primary: &PathBuf) -> Option<PathBuf> {
+    let legacy = dirs::config_dir()?.join("rift").join("snippets.json");
+    (&legacy != primary).then_some(legacy)
 }
 
 impl SnippetManager {
     pub fn new() -> Self {
-        let file_path = dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("rift")
-            .join("snippets.json");
-        let mut mgr = Self { snippets: Vec::new(), file_path };
+        let file_path = primary_snippets_path();
+        let legacy_path = legacy_snippets_path(&file_path);
+        let mut mgr = Self { snippets: Vec::new(), file_path, legacy_path };
+        mgr.load();
+        mgr
+    }
+
+    #[cfg(test)]
+    fn with_paths(file_path: PathBuf, legacy_path: Option<PathBuf>) -> Self {
+        let mut mgr = Self { snippets: Vec::new(), file_path, legacy_path };
         mgr.load();
         mgr
     }
@@ -55,107 +75,129 @@ impl SnippetManager {
     }
 
     fn save(&self) {
-        if let Some(parent) = self.file_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        let json = encode_snippets_json(&self.snippets);
+        if let Err(e) = write_atomic(&self.file_path, json.as_bytes()) {
+            log::warn!("Failed to save snippets {}: {e}", self.file_path.display());
         }
-        let mut json = String::from("[\n");
-        for (i, s) in self.snippets.iter().enumerate() {
-            if i > 0 {
-                json.push_str(",\n");
-            }
-            json.push_str(&format!(
-                "  {{\"name\":\"{}\",\"command\":\"{}\",\"tags\":[{}],\"description\":\"{}\"}}",
-                escape_json(&s.name),
-                escape_json(&s.command),
-                s.tags
-                    .iter()
-                    .map(|t| format!("\"{}\"", escape_json(t)))
-                    .collect::<Vec<_>>()
-                    .join(","),
-                escape_json(&s.description)
-            ));
-        }
-        json.push_str("\n]");
-        let _ = std::fs::write(&self.file_path, json);
     }
 
     fn load(&mut self) {
-        if let Ok(content) = std::fs::read_to_string(&self.file_path) {
+        let content = std::fs::read_to_string(&self.file_path).ok().or_else(|| {
+            self.legacy_path
+                .as_ref()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+        });
+        if let Some(content) = content {
             self.snippets = parse_snippets_json(&content);
         }
     }
 }
 
-fn escape_json(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
+fn encode_snippets_json(snippets: &[Snippet]) -> String {
+    let mut json = String::from("[\n");
+    for (i, s) in snippets.iter().enumerate() {
+        if i > 0 {
+            json.push_str(",\n");
+        }
+        let tags = s
+            .tags
+            .iter()
+            .map(|t| quote(t))
+            .collect::<Vec<_>>()
+            .join(",");
+        json.push_str(&format!(
+            "  {{\"name\":{},\"command\":{},\"tags\":[{}],\"description\":{}}}",
+            quote(&s.name),
+            quote(&s.command),
+            tags,
+            quote(&s.description)
+        ));
+    }
+    json.push_str("\n]\n");
+    json
 }
 
 fn parse_snippets_json(json: &str) -> Vec<Snippet> {
+    let Some(root) = Json::parse(json) else {
+        return Vec::new();
+    };
+    let Some(arr) = root.as_arr() else {
+        return Vec::new();
+    };
     let mut result = Vec::new();
-    for obj in json.split('{').skip(1) {
-        if let Some(end) = obj.find('}') {
-            let obj = &obj[..end];
-            let name = extract_field(obj, "name").unwrap_or_default();
-            let command = extract_field(obj, "command").unwrap_or_default();
-            let description = extract_field(obj, "description").unwrap_or_default();
-            let tags = extract_array(obj, "tags");
-            if !name.is_empty() {
-                result.push(Snippet {
-                    name,
-                    command,
-                    tags,
-                    description,
-                });
-            }
+    for item in arr {
+        let name = item.get("name").and_then(Json::as_str).unwrap_or_default().to_string();
+        if name.is_empty() {
+            continue;
         }
+        let command = item.get("command").and_then(Json::as_str).unwrap_or_default().to_string();
+        let description = item.get("description").and_then(Json::as_str).unwrap_or_default().to_string();
+        let tags = item
+            .get("tags")
+            .and_then(Json::as_arr)
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        result.push(Snippet { name, command, tags, description });
     }
     result
 }
 
-fn extract_field(obj: &str, key: &str) -> Option<String> {
-    let pattern = format!("\"{}\":\"", key);
-    let start = obj.find(&pattern)? + pattern.len();
-    let rest = &obj[start..];
-    let mut end = 0;
-    let mut escaped = false;
-    for (i, c) in rest.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if c == '\\' {
-            escaped = true;
-            continue;
-        }
-        if c == '"' {
-            end = i;
-            break;
-        }
-    }
-    Some(
-        rest[..end]
-            .replace("\\n", "\n")
-            .replace("\\\"", "\"")
-            .replace("\\\\", "\\"),
-    )
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn extract_array(obj: &str, key: &str) -> Vec<String> {
-    let pattern = format!("\"{}\":[", key);
-    let Some(start) = obj.find(&pattern) else {
-        return Vec::new();
-    };
-    let rest = &obj[start + pattern.len()..];
-    let Some(end) = rest.find(']') else {
-        return Vec::new();
-    };
-    let inner = &rest[..end];
-    inner
-        .split('"')
-        .enumerate()
-        .filter(|(i, _)| i % 2 == 1)
-        .map(|(_, s)| s.to_string())
-        .collect()
+    #[test]
+    fn round_trips_commands_with_braces_quotes_and_newlines() {
+        let snippets = vec![
+            Snippet {
+                name: "docker-ids".into(),
+                command: "docker ps --format '{{.ID}} {{.Names}}' | awk '{print $1}'".into(),
+                tags: vec!["docker".into(), "ops \"prod\"".into()],
+                description: "List container IDs {running}".into(),
+            },
+            Snippet {
+                name: "find-clean".into(),
+                command: "find . -name '*.tmp' -exec rm -f {} +\necho \"done\"".into(),
+                tags: vec!["cleanup".into()],
+                description: "Clean temp files".into(),
+            },
+        ];
+        let encoded = encode_snippets_json(&snippets);
+        let decoded = parse_snippets_json(&encoded);
+        assert_eq!(decoded, snippets);
+    }
+
+    #[test]
+    fn falls_back_to_legacy_path_and_saves_atomically_to_primary() {
+        let dir = std::env::temp_dir().join(format!("rift-snippet-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let primary = dir.join("primary").join("snippets.json");
+        let legacy = dir.join("legacy").join("snippets.json");
+
+        let initial = vec![Snippet {
+            name: "curl-json".into(),
+            command: r#"curl -d '{"key":"val"}' https://example.com"#.into(),
+            tags: vec!["http".into()],
+            description: "POST JSON".into(),
+        }];
+        write_atomic(&legacy, encode_snippets_json(&initial).as_bytes()).unwrap();
+
+        let mut mgr = SnippetManager::with_paths(primary.clone(), Some(legacy));
+        assert_eq!(mgr.list(), &initial[..]);
+        assert!(!primary.exists());
+
+        mgr.add(Snippet {
+            name: "awk-col".into(),
+            command: "awk '{print $2}'".into(),
+            tags: vec![],
+            description: String::new(),
+        });
+        assert!(primary.exists());
+
+        let reloaded = SnippetManager::with_paths(primary, None);
+        assert_eq!(reloaded.list().len(), 2);
+        assert_eq!(reloaded.list()[1].command, "awk '{print $2}'");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

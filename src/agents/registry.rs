@@ -95,6 +95,7 @@ pub struct AgentRegistry {
     timing: Timing,
     approval_extra: Vec<String>,
     enabled: bool,
+    has_custom: bool,
 }
 
 impl Default for AgentRegistry {
@@ -114,13 +115,23 @@ impl AgentRegistry {
             timing: Timing::default(),
             approval_extra: Vec::new(),
             enabled: true,
+            has_custom: false,
         }
     }
 
     /// Apply `[agents]` settings.
     pub fn configure(&mut self, cfg: &AgentsConfig) {
         self.enabled = cfg.enabled;
+        if !cfg.custom.is_empty() || self.has_custom {
+            super::custom::sync(&cfg.custom);
+            self.has_custom = !cfg.custom.is_empty();
+        }
         self.approval_extra = cfg.approval_patterns.clone();
+        for c in &cfg.custom {
+            if c.enabled {
+                self.approval_extra.extend(c.approval_patterns.iter().cloned());
+            }
+        }
     }
 
     #[cfg(test)]
@@ -430,6 +441,8 @@ impl AgentRegistry {
             let at = obs.last_output.unwrap_or(now);
             fx.extend(self.sessions[idx].machine.on_activity(at, new_bytes));
         }
+        let hint = obs.title.as_deref().and_then(detect::title_working_hint);
+        fx.extend(self.sessions[idx].machine.on_title_hint(now, hint));
         self.sessions[idx].tab_index = obs.tab_index;
         if obs.cwd.is_some() {
             let cwd = obs.cwd.clone();
@@ -1062,5 +1075,44 @@ mod tests {
         r.observe_pane(&o, &mut no_probe, t0);
         assert!(r.animating());
         assert!(r.next_deadline().is_some());
+    }
+
+    #[test]
+    fn title_working_hint_drives_working_and_idle_in_registry() {
+        let t0 = Instant::now();
+        let mut r = AgentRegistry::new();
+        let mut o = obs(1);
+        o.block_running = true;
+        o.running_cmd = Some("claude".into());
+        o.title = Some("\u{2733} Claude Code".into());
+        r.observe_pane(&o, &mut no_probe, t0);
+        r.tick(t0 + ms(9000));
+        assert_eq!(r.session(1).unwrap().state, AgentState::Idle);
+        r.drain_events();
+
+        // Spinner title starts a turn immediately.
+        o.title = Some("\u{2802} Refactoring parser".into());
+        r.observe_pane(&o, &mut no_probe, t0 + ms(9500));
+        assert_eq!(r.session(1).unwrap().state, AgentState::Working);
+        assert_eq!(drain_kinds(&mut r), vec!["start"]);
+
+        // Transitioning back to ✳ finishes the turn immediately without waiting for silence.
+        o.title = Some("\u{2733} Refactoring parser".into());
+        r.observe_pane(&o, &mut no_probe, t0 + ms(10_500));
+        assert_eq!(r.session(1).unwrap().state, AgentState::Idle);
+        assert_eq!(drain_kinds(&mut r), vec!["finish"]);
+    }
+
+    #[test]
+    fn configure_clears_custom_agents_when_removed() {
+        let mut cfg = crate::agents::CustomAgentConfig::with_defaults("ephemeral");
+        cfg.binary = "ephemeral-cli".into();
+        let _g = crate::agents::custom::test_support::Guard::with(&[]);
+        let mut r = AgentRegistry::new();
+        r.configure(&AgentsConfig { custom: vec![cfg], ..Default::default() });
+        assert!(AgentKind::parse("ephemeral").is_some());
+        // Reload with empty custom list must clear previously registered custom agents.
+        r.configure(&AgentsConfig::default());
+        assert_eq!(AgentKind::parse("ephemeral"), None);
     }
 }

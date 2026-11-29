@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 
 use super::{AgentKind, AgentSession};
-use AgentKind::{Aider, ClaudeCode, Codex, Gemini, OpenCode};
+use AgentKind::{Aider, Codex, Pi};
 
 /// Numbers read from one agent's screen. Every field is optional: agents show
 /// different things.
@@ -46,8 +46,9 @@ pub const RULES: &[Rule] = &[
     Rule { name: "tokens", kinds: &[], apply: rule_tokens },
     Rule { name: "codex-token-usage", kinds: &[Codex], apply: rule_codex_usage },
     Rule { name: "aider-tokens-cost", kinds: &[Aider], apply: rule_aider },
+    Rule { name: "pi-footer", kinds: &[Pi], apply: rule_pi_footer },
     Rule { name: "cost", kinds: &[], apply: rule_cost },
-    Rule { name: "context", kinds: &[ClaudeCode, Codex, Gemini, OpenCode], apply: rule_context },
+    Rule { name: "context", kinds: &[], apply: rule_context },
     Rule { name: "reset", kinds: &[], apply: rule_reset },
 ];
 
@@ -185,6 +186,42 @@ fn rule_aider(line: &str, m: &mut Metrics) {
     }
 }
 
+/// pi footer: `↑1.2k ↓340 R5.0k W200 CH78.5% $0.042 14.5%/200k (auto)   (anthropic) claude-sonnet-4-5 • high`
+fn rule_pi_footer(line: &str, m: &mut Metrics) {
+    let w = words(line);
+    let mut input: Option<u64> = None;
+    let mut output: Option<u64> = None;
+    let mut has_pi_marker = false;
+    for &tok in &w {
+        if let Some(rest) = tok.strip_prefix('\u{2191}') {
+            if let Some(n) = parse_count(rest) {
+                input = Some(n);
+                has_pi_marker = true;
+            }
+        } else if let Some(rest) = tok.strip_prefix('\u{2193}') {
+            if let Some(n) = parse_count(rest) {
+                output = Some(n);
+                has_pi_marker = true;
+            }
+        } else if let Some((pct_part, win_part)) = tok.split_once("%/") {
+            if let Ok(pct) = pct_part.parse::<f32>() {
+                if parse_count(win_part).is_some() {
+                    m.context_used = Some(pct.clamp(0.0, 100.0).round() as u8);
+                    has_pi_marker = true;
+                }
+            }
+        }
+    }
+    if input.is_some() || output.is_some() {
+        m.tokens = Some(input.unwrap_or(0) + output.unwrap_or(0));
+    }
+    if has_pi_marker {
+        if let Some(v) = w.iter().find_map(|x| parse_dollars(x)) {
+            m.cost = Some(v);
+        }
+    }
+}
+
 /// "$0.00 spent", "Cost: $0.15 session", "session cost $1.20".
 fn rule_cost(line: &str, m: &mut Metrics) {
     let low = line.to_lowercase();
@@ -262,11 +299,29 @@ fn rule_model(line: &str, m: &mut Metrics) {
             m.model = Some(name);
             return;
         }
-        let id_like = (low.starts_with("claude-") || low.starts_with("gpt-") || low.starts_with("gemini-") || low.starts_with("o3") || low.starts_with("o4-") || low.starts_with("deepseek") || low.starts_with("qwen") || low.starts_with("glm"))
-            && t.len() >= 2
-            && t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | ':'));
-        if id_like && (low.contains('-') || low == "o3") {
-            m.model = Some(strip_date(t));
+        // Support `provider/model-id` (e.g. `anthropic/claude-sonnet-4-5`, `openai/gpt-4o`).
+        let candidate = t.rsplit('/').next().unwrap_or(t);
+        let cand_low = candidate.to_lowercase();
+        let id_like = (cand_low.starts_with("claude-")
+            || cand_low.starts_with("gpt-")
+            || cand_low.starts_with("gemini-")
+            || cand_low.starts_with("o1")
+            || cand_low.starts_with("o3")
+            || cand_low.starts_with("o4-")
+            || cand_low.starts_with("deepseek")
+            || cand_low.starts_with("qwen")
+            || cand_low.starts_with("glm")
+            || cand_low.starts_with("kimi")
+            || cand_low.starts_with("minimax")
+            || cand_low.starts_with("llama")
+            || cand_low.starts_with("mistral")
+            || cand_low.starts_with("codestral")
+            || cand_low.starts_with("devstral")
+            || cand_low.starts_with("grok-"))
+            && candidate.len() >= 2
+            && candidate.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | ':'));
+        if id_like && (cand_low.contains('-') || matches!(cand_low.as_str(), "o1" | "o3")) {
+            m.model = Some(strip_date(candidate));
             return;
         }
     }
@@ -345,6 +400,7 @@ pub fn collisions(sessions: &[AgentSession]) -> HashMap<usize, Vec<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use AgentKind::*;
 
     fn lines(s: &str) -> Vec<String> {
         s.lines().map(str::to_string).collect()
@@ -429,6 +485,24 @@ mod tests {
         assert_eq!(m.tokens, Some(12_345));
         assert_eq!(m.context_used, Some(6));
         assert_eq!(m.cost, Some(0.12));
+    }
+
+    #[test]
+    fn pi_footer_and_extended_models() {
+        let screen = lines(
+            "~/dev/rift (main)\n\
+             \u{2191}1.2k \u{2193}340 R5.0k W200 CH78.5% $0.042 14.5%/200k (auto)   (anthropic) claude-sonnet-4-5 \u{2022} high",
+        );
+        let m = parse_screen(Some(Pi), &screen);
+        assert_eq!(m.tokens, Some(1_540));
+        assert_eq!(m.cost, Some(0.042));
+        assert_eq!(m.context_used, Some(15));
+        assert_eq!(m.model.as_deref(), Some("claude-sonnet-4-5"));
+
+        // Provider-prefixed model and newer model families parse for any agent.
+        let m2 = parse_screen(Some(Agy), &lines("model: anthropic/kimi-k2-0711 | 32% context left"));
+        assert_eq!(m2.model.as_deref(), Some("kimi-k2-0711"));
+        assert_eq!(m2.context_used, Some(68));
     }
 
     #[test]

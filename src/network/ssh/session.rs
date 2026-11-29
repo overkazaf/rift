@@ -82,7 +82,10 @@ const PROMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 #[allow(dead_code)]
 pub struct SshPty {
     cmd_tx: tokio::sync::mpsc::UnboundedSender<SshCommand>,
-    data_rx: mpsc::Receiver<Vec<u8>>,
+    /// Bounded async channel so `read_loop` yields cooperatively on backpressure
+    /// instead of blocking the single-threaded Tokio runtime (which would freeze
+    /// `write_loop`, resize, Close, and keepalives).
+    data_rx: Mutex<tokio::sync::mpsc::Receiver<Vec<u8>>>,
     pub status: SessionStatus,
     pub config: SshConfig,
     _thread: thread::JoinHandle<()>,
@@ -103,22 +106,28 @@ impl SshPty {
         prompts: mpsc::Sender<HostKeyPrompt>,
     ) -> Result<Self, SshError> {
         // Bounded like the local PTY's channel (pty.rs): when the UI thread
-        // stalls, the russh read loop blocks on the full channel
-        // (backpressure) instead of queueing unbounded `Data` chunks in memory.
-        let (data_tx, data_rx) = mpsc::sync_channel::<Vec<u8>>(64);
+        // stalls, `read_loop` awaits channel capacity asynchronously so
+        // `write_loop` (Ctrl-C, resize, Close) and keepalives stay responsive.
+        let (data_tx, data_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<SshCommand>();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), SshError>>(1);
 
         let cfg = config.clone();
         let awaiting = Arc::new(AtomicBool::new(false));
         let awaiting_t = awaiting.clone();
-        let handle = thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("tokio runtime");
-            rt.block_on(ssh_main(cfg, cols, rows, data_tx, cmd_rx, proxy, ready_tx, prompts, awaiting_t));
-        });
+        let handle = thread::Builder::new()
+            .name("ssh-session".into())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = ready_tx.try_send(Err(SshError::Io(e)));
+                        return;
+                    }
+                };
+                rt.block_on(ssh_main(cfg, cols, rows, data_tx, cmd_rx, proxy, ready_tx, prompts, awaiting_t));
+            })
+            .map_err(SshError::Io)?;
 
         // 30 s of network time; time spent waiting for the user to answer the
         // host-key prompt does not count.
@@ -143,7 +152,7 @@ impl SshPty {
         match ready {
             Ok(()) => Ok(Self {
                 cmd_tx,
-                data_rx,
+                data_rx: Mutex::new(data_rx),
                 status: SessionStatus::Connected,
                 config,
                 _thread: handle,
@@ -153,7 +162,7 @@ impl SshPty {
     }
 
     pub fn try_read(&self) -> Option<Vec<u8>> {
-        self.data_rx.try_recv().ok()
+        self.data_rx.lock().ok()?.try_recv().ok()
     }
 
     pub fn write(&mut self, data: &[u8]) {
@@ -262,7 +271,7 @@ async fn ssh_main(
     config: SshConfig,
     cols: u16,
     rows: u16,
-    data_tx: mpsc::SyncSender<Vec<u8>>,
+    data_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     cmd_rx: tokio::sync::mpsc::UnboundedReceiver<SshCommand>,
     proxy: EventLoopProxy<()>,
     ready_tx: mpsc::SyncSender<Result<(), SshError>>,
@@ -279,7 +288,7 @@ async fn ssh_run(
     config: SshConfig,
     cols: u16,
     rows: u16,
-    data_tx: mpsc::SyncSender<Vec<u8>>,
+    data_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<SshCommand>,
     proxy: EventLoopProxy<()>,
     ready_tx: &mpsc::SyncSender<Result<(), SshError>>,
@@ -375,13 +384,13 @@ async fn ssh_run(
         loop {
             match reader.wait().await {
                 Some(russh::ChannelMsg::Data { data }) => {
-                    // Blocks while the channel is full (backpressure).
-                    if data_tx.send(data.to_vec()).is_err() { break; }
+                    // Yields asynchronously while the bounded channel is full,
+                    // keeping `write_loop` (Ctrl-C, resize, Close) responsive.
+                    if data_tx.send(data.to_vec()).await.is_err() { break; }
                     let _ = proxy.send_event(());
                 }
                 Some(russh::ChannelMsg::ExtendedData { data, .. }) => {
-                    // Blocks while the channel is full (backpressure).
-                    if data_tx.send(data.to_vec()).is_err() { break; }
+                    if data_tx.send(data.to_vec()).await.is_err() { break; }
                     let _ = proxy.send_event(());
                 }
                 Some(russh::ChannelMsg::Eof) | None => break,
@@ -422,15 +431,62 @@ async fn authenticate(
             if r.success() { Ok(()) } else { Err(SshError::Auth("password rejected".into())) }
         }
         AuthMethod::Agent => {
+            #[cfg(unix)]
+            {
+                match auth_with_ssh_agent(handle, &config.user).await {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => log::debug!("SSH: agent had no accepted identity; trying ~/.ssh keys"),
+                    Err(e) => log::debug!("SSH: agent unavailable ({e}); falling back to ~/.ssh keys"),
+                }
+            }
             for path in default_key_paths() {
                 if !path.exists() { continue; }
                 if auth_with_key(handle, &config.user, &path).await.is_ok() {
                     return Ok(());
                 }
             }
-            Err(SshError::Auth("no valid key in ~/.ssh/".into()))
+            Err(SshError::Auth("SSH agent and ~/.ssh/ keys were rejected (ensure ssh-agent has your key loaded)".into()))
         }
     }
+}
+
+#[cfg(unix)]
+async fn auth_with_ssh_agent(
+    handle: &mut russh::client::Handle<Handler>,
+    user: &str,
+) -> Result<bool, SshError> {
+    use russh::keys::agent::client::AgentClient;
+    let mut agent = AgentClient::connect_env()
+        .await
+        .map_err(|e| SshError::Auth(format!("ssh-agent connect: {e}")))?;
+    let identities = agent
+        .request_identities()
+        .await
+        .map_err(|e| SshError::Auth(format!("ssh-agent identities: {e}")))?;
+    if identities.is_empty() {
+        return Ok(false);
+    }
+    let rsa_hash = handle
+        .best_supported_rsa_hash()
+        .await
+        .map_err(|e| SshError::Auth(e.to_string()))?
+        .flatten();
+    for id in identities {
+        let pubkey = id.public_key().into_owned();
+        let hash = if pubkey.algorithm().is_rsa() { rsa_hash } else { None };
+        match handle.authenticate_publickey_with(user, pubkey, hash, &mut agent).await {
+            Ok(res) if res.success() => {
+                log::info!("SSH: authenticated via ssh-agent");
+                return Ok(true);
+            }
+            Ok(_) => continue,
+            Err(e) => {
+                log::debug!("SSH: agent identity sign failed: {e}");
+                continue;
+            }
+        }
+    }
+    Ok(false)
 }
 
 async fn auth_with_key(
@@ -455,4 +511,55 @@ async fn auth_with_key(
 fn default_key_paths() -> Vec<PathBuf> {
     let home = dirs::home_dir().unwrap_or_default().join(".ssh");
     vec![home.join("id_ed25519"), home.join("id_ecdsa"), home.join("id_rsa")]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn async_data_backpressure_does_not_block_write_loop_in_single_thread_rt() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (data_tx, _data_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+            let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<SshCommand>();
+
+            // Fill the bounded data channel so the next send must await.
+            data_tx.send(vec![1]).await.unwrap();
+            data_tx.send(vec![2]).await.unwrap();
+            cmd_tx.send(SshCommand::Close).unwrap();
+
+            let read_loop = async {
+                let _ = data_tx.send(vec![3]).await;
+            };
+            let write_loop = async {
+                while let Some(cmd) = cmd_rx.recv().await {
+                    if matches!(cmd, SshCommand::Close) {
+                        break;
+                    }
+                }
+            };
+
+            let res = tokio::time::timeout(std::time::Duration::from_millis(200), async {
+                tokio::select! {
+                    _ = read_loop => "read",
+                    _ = write_loop => "write",
+                }
+            })
+            .await
+            .expect("write_loop must not be starved by full data_tx");
+            assert_eq!(res, "write");
+        });
+    }
+
+    #[test]
+    fn config_display_name_formats_user_host_port() {
+        let cfg = SshConfig {
+            host: "example.com".into(),
+            port: 2222,
+            user: "alice".into(),
+            auth: AuthMethod::Agent,
+        };
+        assert_eq!(cfg.display_name(), "alice@example.com:2222");
+    }
 }

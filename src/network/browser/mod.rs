@@ -176,6 +176,8 @@ pub fn open(app: &mut App, input: &str) {
             }
             Err(e) => {
                 log::error!("WebView failed: {e}");
+                app.win.blocks_ui.show_toast(format!("Browser unavailable: {e}"));
+                app.request_redraw();
                 return;
             }
         }
@@ -313,7 +315,7 @@ pub fn run_command(app: &mut App, cmd: BrowserCmd) {
         BrowserCmd::FocusAddress => begin_edit(app, true),
         // Page-level commands only apply while the browser owns the keyboard,
         // so the same accelerators stay free for the terminal otherwise.
-        _ if !app.win.browser.focused => {}
+        _ if !(app.win.browser.focused || app.win.browser.editing) => {}
         BrowserCmd::Back => back(app),
         BrowserCmd::Forward => forward(app),
         BrowserCmd::Reload => reload_or_stop(app, false),

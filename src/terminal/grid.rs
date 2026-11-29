@@ -1,4 +1,4 @@
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Color {
     Default,
     Indexed(u8),
@@ -331,6 +331,7 @@ pub fn trimmed_len(row: &[Cell]) -> usize {
 
 /// Compact a row for scrollback storage: drop trailing default blanks and
 /// release the spare capacity. Readers treat missing cells as default blanks.
+#[allow(dead_code)]
 pub fn trim_row(row: &mut Vec<Cell>) {
     row.truncate(trimmed_len(row));
     row.shrink_to_fit();
@@ -340,24 +341,32 @@ pub fn trim_row(row: &mut Vec<Cell>) {
 
 /// The visible screen: rows of cells plus, per row, an upper bound on how much
 /// of it can be non-blank (`hi[r]`: every cell at index `>= hi[r]` is a default
-/// blank). The hint lets `scroll_up` store a row in scrollback without scanning
-/// (and pulling through the cache) the blank tail.
+/// blank), a per-row dirty bitset (`dirty_rows`), and a monotonic `content_gen`
+/// counter. The hints let `scroll_up` store a row in scrollback without
+/// scanning the blank tail, and let renderers skip clean rows/panes.
 ///
 /// Reading is free (`Deref` to `Vec<Vec<Cell>>`). Any *untracked* mutable access
-/// (`DerefMut`, indexing for write, `iter_mut`, ...) just marks the hints stale;
-/// they are rebuilt by one scan the next time they are needed. The terminal's hot
-/// paths use the tracked helpers instead, which keep the hints exact.
+/// (`DerefMut`, indexing for write, `iter_mut`, ...) marks the hints stale and
+/// all rows dirty; the terminal's hot paths use the tracked helpers instead.
 #[derive(Default)]
 pub struct Grid {
     pub(super) rows: Vec<Vec<Cell>>,
     pub(super) hi: Vec<u16>,
     pub(super) dirty: bool,
+    pub(super) dirty_rows: Vec<bool>,
+    pub(super) content_gen: u64,
 }
 
 impl Grid {
     /// A blank `cols` x `rows` screen.
     pub fn blank(cols: usize, rows: usize) -> Self {
-        Self { rows: vec![vec![Cell::default(); cols]; rows], hi: vec![0; rows], dirty: false }
+        Self {
+            rows: vec![vec![Cell::default(); cols]; rows],
+            hi: vec![0; rows],
+            dirty: false,
+            dirty_rows: vec![true; rows],
+            content_gen: 1,
+        }
     }
 
     /// Take the rows out (consumes the hints).
@@ -365,11 +374,65 @@ impl Grid {
         self.rows
     }
 
+    /// Monotonic generation bumped on every grid mutation.
+    #[allow(dead_code)]
+    #[inline]
+    pub fn content_gen(&self) -> u64 {
+        self.content_gen
+    }
+
+    /// Whether visible `row` has been mutated since the last [`Grid::clear_dirty`].
+    #[allow(dead_code)]
+    #[inline]
+    pub fn row_dirty(&self, row: usize) -> bool {
+        self.dirty_rows.get(row).copied().unwrap_or(true)
+    }
+
+    /// Per-row dirty flags (length matches `self.len()`).
+    #[allow(dead_code)]
+    #[inline]
+    pub fn dirty_rows(&self) -> &[bool] {
+        &self.dirty_rows
+    }
+
+    /// Mark a single visible row dirty and bump `content_gen`.
+    #[inline]
+    pub fn mark_row_dirty(&mut self, row: usize) {
+        if let Some(d) = self.dirty_rows.get_mut(row) {
+            *d = true;
+        }
+        self.content_gen = self.content_gen.wrapping_add(1);
+    }
+
+    /// Mark every visible row dirty and bump `content_gen`.
+    #[inline]
+    pub fn mark_all_dirty(&mut self) {
+        if self.dirty_rows.len() != self.rows.len() {
+            self.dirty_rows.resize(self.rows.len(), true);
+        }
+        self.dirty_rows.fill(true);
+        self.content_gen = self.content_gen.wrapping_add(1);
+    }
+
+    /// Clear all per-row dirty flags (typically called by the renderer after
+    /// painting dirty rows).
+    #[allow(dead_code)]
+    #[inline]
+    pub fn clear_dirty(&mut self) {
+        if self.dirty_rows.len() != self.rows.len() {
+            self.dirty_rows.resize(self.rows.len(), false);
+        }
+        self.dirty_rows.fill(false);
+    }
+
     /// Rebuild the hints if untracked mutation made them stale.
     #[inline]
     pub(super) fn refresh_hints(&mut self) {
         if self.dirty {
             self.hi = self.rows.iter().map(|r| trimmed_len(r) as u16).collect();
+            if self.dirty_rows.len() != self.rows.len() {
+                self.dirty_rows.resize(self.rows.len(), true);
+            }
             self.dirty = false;
         }
     }
@@ -382,6 +445,7 @@ impl Grid {
                 *h = end as u16;
             }
         }
+        self.mark_row_dirty(r);
     }
 
     /// Fill all of row `r` with `blank`, keeping the hint exact.
@@ -392,6 +456,7 @@ impl Grid {
         if let Some(h) = self.hi.get_mut(r) {
             *h = n as u16;
         }
+        self.mark_row_dirty(r);
     }
 
     /// Fill `rows[r][a..b]` with `blank`, keeping the hint an upper bound.
@@ -400,14 +465,16 @@ impl Grid {
         self.rows[r][a..b].fill(blank);
         if !blank.is_default_blank() {
             self.raise(r, b);
+        } else {
+            self.mark_row_dirty(r);
         }
     }
 }
 
 impl From<Vec<Vec<Cell>>> for Grid {
     fn from(rows: Vec<Vec<Cell>>) -> Self {
-        let hi = vec![0; rows.len()];
-        Self { rows, hi, dirty: true }
+        let n = rows.len();
+        Self { rows, hi: vec![0; n], dirty: true, dirty_rows: vec![true; n], content_gen: 1 }
     }
 }
 
@@ -420,10 +487,11 @@ impl std::ops::Deref for Grid {
 }
 
 impl std::ops::DerefMut for Grid {
-    /// Untracked mutation: the hints can no longer be trusted.
+    /// Untracked mutation: the hints can no longer be trusted and rows are dirty.
     #[inline]
     fn deref_mut(&mut self) -> &mut Vec<Vec<Cell>> {
         self.dirty = true;
+        self.mark_all_dirty();
         &mut self.rows
     }
 }
@@ -441,6 +509,7 @@ impl<'a> IntoIterator for &'a mut Grid {
     type IntoIter = std::slice::IterMut<'a, Vec<Cell>>;
     fn into_iter(self) -> Self::IntoIter {
         self.dirty = true;
+        self.mark_all_dirty();
         self.rows.iter_mut()
     }
 }
@@ -456,35 +525,193 @@ pub fn cells_text(cells: &[Cell]) -> String {
 
 // ── Extras interner ──
 //
-// Cells stay `Copy` and small: the rare per-cell data (hyperlink id, extra code
-// points of a grapheme cluster, SGR 58 underline colour) is interned
-// process-wide as a tuple and referenced by one `u16` id. Id 0 is the empty
-// tuple (no link, no cluster, no underline colour). Typical sessions use a few
-// dozen distinct tuples; once the table is full further extras are dropped
-// (the base character still renders).
+// Cells stay `Copy` and small (16 bytes): rare per-cell data (hyperlink id,
+// grapheme-cluster extras, SGR 58 underline colour) is interned into a `u16`
+// id, `x` (`0` = none).
+//
+// Lock contention & allocation fixes:
+// * Uses `RwLock` so hot read lookups (`link`, `underline_color`, `extra`,
+//   `push_text`) take a shared read lock and `intern_extra` hits never take a
+//   write lock.
+// * Uses a zero-alloc FxHash bucket index (`HashMap<u64, Vec<u16>>`) so
+//   looking up `(&str, u16, u32)` never allocates a `Box<str>`.
+// * Uses a Clock (Second-Chance LRU) slot recycler once all 65,535 non-zero
+//   slots are occupied, so long-running sessions with >65,535 unique OSC 8
+//   hyperlinks or colored underlines never permanently exhaust the table.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Borrowed view of a cell's extra attributes (returned by `Terminal::cell_extra`
+/// with zero locks and zero allocations).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExtraRef<'a> {
+    pub cluster: &'a str,
+    pub link: u16,
+    pub ulc: Option<Color>,
+}
+
+#[allow(dead_code)]
+impl ExtraRef<'static> {
+    pub const EMPTY: Self = Self { cluster: "", link: 0, ulc: None };
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct Extra {
     pub cluster: String,
     pub link: u16,
     pub ulc: Option<Color>,
+    pub ulc_packed: u32,
 }
 
-struct Interner {
+const MAX_EXTRA_ID: usize = u16::MAX as usize;
+const REF_WORDS: usize = (MAX_EXTRA_ID + 1) / 64; // 1024 words = 8 KB
+
+pub(crate) struct Interner {
     items: Vec<Extra>,
-    map: std::collections::HashMap<(Box<str>, u16, u32), u16>,
+    /// FxHash(cluster, link, ulc_packed) -> candidate slot ids (usually 1).
+    buckets: std::collections::HashMap<u64, Vec<u16>>,
+    /// Clock hand in `1..=u16::MAX` for second-chance eviction when full.
+    clock: u16,
+    /// Per-slot second-chance reference bit (updated atomically under read lock).
+    referenced: Box<[AtomicU64; REF_WORDS]>,
 }
 
-fn interner() -> &'static std::sync::Mutex<Interner> {
-    static I: std::sync::OnceLock<std::sync::Mutex<Interner>> = std::sync::OnceLock::new();
-    I.get_or_init(|| {
-        std::sync::Mutex::new(Interner { items: vec![Extra::default()], map: std::collections::HashMap::new() })
-    })
+#[inline]
+fn extra_hash(cluster: &str, link: u16, packed: u32) -> u64 {
+    const SEED: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h = ((link as u64) << 32 | packed as u64).wrapping_mul(SEED);
+    for &b in cluster.as_bytes() {
+        h = (h.rotate_left(5) ^ b as u64).wrapping_mul(SEED);
+    }
+    h
+}
+
+impl Interner {
+    pub(crate) fn new() -> Self {
+        let mut refs = Vec::with_capacity(REF_WORDS);
+        for _ in 0..REF_WORDS {
+            refs.push(AtomicU64::new(0));
+        }
+        let referenced: Box<[AtomicU64; REF_WORDS]> = refs.into_boxed_slice().try_into().ok().unwrap();
+        Self {
+            items: vec![Extra::default()],
+            buckets: std::collections::HashMap::new(),
+            clock: 1,
+            referenced,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn intern(&mut self, cluster: &str, link: u16, ulc: Option<Color>) -> u16 {
+        if cluster.is_empty() && link == 0 && ulc.is_none() {
+            return 0;
+        }
+        let packed = pack_ulc(ulc);
+        let h = extra_hash(cluster, link, packed);
+        self.insert_or_recycle(h, cluster, link, ulc, packed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get(&self, id: u16) -> Option<&Extra> {
+        let e = self.items.get(id as usize)?;
+        if id != 0 {
+            self.mark_used(id);
+        }
+        Some(e)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bucket_entries(&self) -> usize {
+        self.buckets.values().map(|v| v.len()).sum()
+    }
+
+    #[inline]
+    fn mark_used(&self, id: u16) {
+        let idx = (id as usize) >> 6;
+        let bit = 1u64 << (id & 63);
+        let word = &self.referenced[idx];
+        if (word.load(Ordering::Relaxed) & bit) == 0 {
+            word.fetch_or(bit, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn test_and_clear_used(&self, id: u16) -> bool {
+        let idx = (id as usize) >> 6;
+        let bit = 1u64 << (id & 63);
+        let prev = self.referenced[idx].fetch_and(!bit, Ordering::Relaxed);
+        (prev & bit) != 0
+    }
+
+    #[inline]
+    fn find(&self, h: u64, cluster: &str, link: u16, packed: u32) -> Option<u16> {
+        let bucket = self.buckets.get(&h)?;
+        for &id in bucket {
+            let e = &self.items[id as usize];
+            if e.link == link && e.ulc_packed == packed && e.cluster == cluster {
+                self.mark_used(id);
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    /// Pick a victim slot in `1..=u16::MAX` using second-chance clock eviction.
+    fn pick_victim(&mut self) -> u16 {
+        loop {
+            let id = self.clock;
+            self.clock = if self.clock == u16::MAX { 1 } else { self.clock + 1 };
+            if !self.test_and_clear_used(id) {
+                return id;
+            }
+        }
+    }
+
+    fn insert_or_recycle(&mut self, h: u64, cluster: &str, link: u16, ulc: Option<Color>, packed: u32) -> u16 {
+        if let Some(id) = self.find(h, cluster, link, packed) {
+            return id;
+        }
+        let id = if self.items.len() <= MAX_EXTRA_ID {
+            let id = self.items.len() as u16;
+            self.items.push(Extra { cluster: cluster.to_string(), link, ulc, ulc_packed: packed });
+            id
+        } else {
+            let victim = self.pick_victim();
+            let old = &self.items[victim as usize];
+            let old_h = extra_hash(&old.cluster, old.link, old.ulc_packed);
+            if let Some(b) = self.buckets.get_mut(&old_h) {
+                if let Some(pos) = b.iter().position(|&x| x == victim) {
+                    b.swap_remove(pos);
+                }
+                if b.is_empty() {
+                    self.buckets.remove(&old_h);
+                }
+            }
+            self.items[victim as usize] = Extra { cluster: cluster.to_string(), link, ulc, ulc_packed: packed };
+            victim
+        };
+        self.buckets.entry(h).or_default().push(id);
+        // Newly inserted entries start cold (ref bit = 0); subsequent reads or
+        // duplicate-intern hits set the second-chance bit via `mark_used`. That
+        // keeps one-shot floods O(1) to evict and preserves actively read entries.
+        id
+    }
+}
+
+fn interner() -> &'static std::sync::RwLock<Interner> {
+    static I: std::sync::OnceLock<std::sync::RwLock<Interner>> = std::sync::OnceLock::new();
+    I.get_or_init(|| std::sync::RwLock::new(Interner::new()))
 }
 
 impl Color {
     /// Compact, injective encoding (0 = Default).
-    fn pack(self) -> u32 {
+    pub(crate) fn pack(self) -> u32 {
         match self {
             Color::Default => 0,
             Color::Indexed(n) => 1 << 24 | n as u32,
@@ -493,40 +720,50 @@ impl Color {
     }
 }
 
-/// Intern a (cluster extras, link, underline colour) tuple; `None` when the
-/// table is full.
+#[inline]
+pub(crate) fn pack_ulc(ulc: Option<Color>) -> u32 {
+    ulc.map_or(0, |c| match c {
+        // `Some(Default)` must differ from `None`.
+        Color::Default => 3 << 24,
+        c => c.pack(),
+    })
+}
+
+/// Intern a (cluster extras, link, underline colour) tuple. Never permanently
+/// exhausts: once all 65,535 non-zero slots are full, the clock hand recycles
+/// the least-recently-used slot.
 pub(crate) fn intern_extra(cluster: &str, link: u16, ulc: Option<Color>) -> Option<u16> {
     if cluster.is_empty() && link == 0 && ulc.is_none() {
         return Some(0);
     }
-    let packed = ulc.map_or(0, |c| match c {
-        // `Some(Default)` must differ from `None`.
-        Color::Default => 3 << 24,
-        c => c.pack(),
-    });
-    let mut g = interner().lock().ok()?;
-    if let Some(&id) = g.map.get(&(Box::from(cluster), link, packed)) {
-        return Some(id);
+    let packed = pack_ulc(ulc);
+    let h = extra_hash(cluster, link, packed);
+    // Fast read-only hit path (zero allocation, shared read lock).
+    if let Ok(g) = interner().read() {
+        if let Some(id) = g.find(h, cluster, link, packed) {
+            return Some(id);
+        }
     }
-    if g.items.len() >= u16::MAX as usize {
-        return None;
-    }
-    let id = g.items.len() as u16;
-    g.items.push(Extra { cluster: cluster.to_string(), link, ulc });
-    g.map.insert((Box::from(cluster), link, packed), id);
-    Some(id)
+    let mut g = interner().write().ok()?;
+    Some(g.insert_or_recycle(h, cluster, link, ulc, packed))
 }
 
 /// Run `f` on the interned tuple without cloning it.
 pub(crate) fn with_extra<R>(id: u16, f: impl FnOnce(&Extra) -> R) -> Option<R> {
-    let g = interner().lock().ok()?;
-    g.items.get(id as usize).map(f)
+    let g = interner().read().ok()?;
+    let e = g.items.get(id as usize)?;
+    if id != 0 {
+        g.mark_used(id);
+    }
+    Some(f(e))
 }
 
 pub(crate) fn extra_entry(id: u16) -> Option<Extra> {
     if id == 0 {
         return Some(Extra::default());
     }
-    let g = interner().lock().ok()?;
-    g.items.get(id as usize).cloned()
+    let g = interner().read().ok()?;
+    let e = g.items.get(id as usize)?;
+    g.mark_used(id);
+    Some(e.clone())
 }

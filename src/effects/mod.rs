@@ -139,13 +139,25 @@ pub struct ShaderPipeline {
     intensity: f32,
     gpu_active: bool,
     warned: bool,
-    /// Per-column vignette factors (0..=256), reused between frames.
+    /// Per-column vignette factors (0..=256), memoized by `(width, intensity_bits)`.
     vx: Vec<u16>,
+    vx_key: Option<(usize, u32)>,
+    #[cfg(test)]
+    vx_recomputes: u64,
 }
 
 impl ShaderPipeline {
     pub fn new() -> Self {
-        Self { kind: None, intensity: DEFAULT_INTENSITY, gpu_active: false, warned: false, vx: Vec::new() }
+        Self {
+            kind: None,
+            intensity: DEFAULT_INTENSITY,
+            gpu_active: false,
+            warned: false,
+            vx: Vec::new(),
+            vx_key: None,
+            #[cfg(test)]
+            vx_recomputes: 0,
+        }
     }
 
     pub fn set_effect(&mut self, kind: Option<EffectKind>) {
@@ -224,11 +236,20 @@ impl ShaderPipeline {
     /// Scanlines + vignette, single in-place pass with integer math.
     fn cpu_crt(&mut self, buf: &mut [u32], w: usize, h: usize, i: f32) {
         let vig = 0.55 * i;
-        self.vx.clear();
-        self.vx.extend((0..w).map(|x| {
-            let dx = (x as f32 + 0.5) / w as f32 * 2.0 - 1.0;
-            (256.0 * (1.0 - vig * 0.5 * dx * dx)).clamp(0.0, 256.0) as u16
-        }));
+        let key = (w, i.to_bits());
+        if self.vx_key != Some(key) {
+            self.vx.clear();
+            self.vx.reserve(w);
+            self.vx.extend((0..w).map(|x| {
+                let dx = (x as f32 + 0.5) / w as f32 * 2.0 - 1.0;
+                (256.0 * (1.0 - vig * 0.5 * dx * dx)).clamp(0.0, 256.0) as u16
+            }));
+            self.vx_key = Some(key);
+            #[cfg(test)]
+            {
+                self.vx_recomputes += 1;
+            }
+        }
         let scan = (256.0 * (1.0 - 0.30 * i)) as u32;
         for y in 0..h {
             let dy = (y as f32 + 0.5) / h as f32 * 2.0 - 1.0;
@@ -391,5 +412,34 @@ mod tests {
         assert_eq!(p.intensity(), 1.0);
         p.set_intensity(-1.0);
         assert_eq!(p.intensity(), 0.0);
+    }
+
+    #[test]
+    fn cpu_crt_memoizes_vignette_table() {
+        let mut p = ShaderPipeline::new();
+        p.set_effect(Some(EffectKind::Crt));
+        p.set_intensity(0.6);
+        let src: Vec<u32> = (0..64 * 32).map(|i| ((i as u32).wrapping_mul(0x0102_03)) & 0x00ff_ffff).collect();
+
+        let mut b1 = src.clone();
+        p.apply(&mut b1, 64, 32, 0.0);
+        assert_eq!(p.vx_recomputes, 1);
+
+        // Same width & intensity: reuses memoized vx and produces identical output.
+        let mut b2 = src.clone();
+        p.apply(&mut b2, 64, 32, 1.0);
+        assert_eq!(p.vx_recomputes, 1);
+        assert_eq!(b1, b2);
+
+        // Different width triggers recompute.
+        let mut b3 = vec![0x0080_8080; 80 * 32];
+        p.apply(&mut b3, 80, 32, 1.0);
+        assert_eq!(p.vx_recomputes, 2);
+
+        // Different intensity triggers recompute.
+        p.set_intensity(0.9);
+        let mut b4 = vec![0x0080_8080; 80 * 32];
+        p.apply(&mut b4, 80, 32, 1.0);
+        assert_eq!(p.vx_recomputes, 3);
     }
 }

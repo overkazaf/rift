@@ -2,6 +2,7 @@
 //! navigation and software rendering. Execution of the chosen command lives
 //! in `app::mouse` so this module stays free of app state.
 
+use crate::app::keymap::{Action, ExtendedAction, Keymap};
 use crate::config::Theme;
 use crate::renderer::font::FontManager;
 use crate::ui::{darken, draw_border, fill_rect, lighten, pack_rgb};
@@ -22,17 +23,29 @@ pub enum MenuCmd {
     AskAi,
 }
 
+/// Commands for the tab bar right-click context menu.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabMenuCmd {
+    Rename(usize),
+    Duplicate(usize),
+    Close(usize),
+    CloseOthers(usize),
+    CloseToRight(usize),
+    MoveToNewWindow(usize),
+}
+
 #[derive(Clone, Debug)]
-pub struct Item {
+pub struct MenuRow<C> {
     pub label: String,
     pub hint: String,
     /// `None` makes this row a separator.
-    pub cmd: Option<MenuCmd>,
+    pub cmd: Option<C>,
     pub enabled: bool,
 }
 
-impl Item {
-    fn new(label: &str, hint: &str, cmd: MenuCmd, enabled: bool) -> Self {
+impl<C> MenuRow<C> {
+    fn new(label: &str, hint: &str, cmd: C, enabled: bool) -> Self {
         Self { label: label.into(), hint: hint.into(), cmd: Some(cmd), enabled }
     }
 
@@ -49,28 +62,37 @@ impl Item {
     }
 }
 
-fn mod_name() -> &'static str {
-    if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" }
+pub type Item = MenuRow<MenuCmd>;
+#[allow(dead_code)]
+pub type TabMenuItem = MenuRow<TabMenuCmd>;
+
+fn pane_fixed_hint(mac: &'static str, other: &'static str) -> &'static str {
+    if cfg!(target_os = "macos") { mac } else { other }
 }
 
-/// Items for the pane context menu.
-pub fn build_items(has_selection: bool, link: Option<&str>, zoomed: bool) -> Vec<Item> {
-    let m = mod_name();
+/// Items for the pane context menu using live platform & user-overridden
+/// shortcut labels from `keymap`.
+pub fn build_items_with_keymap(
+    has_selection: bool,
+    link: Option<&str>,
+    zoomed: bool,
+    keymap: &Keymap,
+) -> Vec<Item> {
     let mut v = vec![
-        Item::new("Copy", &format!("{m}+C"), MenuCmd::Copy, has_selection),
-        Item::new("Paste", &format!("{m}+V"), MenuCmd::Paste, true),
-        Item::new("Select All", &format!("{m}+A"), MenuCmd::SelectAll, true),
-        Item::new("Clear Buffer", &format!("{m}+Alt+K"), MenuCmd::ClearBuffer, true),
+        Item::new("Copy", &keymap.label_for(Action::Copy), MenuCmd::Copy, has_selection),
+        Item::new("Paste", &keymap.label_for(Action::Paste), MenuCmd::Paste, true),
+        Item::new("Select All", &keymap.label_for(Action::SelectAll), MenuCmd::SelectAll, true),
+        Item::new("Clear Buffer", &keymap.label_for_extended(ExtendedAction::ClearBuffer), MenuCmd::ClearBuffer, true),
         Item::sep(),
-        Item::new("Split Right", &format!("{m}+D"), MenuCmd::SplitRight, true),
-        Item::new("Split Down", &format!("{m}+Shift+D"), MenuCmd::SplitDown, true),
+        Item::new("Split Right", &keymap.label_for(Action::SplitRight), MenuCmd::SplitRight, true),
+        Item::new("Split Down", &keymap.label_for(Action::SplitDown), MenuCmd::SplitDown, true),
         Item::new(
             if zoomed { "Unzoom Pane" } else { "Zoom Pane" },
-            &format!("{m}+Shift+Enter"),
+            pane_fixed_hint("Cmd+Shift+Enter", "Super+Shift+Enter"),
             MenuCmd::ZoomPane,
             true,
         ),
-        Item::new("Close Pane", &format!("{m}+W"), MenuCmd::ClosePane, true),
+        Item::new("Close Pane", pane_fixed_hint("Cmd+W", "Super+W"), MenuCmd::ClosePane, true),
     ];
     if let Some(url) = link {
         v.push(Item::sep());
@@ -81,6 +103,28 @@ pub fn build_items(has_selection: bool, link: Option<&str>, zoomed: bool) -> Vec
     v.push(Item::new("Search Selection on Web", "", MenuCmd::SearchWeb, has_selection));
     v.push(Item::new("Ask AI about Selection", "", MenuCmd::AskAi, has_selection));
     v
+}
+
+/// Items for the pane context menu (default keymap).
+#[allow(dead_code)]
+pub fn build_items(has_selection: bool, link: Option<&str>, zoomed: bool) -> Vec<Item> {
+    build_items_with_keymap(has_selection, link, zoomed, &Keymap::default())
+}
+
+/// Items for the tab bar right-click context menu.
+#[allow(dead_code)]
+pub fn build_tab_items(tab_idx: usize, tab_count: usize, keymap: &Keymap) -> Vec<TabMenuItem> {
+    let multi = tab_count > 1;
+    let has_right = tab_idx + 1 < tab_count;
+    vec![
+        TabMenuItem::new("Rename Tab", "", TabMenuCmd::Rename(tab_idx), true),
+        TabMenuItem::new("Duplicate Tab", &keymap.label_for(Action::NewTab), TabMenuCmd::Duplicate(tab_idx), true),
+        TabMenuItem::new("Move Tab to New Window", "", TabMenuCmd::MoveToNewWindow(tab_idx), multi),
+        TabMenuItem::sep(),
+        TabMenuItem::new("Close Tab", &keymap.label_for(Action::CloseTab), TabMenuCmd::Close(tab_idx), multi),
+        TabMenuItem::new("Close Other Tabs", "", TabMenuCmd::CloseOthers(tab_idx), multi),
+        TabMenuItem::new("Close Tabs to Right", "", TabMenuCmd::CloseToRight(tab_idx), has_right),
+    ]
 }
 
 /// Pixel rectangle.
@@ -98,20 +142,29 @@ impl Rect {
     }
 }
 
-#[derive(Default)]
-pub struct ContextMenu {
+pub struct PopupMenu<C> {
     pub visible: bool,
     anchor: (usize, usize),
-    items: Vec<Item>,
+    items: Vec<MenuRow<C>>,
     /// Highlighted row (hover or keyboard).
     pub sel: Option<usize>,
 }
 
+impl<C> Default for PopupMenu<C> {
+    fn default() -> Self {
+        Self { visible: false, anchor: (0, 0), items: Vec::new(), sel: None }
+    }
+}
+
+pub type ContextMenu = PopupMenu<MenuCmd>;
+#[allow(dead_code)]
+pub type TabContextMenu = PopupMenu<TabMenuCmd>;
+
 const PAD_X: usize = 12;
 const PAD_Y: usize = 6;
 
-impl ContextMenu {
-    pub fn open(&mut self, x: usize, y: usize, items: Vec<Item>) {
+impl<C: Clone> PopupMenu<C> {
+    pub fn open(&mut self, x: usize, y: usize, items: Vec<MenuRow<C>>) {
         self.anchor = (x, y);
         self.items = items;
         self.sel = None;
@@ -125,7 +178,7 @@ impl ContextMenu {
     }
 
     #[cfg(test)]
-    pub fn items(&self) -> &[Item] {
+    pub fn items(&self) -> &[MenuRow<C>] {
         &self.items
     }
 
@@ -181,14 +234,14 @@ impl ContextMenu {
     }
 
     /// Command of item `i` when it is enabled.
-    pub fn command(&self, i: usize) -> Option<MenuCmd> {
+    pub fn command(&self, i: usize) -> Option<C> {
         let it = self.items.get(i)?;
         if it.enabled { it.cmd.clone() } else { None }
     }
 
     /// Hover: highlight an enabled item (or clear).
     pub fn hover(&mut self, item: Option<usize>) -> bool {
-        let new = item.filter(|&i| self.items.get(i).map_or(false, Item::selectable));
+        let new = item.filter(|&i| self.items.get(i).map_or(false, MenuRow::selectable));
         let changed = new != self.sel;
         self.sel = new;
         changed
@@ -198,7 +251,7 @@ impl ContextMenu {
     /// and disabled rows, wrapping around.
     pub fn move_sel(&mut self, delta: isize) {
         let n = self.items.len() as isize;
-        if n == 0 || !self.items.iter().any(Item::selectable) {
+        if n == 0 || !self.items.iter().any(MenuRow::selectable) {
             return;
         }
         let mut i = match self.sel {
@@ -372,5 +425,23 @@ mod tests {
         assert!(m.hover(Some(1)));
         assert_eq!(m.sel, Some(1));
         assert!(m.command(0).is_none());
+    }
+
+    #[test]
+    fn keymap_overrides_and_tab_context_menu_items() {
+        let km = Keymap::build(&[("copy".into(), vec!["ctrl+shift+9".into()])]);
+        let items = build_items_with_keymap(true, None, false, &km);
+        let copy = items.iter().find(|i| i.cmd == Some(MenuCmd::Copy)).unwrap();
+        assert_eq!(copy.hint, "Ctrl+Shift+9");
+
+        let single = build_tab_items(0, 1, &km);
+        assert!(single.iter().find(|i| i.cmd == Some(TabMenuCmd::Rename(0))).unwrap().enabled);
+        assert!(!single.iter().find(|i| i.cmd == Some(TabMenuCmd::Close(0))).unwrap().enabled);
+        assert!(!single.iter().find(|i| i.cmd == Some(TabMenuCmd::CloseToRight(0))).unwrap().enabled);
+
+        let mid = build_tab_items(1, 3, &km);
+        assert!(mid.iter().find(|i| i.cmd == Some(TabMenuCmd::CloseOthers(1))).unwrap().enabled);
+        assert!(mid.iter().find(|i| i.cmd == Some(TabMenuCmd::CloseToRight(1))).unwrap().enabled);
+        assert!(mid.iter().find(|i| i.cmd == Some(TabMenuCmd::MoveToNewWindow(1))).unwrap().enabled);
     }
 }

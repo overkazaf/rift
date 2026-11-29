@@ -83,9 +83,20 @@ pub enum MenuAction {
     Pane(PaneCmd),
 }
 
+/// Events emitted by the native OS menu bar.
+#[derive(Clone, Copy, Debug)]
+pub enum MenuBarEvent {
+    Action(MenuAction),
+    /// Custom Quit menu item (replaces `PredefinedMenuItem::quit` so Quit
+    /// flows through running-process confirmation and session save).
+    Quit,
+}
+
 pub struct AppMenuBar {
     menu: Menu,
     actions: HashMap<MenuId, MenuAction>,
+    quit_id: MenuId,
+    quit_requested: std::sync::atomic::AtomicBool,
     ai_auto_fix: CheckMenuItem,
     ai_nl_hash: CheckMenuItem,
     /// Effects submenu items, so GPU-only ones can be disabled without a GPU.
@@ -121,6 +132,11 @@ impl AppMenuBar {
         let prefs = MenuItem::new("Preferences...", true, accel("CmdOrCtrl+,"));
         actions.insert(prefs.id().clone(), MenuAction::Preferences);
 
+        // Custom Quit item (never calls NSApp.terminate: directly) so Quit can
+        // confirm running processes and save the multi-window session.
+        let quit_item = MenuItem::new("Quit rift", true, accel_mac("CmdOrCtrl+Q"));
+        let quit_id = quit_item.id().clone();
+
         let _ = app_menu.append_items(&[
             &about,
             &prefs,
@@ -129,12 +145,16 @@ impl AppMenuBar {
             &PredefinedMenuItem::hide_others(Some("Hide Others")),
             &PredefinedMenuItem::show_all(Some("Show All")),
             &PredefinedMenuItem::separator(),
-            &PredefinedMenuItem::quit(Some("Quit rift")),
+            &quit_item,
         ]);
 
         // ── File menu ──
         let file_menu = Submenu::new("File", true);
-        let new_tab = MenuItem::new("New Tab", true, accel("CmdOrCtrl+Shift+T"));
+        let new_tab = MenuItem::new(
+            "New Tab",
+            true,
+            if cfg!(target_os = "macos") { accel("CmdOrCtrl+T") } else { accel("CmdOrCtrl+Shift+T") },
+        );
         let close_tab = MenuItem::new("Close Tab", true, accel("CmdOrCtrl+Shift+W"));
         // Shortcut shown in the label only: Cmd+N is also the chat composer's
         // "new chat" while it has focus, so the OS menu must not swallow it.
@@ -255,12 +275,18 @@ impl AppMenuBar {
 
         let webview_item = MenuItem::new("Toggle WebView", true, accel("CmdOrCtrl+Shift+B"));
         actions.insert(webview_item.id().clone(), MenuAction::WebView);
+        // Browser shortcuts shown in label text only (no native accelerators)
+        // so macOS AppKit never hijacks Cmd+W / Cmd+[ / Cmd+] before the pane
+        // key handler when the browser is closed or unfocused.
         use crate::network::browser::BrowserCmd as Bc;
-        let br_back = MenuItem::new("Browser: Back", true, accel_mac("CmdOrCtrl+["));
-        let br_fwd = MenuItem::new("Browser: Forward", true, accel_mac("CmdOrCtrl+]"));
-        let br_reload = MenuItem::new("Browser: Reload", true, accel_mac("CmdOrCtrl+R"));
-        let br_addr = MenuItem::new("Browser: Focus Address Bar", true, accel_mac("CmdOrCtrl+L"));
-        let br_close = MenuItem::new("Browser: Close", true, accel_mac("CmdOrCtrl+W"));
+        let br_label = |name: &str, mac_sc: &str| {
+            if cfg!(target_os = "macos") { format!("{name}  {mac_sc}") } else { name.to_string() }
+        };
+        let br_back = MenuItem::new(br_label("Browser: Back", "\u{2318}["), true, None::<Accelerator>);
+        let br_fwd = MenuItem::new(br_label("Browser: Forward", "\u{2318}]"), true, None::<Accelerator>);
+        let br_reload = MenuItem::new(br_label("Browser: Reload", "\u{2318}R"), true, None::<Accelerator>);
+        let br_addr = MenuItem::new(br_label("Browser: Focus Address Bar", "\u{2318}L"), true, None::<Accelerator>);
+        let br_close = MenuItem::new(br_label("Browser: Close", "\u{2318}W"), true, None::<Accelerator>);
         for (item, cmd) in [
             (&br_back, Bc::Back),
             (&br_fwd, Bc::Forward),
@@ -295,7 +321,7 @@ impl AppMenuBar {
         let split_v = MenuItem::new("Split Down", true, None);
         let hud = MenuItem::new("Toggle HUD", true, accel("CmdOrCtrl+Shift+H"));
         let timewarp = MenuItem::new("Time Warp", true, None::<Accelerator>);
-        let broadcast = MenuItem::new("Toggle Broadcast", true, accel("CmdOrCtrl+Shift+P"));
+        let broadcast = MenuItem::new("Toggle Broadcast", true, accel("CmdOrCtrl+Alt+I"));
         let compare = MenuItem::new("Compare Output", true, accel("CmdOrCtrl+Shift+K"));
 
         actions.insert(split_h.id().clone(), MenuAction::SplitH);
@@ -443,7 +469,16 @@ impl AppMenuBar {
             let _ = tx.send(e);
             crate::wake::wake();
         }));
-        Self { menu, actions, ai_auto_fix, ai_nl_hash, fx_items, events }
+        Self {
+            menu,
+            actions,
+            quit_id,
+            quit_requested: std::sync::atomic::AtomicBool::new(false),
+            ai_auto_fix,
+            ai_nl_hash,
+            fx_items,
+            events,
+        }
     }
 
     /// Sync the AI toggle check marks with the config (muda flips a check
@@ -468,11 +503,30 @@ impl AppMenuBar {
         }
     }
 
+    /// Poll the next menu event, distinguishing custom Quit from normal actions.
+    pub fn poll_event_ex(&self) -> Option<MenuBarEvent> {
+        let event = self.events.try_recv().ok()?;
+        if event.id() == &self.quit_id {
+            return Some(MenuBarEvent::Quit);
+        }
+        self.actions.get(event.id()).copied().map(MenuBarEvent::Action)
+    }
+
+    /// True (and resets the flag) if the user clicked "Quit rift" while
+    /// callers were polling via legacy [`poll_event`](Self::poll_event).
+    #[allow(dead_code)]
+    pub fn take_quit_requested(&self) -> bool {
+        self.quit_requested.swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    #[allow(dead_code)]
     pub fn poll_event(&self) -> Option<MenuAction> {
-        if let Ok(event) = self.events.try_recv() {
-            self.actions.get(event.id()).copied()
-        } else {
-            None
+        match self.poll_event_ex()? {
+            MenuBarEvent::Action(a) => Some(a),
+            MenuBarEvent::Quit => {
+                self.quit_requested.store(true, std::sync::atomic::Ordering::Release);
+                None
+            }
         }
     }
 }

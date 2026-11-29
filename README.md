@@ -107,7 +107,7 @@ Rift is young. The others are excellent and much more mature. This table shows w
 | Built-in browser panel | ✅ | ❌ | ❌ | ◐ |
 | Screen effects / shaders | ✅ 6 built in | ✅ custom shaders | ❌ | ❌ |
 | Platforms | macOS, Linux | macOS, Linux | macOS, Linux, Windows | macOS |
-| Maturity | Early (v0.4) | Stable | Stable | Very mature |
+| Maturity | Early (v0.5) | Stable | Stable | Very mature |
 
 <sub>✅ yes · ◐ partial / in progress · ❌ no. Based on our reading of each project's public docs as of 2026. If something is wrong, please open an issue.</sub>
 
@@ -125,7 +125,8 @@ cargo build --release --features gpu,webview
 macOS app bundle (creates `target/Rift.app`):
 
 ```bash
-./scripts/bundle_macos.sh
+./scripts/bundle_macos.sh            # build + bundle
+./scripts/bundle_macos.sh --install  # also replace /Applications/Rift.app
 open target/Rift.app
 ```
 

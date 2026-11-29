@@ -29,9 +29,13 @@ pub enum ConfirmAction {
     Policy(Box<crate::agents::autopilot::PolicyConfirm>),
     /// Close a window that still runs processes. Buttons: Close / Cancel.
     CloseWindow { win: crate::app::windows::WinId, save_if_last: bool },
-    /// Close a tab (the tab bar's ✕ / middle click sit next to the tab and
-    /// are easy to hit by accident). Buttons: Close tab / Cancel.
+    /// Close a tab (when a pane in the tab still has a running job/agent).
     CloseTab { idx: usize },
+    /// Close a split pane that still has a running job/agent.
+    ClosePane { tab: usize, pane: usize },
+    /// Quit the whole application when one or more windows still have running
+    /// foreground jobs / SSH sessions. Buttons: Quit rift / Cancel.
+    Quit,
     /// Update offer / version pick (see `update::ui::resolve_confirm`).
     Upgrade(crate::update::ui::UpgradeConfirm),
 }
@@ -375,6 +379,44 @@ pub fn show_close_window(app: &mut App, win: crate::app::windows::WinId, running
     });
 }
 
+/// "Quit rift with N running processes?" confirmation for multi-window Cmd+Q /
+/// Quit menu item. Cancel is the default so a reflexive Enter keeps work alive.
+#[allow(dead_code)]
+pub fn show_quit(app: &mut App, running: usize, windows: usize) {
+    let proc_word = if running == 1 { "process" } else { "processes" };
+    let win_detail = if windows > 1 {
+        format!(" across {windows} windows")
+    } else {
+        String::new()
+    };
+    app.win.confirm.push(ConfirmRequest {
+        title: format!("Quit rift with {running} running {proc_word}?"),
+        badge: Some(("RUNNING".into(), Tone::Warning)),
+        lines: vec![
+            format!("Quitting ends all open shells and running jobs{win_detail}. Your window layout will be saved."),
+        ],
+        buttons: vec!["Quit rift".into(), "Cancel".into()],
+        default_sel: 1,
+        esc_choice: Some(1),
+        tone: Tone::Warning,
+        action: ConfirmAction::Quit,
+    });
+}
+
+/// Guard before closing a split pane that still runs a process or agent.
+pub fn show_close_pane(app: &mut App, tab: usize, pane: usize) {
+    app.win.confirm.push(ConfirmRequest {
+        title: "Close pane with running process?".into(),
+        badge: Some(("RUNNING".into(), Tone::Warning)),
+        lines: vec!["Closing this pane ends the running process or agent inside it.".into()],
+        buttons: vec!["Close pane".into(), "Cancel".into()],
+        default_sel: 1,
+        esc_choice: Some(1),
+        tone: Tone::Warning,
+        action: ConfirmAction::ClosePane { tab, pane },
+    });
+}
+
 /// Mis-click guard for the tab bar's ✕ / middle click: ask before closing
 /// (Cancel is the default, so a reflexive Enter keeps the tab).
 pub fn show_close_tab(app: &mut App, idx: usize) {
@@ -422,6 +464,23 @@ pub fn resolve(app: &mut App, req: ConfirmRequest, choice: Option<usize>) {
         ConfirmAction::CloseTab { idx } => {
             if choice == Some(0) {
                 crate::app::tabs::close_tab(app, idx);
+            }
+        }
+        ConfirmAction::ClosePane { tab, pane } => {
+            if choice == Some(0) {
+                crate::app::window_ops::force_close_pane(app, tab, pane);
+            }
+        }
+        ConfirmAction::Quit => {
+            if choice == Some(0) {
+                // Save the full multi-window session before closing any window,
+                // then queue every window for immediate close so `flush_closes`
+                // exits the event loop cleanly without re-prompting.
+                crate::app::window_ops::save_all(app);
+                let ids = app.windows.ids().to_vec();
+                for id in ids {
+                    crate::app::window_ops::request_close(app, id, false, false);
+                }
             }
         }
         ConfirmAction::Upgrade(c) => crate::update::ui::resolve_confirm(app, c, choice),

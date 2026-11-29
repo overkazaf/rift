@@ -22,44 +22,61 @@ impl Terminal {
     }
 
     /// Bulk-print a run of printable ASCII (`0x20..=0x7e`). Equivalent to calling
-    /// [`Terminal::put_char`] per byte, but the interior of each row stretch is
-    /// filled by copying the cell `put_char` just produced for the stretch's first
-    /// byte (so current colors / attrs / hyperlink / future per-cell state follow
-    /// automatically), and the stretch's last byte also goes through `put_char`
-    /// (so wrap bookkeeping stays in exactly one place).
+    /// [`Terminal::put_char`] per byte, but hoists pen resolution and writes
+    /// contiguous row stretches directly into the grid row with single dirty/hi
+    /// updates per stretch.
     pub fn print_ascii_run(&mut self, mut bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
         if !self.ascii_fast_ok() {
             for &b in bytes {
                 self.put_char(b as char);
             }
             return;
         }
-        while let Some((&first, rest)) = bytes.split_first() {
-            self.put_char(first as char);
-            bytes = rest;
-            if self.wrap_next || bytes.len() < 2 {
-                continue;
+        self.scroll_offset = 0;
+        let x = self.pen_extra();
+        let template = super::Cell::with_pen(' ', self.fg, self.bg, self.attrs.bits(), x);
+        let cols = self.cols;
+        let autowrap = self.autowrap;
+
+        while !bytes.is_empty() {
+            if self.wrap_next {
+                self.wrap_next = false;
+                if autowrap {
+                    self.soft_wrap(false);
+                }
             }
-            // Cell just written by `put_char` (width 1, cursor already advanced).
-            let template = self.grid[self.cursor_row][self.cursor_col - 1];
-            let room = self.cols - self.cursor_col; // >= 1 since !wrap_next
+            let col = self.cursor_col;
+            let room = cols - col;
             let n = room.min(bytes.len());
             let r = self.cursor_row;
             let row = &mut self.grid.rows[r];
-            for (slot, &b) in row[self.cursor_col..self.cursor_col + n - 1].iter_mut().zip(&bytes[..n - 1]) {
+
+            // Overwriting the right half of a wide char orphans its left half.
+            if row[col].c == '\0' && !row[col].is_spacer() && col > 0 {
+                row[col - 1].c = ' ';
+                row[col - 1].clear_cluster();
+            }
+            for (slot, &b) in row[col..col + n].iter_mut().zip(&bytes[..n]) {
                 *slot = template;
                 slot.c = b as char;
             }
-            // The cell the stretch's last byte goes into may be the right half of
-            // a wide glyph whose left half we just overwrote: orphan it exactly as
-            // per-character printing would have (`put_char`'s "after" fix-up).
-            let last = self.cursor_col + n - 1;
-            if row[last].c == '\0' && !row[last].is_spacer() {
-                row[last].c = ' ';
+            // Overwriting the left half of a wide char orphans its continuation.
+            let after = col + n;
+            if after < cols && row[after].c == '\0' && !row[after].is_spacer() {
+                row[after].c = ' ';
             }
-            self.grid.raise(r, last);
-            self.cursor_col += n - 1;
-            self.put_char(bytes[n - 1] as char);
+            self.grid.raise(r, after.min(cols));
+            self.last_printed = Some(bytes[n - 1] as char);
+
+            if after >= cols {
+                self.cursor_col = cols - 1;
+                self.wrap_next = true;
+            } else {
+                self.cursor_col = after;
+            }
             bytes = &bytes[n..];
         }
     }
@@ -125,7 +142,11 @@ impl Terminal {
         self.max_scrollback = lines;
         let excess = self.scrollback.len().saturating_sub(lines);
         if excess > 0 {
-            self.scrollback.drain(..excess);
+            for _ in 0..excess {
+                if let Some(old) = self.scrollback.pop_front() {
+                    self.recycle_row(old);
+                }
+            }
             self.blocks.shift_lines(excess);
         }
         self.scroll_offset = self.scroll_offset.min(self.scrollback.len());

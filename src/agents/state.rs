@@ -32,42 +32,10 @@ pub struct ApprovalPattern {
     pub label: &'static str,
 }
 
-use AgentKind::{Aider, ClaudeCode, Codex, CursorAgent, Gemini, OpenCode};
-
-/// The single table of approval-prompt patterns. Add new agents' prompts here
-/// and extend the tests below; user additions come from `[agents] approval_patterns`.
+/// Generic screen approval patterns (agent-specific patterns live on
+/// [`super::spec::AgentSpec::approval_patterns`], and user additions come from
+/// `[agents] approval_patterns`).
 pub const APPROVAL_PATTERNS: &[ApprovalPattern] = &[
-    // Claude Code
-    ApprovalPattern { needle: "do you want to proceed?", also: None, agents: &[ClaudeCode], label: "approve tool use" },
-    ApprovalPattern { needle: "do you want to make this edit", also: None, agents: &[ClaudeCode], label: "approve edit" },
-    ApprovalPattern { needle: "do you want to create", also: Some("yes"), agents: &[ClaudeCode], label: "approve new file" },
-    ApprovalPattern { needle: "do you want to overwrite", also: Some("yes"), agents: &[ClaudeCode], label: "approve overwrite" },
-    ApprovalPattern { needle: "do you trust the files in this folder", also: None, agents: &[ClaudeCode], label: "trust this folder" },
-    ApprovalPattern { needle: "ready to code?", also: Some("yes"), agents: &[ClaudeCode], label: "approve plan" },
-    ApprovalPattern { needle: "would you like to proceed?", also: Some("yes"), agents: &[ClaudeCode], label: "approve plan" },
-    // Numbered yes/no menus (Claude Code, Gemini CLI, Codex, Cursor CLI)
-    ApprovalPattern { needle: "1. yes", also: Some("2. "), agents: &[ClaudeCode, Gemini, Codex], label: "choose an option" },
-    // Codex CLI
-    ApprovalPattern { needle: "allow command?", also: None, agents: &[Codex], label: "approve command" },
-    ApprovalPattern { needle: "would you like to run the following command", also: None, agents: &[Codex], label: "approve command" },
-    ApprovalPattern { needle: "would you like to make the following edits", also: None, agents: &[Codex], label: "approve edits" },
-    ApprovalPattern { needle: "yes, proceed", also: Some("esc"), agents: &[Codex], label: "approve" },
-    ApprovalPattern { needle: "allow codex to work in this folder", also: None, agents: &[Codex], label: "trust this folder" },
-    ApprovalPattern { needle: "press enter to confirm or esc", also: None, agents: &[Codex], label: "confirm" },
-    // Gemini CLI
-    ApprovalPattern { needle: "allow execution of", also: None, agents: &[Gemini], label: "approve command" },
-    ApprovalPattern { needle: "apply this change?", also: None, agents: &[Gemini], label: "approve edit" },
-    ApprovalPattern { needle: "yes, allow once", also: None, agents: &[Gemini], label: "approve" },
-    ApprovalPattern { needle: "do you trust this folder", also: None, agents: &[Gemini], label: "trust this folder" },
-    ApprovalPattern { needle: "do you trust the contents of this directory", also: None, agents: &[Codex, Gemini], label: "trust this folder" },
-    // opencode
-    ApprovalPattern { needle: "allow always", also: Some("allow once"), agents: &[OpenCode], label: "grant permission" },
-    ApprovalPattern { needle: "permission required", also: None, agents: &[OpenCode], label: "grant permission" },
-    // Cursor CLI
-    ApprovalPattern { needle: "run (once)", also: None, agents: &[CursorAgent], label: "approve command" },
-    ApprovalPattern { needle: "add to allowlist", also: None, agents: &[CursorAgent], label: "approve command" },
-    // Aider and generic prompts
-    ApprovalPattern { needle: "(y)es/(n)o", also: None, agents: &[Aider], label: "answer y/n" },
     ApprovalPattern { needle: "[y/n]", also: None, agents: &[], label: "answer y/n" },
     ApprovalPattern { needle: "(y/n)", also: None, agents: &[], label: "answer y/n" },
     ApprovalPattern { needle: "[yes/no]", also: None, agents: &[], label: "answer yes/no" },
@@ -124,6 +92,13 @@ pub fn match_approval(screen_lines: &[String], extra: &[String]) -> Option<Strin
         return None;
     }
     let joined = tail.iter().rev().cloned().collect::<Vec<_>>().join("\n");
+    for &(_, sp) in super::spec::BUILTINS {
+        for p in sp.approval_patterns {
+            if joined.contains(p.needle) && p.also.map_or(true, |a| joined.contains(a)) {
+                return Some(p.label.to_string());
+            }
+        }
+    }
     for p in APPROVAL_PATTERNS {
         if joined.contains(p.needle) && p.also.map_or(true, |a| joined.contains(a)) {
             return Some(p.label.to_string());
@@ -141,9 +116,9 @@ pub fn match_approval(screen_lines: &[String], extra: &[String]) -> Option<Strin
 /// Does the bottom of the screen show an agent that is busy right now?
 ///
 /// Signals (all only exist while a turn runs): "esc to interrupt" /
-/// "ctrl+c to interrupt" footers, and spinner lines such as Claude Code's
-/// `✻ Meandering… (1s · ↓ 120 tokens · esc to interrupt)`: a spinner glyph or
-/// bullet, a gerund with an ellipsis and an elapsed-time parenthesis.
+/// "ctrl+c to interrupt" / "esc to cancel" footers, and spinner lines such as
+/// Claude Code's `✻ Meandering… (1s · ↓ 120 tokens · esc to interrupt)` or
+/// pi's `⠋ Working...`.
 pub fn screen_busy(screen_lines: &[String]) -> bool {
     screen_lines
         .iter()
@@ -156,22 +131,32 @@ pub fn screen_busy(screen_lines: &[String]) -> bool {
 
 /// One normalized (lowercase, box-stripped) line that signals a running turn.
 pub fn is_busy_line(l: &str) -> bool {
-    if l.contains("to interrupt") {
+    if l.contains("to interrupt") || l.contains("to cancel") {
         return true;
     }
     is_spinner_line(l)
 }
 
-/// `✻ Meandering… (1s` / `* Thinking... (12s · 1.2k tokens` / braille spinners.
+/// `✻ Meandering… (1s` / `* Thinking... (12s · 1.2k tokens` / `⠋ Working...`.
 pub fn is_spinner_line(l: &str) -> bool {
     let mut it = l.chars();
     let Some(first) = it.next() else { return false };
-    let glyph = matches!(first, '\u{2720}'..='\u{2744}' | '\u{2800}'..='\u{28ff}' | '\u{00b7}' | '*' | '\u{25cf}' | '\u{23fa}');
+    let is_braille = ('\u{2800}'..='\u{28ff}').contains(&first);
+    let glyph = is_braille || matches!(first, '\u{2720}'..='\u{2744}' | '\u{00b7}' | '*' | '\u{25cf}' | '\u{23fa}');
     if !glyph {
         return false;
     }
     if !(l.contains('\u{2026}') || l.contains("...")) {
         return false;
+    }
+    // Braille spinner + short status phrase (e.g. pi's `⠋ Working...`, `⠹ Thinking…`),
+    // even without an elapsed-time parenthesis.
+    if is_braille {
+        let rest = it.as_str().trim_start();
+        let word_count = rest.split_whitespace().count();
+        if word_count >= 1 && word_count <= 4 {
+            return true;
+        }
     }
     // "(<digits>s" or "(<digits>m" elapsed marker.
     let b = l.as_bytes();
@@ -316,6 +301,9 @@ pub struct Machine {
     prompt_gone_at: Option<Instant>,
     /// The last screen scan showed a busy marker (spinner / "esc to interrupt").
     screen_busy: bool,
+    /// Last working/idle hint read from the pane's window title (e.g. Claude
+    /// Code's Braille spinner vs `✳`).
+    title_hint: Option<bool>,
 }
 
 impl Machine {
@@ -341,6 +329,7 @@ impl Machine {
             prompt: None,
             prompt_gone_at: None,
             screen_busy: false,
+            title_hint: None,
         }
     }
 
@@ -464,6 +453,34 @@ impl Machine {
         out
     }
 
+    /// Working/idle hint parsed from the window title (`detect::title_working_hint`).
+    ///
+    /// A `Some(true)` spinner starts/holds a turn; a `Some(true) -> Some(false)`
+    /// transition (spinner replaced by `✳`) finishes the running turn immediately
+    /// without waiting for the byte-silence timeout.
+    pub fn on_title_hint(&mut self, now: Instant, hint: Option<bool>) -> Vec<Effect> {
+        let mut out = Vec::new();
+        let prev = self.title_hint;
+        self.title_hint = hint;
+        if !self.is_live() {
+            return out;
+        }
+        match hint {
+            Some(true) => {
+                self.last_activity = now;
+                self.activity_seen = true;
+                if matches!(self.state, AgentState::Starting | AgentState::Idle) {
+                    self.start_turn(now, &mut out);
+                }
+            }
+            Some(false) if prev == Some(true) && self.state == AgentState::Working => {
+                self.finish_turn(now, AgentState::Idle, &mut out);
+            }
+            _ => {}
+        }
+        out
+    }
+
     pub fn on_notification(&mut self, now: Instant, class: NoteClass) -> Vec<Effect> {
         let mut out = Vec::new();
         if !self.is_live() {
@@ -549,7 +566,7 @@ impl Machine {
         match self.state {
             AgentState::Working => {
                 let limit = if self.hooked { self.timing.hooked_idle } else { self.timing.quiet_idle };
-                if quiet >= limit && !self.screen_busy {
+                if quiet >= limit && !self.screen_busy && self.title_hint != Some(true) {
                     self.finish_turn(now, AgentState::Idle, &mut out);
                 }
             }
@@ -705,10 +722,39 @@ mod tests {
                 assert_eq!(a, a.to_lowercase());
             }
         }
-        // Every supported agent has at least one specific pattern.
+        // Every built-in agent has at least one specific pattern on its AgentSpec.
         for k in AgentKind::ALL {
-            assert!(APPROVAL_PATTERNS.iter().any(|p| p.agents.contains(&k)), "{k:?} has no pattern");
+            assert!(!k.spec().approval_patterns.is_empty(), "{k:?} has no pattern");
         }
+    }
+
+    #[test]
+    fn pi_and_agy_prompts_and_busy_markers() {
+        let pi_trust = lines("Project trust\n/Users/me/repo\nSaved decision: none\nCurrent session: untrusted");
+        assert_eq!(match_approval(&pi_trust, &[]).as_deref(), Some("trust this folder"));
+        let agy_tool = lines("Approve tool call: run_command");
+        assert_eq!(match_approval(&agy_tool, &[]).as_deref(), Some("approve tool use"));
+        // pi working spinner without elapsed time + cancel footer.
+        assert!(screen_busy(&lines("\u{280b} Working...")));
+        assert!(screen_busy(&lines("Compacting context... (esc to cancel)")));
+        assert!(screen_busy(&lines("Retrying (1/3) in 2s... (esc to cancel)")));
+    }
+
+    #[test]
+    fn title_hint_starts_holds_and_finishes_turn() {
+        let t0 = Instant::now();
+        let mut m = Machine::new(t0);
+        m.on_activity(t0 + ms(100), 2000);
+        m.tick(t0 + ms(2000));
+        assert_eq!(m.state, AgentState::Idle);
+        assert_eq!(m.on_title_hint(t0 + ms(3000), Some(true)), vec![Effect::TurnStarted]);
+        assert_eq!(m.state, AgentState::Working);
+        // Stays working while title spinner is active even across silence.
+        assert!(m.tick(t0 + ms(60_000)).is_empty());
+        assert_eq!(m.state, AgentState::Working);
+        // Flipping spinner -> ✳ ends the turn immediately.
+        assert!(matches!(m.on_title_hint(t0 + ms(61_000), Some(false)).as_slice(), [Effect::TurnFinished(_)]));
+        assert_eq!(m.state, AgentState::Idle);
     }
 
     #[test]

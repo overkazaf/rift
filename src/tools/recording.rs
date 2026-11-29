@@ -129,41 +129,39 @@ impl Player {
     }
 }
 
+use crate::ai::chat::json::Json;
+
 fn parse_header(s: &str) -> std::io::Result<RecordingMeta> {
-    let width = extract_json_num(s, "width").unwrap_or(80);
-    let height = extract_json_num(s, "height").unwrap_or(24);
+    let json = Json::parse(s).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid recording header JSON")
+    })?;
+    let width = json
+        .get("width")
+        .and_then(Json::as_f64)
+        .filter(|v| v.is_finite() && *v >= 1.0)
+        .map(|v| v as usize)
+        .unwrap_or(80);
+    let height = json
+        .get("height")
+        .and_then(Json::as_f64)
+        .filter(|v| v.is_finite() && *v >= 1.0)
+        .map(|v| v as usize)
+        .unwrap_or(24);
     Ok(RecordingMeta { width, height })
 }
 
-fn extract_json_num(s: &str, key: &str) -> Option<usize> {
-    let pattern = format!("\"{}\":", key);
-    let start = s.find(&pattern)? + pattern.len();
-    let rest = &s[start..];
-    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
-    rest[..end].trim().parse().ok()
-}
-
 fn parse_event(line: &str) -> Option<PlayEvent> {
-    let line = line.trim();
-    if !line.starts_with('[') { return None; }
-    let inner = &line[1..line.len().checked_sub(1)?];
-
-    let first_comma = inner.find(',')?;
-    let time: f64 = inner[..first_comma].trim().parse().ok()?;
-
-    let rest = &inner[first_comma + 1..];
-    let kind_start = rest.find('"')? + 1;
-    let kind_end = kind_start + rest[kind_start..].find('"')?;
-    let kind = match &rest[kind_start..kind_end] {
+    let arr = Json::parse(line.trim())?.as_arr()?.to_vec();
+    if arr.len() < 3 {
+        return None;
+    }
+    let time = arr[0].as_f64().filter(|t| t.is_finite() && *t >= 0.0)?;
+    let kind = match arr[1].as_str()? {
         "o" => EventKind::Output,
         "i" => EventKind::Input,
         _ => return None,
     };
-
-    let data_start = rest[kind_end + 1..].find('"')? + kind_end + 2;
-    let data_end = rest.len() - 1;
-    let data = unescape_json(&rest[data_start..data_end]);
-
+    let data = arr[2].as_str()?.as_bytes().to_vec();
     Some(PlayEvent { time, kind, data })
 }
 
@@ -219,6 +217,7 @@ fn escape_json_str(data: &str) -> String {
     out
 }
 
+#[cfg(test)]
 fn unescape_json(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len());
     let mut chars = s.chars();
@@ -279,5 +278,38 @@ mod utf8_tests {
         let mut buf = vec![b'a', 0xff, b'b'];
         assert_eq!(take_utf8(&mut buf), "a\u{FFFD}b");
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn recorder_and_player_round_trip_special_json_chars() {
+        let path = std::env::temp_dir().join(format!("rift-rec-test-{}.cast", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let mut rec = Recorder::start(&path, 120, 40).unwrap();
+            rec.record_output(b"hello [\"quoted\", {braces}] \x1b[32mgreen\x1b[0m\r\n");
+            rec.record_input("echo \"中文\" \\\n".as_bytes());
+            rec.finish();
+        }
+        let (meta, mut player) = Player::load(&path).unwrap();
+        assert_eq!(meta.width, 120);
+        assert_eq!(meta.height, 40);
+        assert_eq!(player.event_count(), 2);
+
+        let e0 = player.next_event().unwrap();
+        assert!(e0.kind == EventKind::Output);
+        assert_eq!(e0.data, b"hello [\"quoted\", {braces}] \x1b[32mgreen\x1b[0m\r\n");
+
+        let e1 = player.next_event().unwrap();
+        assert!(e1.kind == EventKind::Input);
+        assert_eq!(e1.data, "echo \"中文\" \\\n".as_bytes());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn parse_header_handles_spaced_json_and_rejects_corrupt() {
+        let meta = parse_header(r#"{ "version": 2, "width": 132, "height": 50 }"#).unwrap();
+        assert_eq!((meta.width, meta.height), (132, 50));
+        assert!(parse_header("not json").is_err());
     }
 }

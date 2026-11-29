@@ -1,7 +1,76 @@
 #[cfg(feature = "plugins")]
 mod host;
 
+use std::ops::Range;
 use std::path::PathBuf;
+
+/// Maximum bytes a plugin may buffer for PTY writes in a single hook invocation.
+#[cfg_attr(not(feature = "plugins"), allow(dead_code))]
+pub(crate) const MAX_OUTPUT_BYTES: usize = 64 * 1024;
+/// Maximum log entries a plugin may emit in a single hook invocation.
+#[cfg_attr(not(feature = "plugins"), allow(dead_code))]
+pub(crate) const MAX_LOG_MESSAGES: usize = 256;
+/// Maximum byte length of a single plugin log message.
+#[cfg_attr(not(feature = "plugins"), allow(dead_code))]
+pub(crate) const MAX_LOG_MSG_BYTES: usize = 4 * 1024;
+/// Maximum byte length of a NUL-terminated metadata string read from guest memory.
+#[cfg_attr(not(feature = "plugins"), allow(dead_code))]
+pub(crate) const MAX_PLUGIN_STR_BYTES: usize = 1024;
+/// Per-call WASM instruction fuel budget so an infinite loop cannot freeze the UI thread.
+#[cfg(feature = "plugins")]
+const DEFAULT_CALL_FUEL: u64 = 10_000_000;
+
+/// Checked conversion of a WASM `(ptr, len)` pair into a valid byte range
+/// inside a linear memory buffer of length `mem_len`. Rejects negative
+/// offsets/lengths, arithmetic overflow, and out-of-bounds slices.
+#[cfg_attr(not(feature = "plugins"), allow(dead_code))]
+pub(crate) fn checked_guest_range(ptr: i32, len: i32, mem_len: usize) -> Option<Range<usize>> {
+    let start = usize::try_from(ptr).ok()?;
+    let count = usize::try_from(len).ok()?;
+    let end = start.checked_add(count)?;
+    (end <= mem_len).then_some(start..end)
+}
+
+/// Checked read of a NUL-terminated UTF-8 string starting at `ptr` in guest
+/// memory, bounded by `max_bytes`.
+#[cfg_attr(not(feature = "plugins"), allow(dead_code))]
+pub(crate) fn read_cstr_bounded(mem: &[u8], ptr: i32, max_bytes: usize) -> Option<String> {
+    if ptr <= 0 {
+        return None;
+    }
+    let start = usize::try_from(ptr).ok()?;
+    let tail = mem.get(start..)?;
+    let window = &tail[..tail.len().min(max_bytes)];
+    let end = window.iter().position(|&b| b == 0).unwrap_or(window.len());
+    String::from_utf8(window[..end].to_vec()).ok()
+}
+
+/// Append `data` into `buf`, clamping total length to `cap` bytes.
+#[cfg_attr(not(feature = "plugins"), allow(dead_code))]
+pub(crate) fn append_capped_bytes(buf: &mut Vec<u8>, data: &[u8], cap: usize) {
+    let avail = cap.saturating_sub(buf.len());
+    if avail == 0 {
+        return;
+    }
+    buf.extend_from_slice(&data[..data.len().min(avail)]);
+}
+
+/// Push `msg` into `logs` if under `max_msgs`, truncating `msg` on a valid
+/// UTF-8 char boundary if longer than `max_msg_bytes`.
+#[cfg_attr(not(feature = "plugins"), allow(dead_code))]
+pub(crate) fn push_capped_log(logs: &mut Vec<String>, mut msg: String, max_msgs: usize, max_msg_bytes: usize) {
+    if logs.len() >= max_msgs {
+        return;
+    }
+    if msg.len() > max_msg_bytes {
+        let mut cut = max_msg_bytes;
+        while cut > 0 && !msg.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        msg.truncate(cut);
+    }
+    logs.push(msg);
+}
 
 pub struct PluginMeta {
     pub name: String,
@@ -73,9 +142,18 @@ pub struct PluginManager {
 
 impl PluginManager {
     pub fn new() -> Self {
+        #[cfg(feature = "plugins")]
+        let engine = {
+            let mut cfg = wasmtime::Config::new();
+            cfg.consume_fuel(true);
+            wasmtime::Engine::new(&cfg).unwrap_or_else(|e| {
+                log::warn!("[plugin] failed to enable fuel config ({e}); falling back to default engine");
+                wasmtime::Engine::default()
+            })
+        };
         Self {
             #[cfg(feature = "plugins")]
-            engine: wasmtime::Engine::default(),
+            engine,
             plugins: Vec::new(),
         }
     }
@@ -104,6 +182,7 @@ impl PluginManager {
             .map_err(|e| PluginError::LoadFailed(format!("{}: {e}", path.display())))?;
 
         let mut store = Store::new(&self.engine, PluginState::default());
+        let _ = store.set_fuel(DEFAULT_CALL_FUEL);
         let mut linker = Linker::new(&self.engine);
 
         host::register(&mut linker)
@@ -114,6 +193,7 @@ impl PluginManager {
 
         // Call init() if exported
         if let Ok(init) = instance.get_typed_func::<(), i32>(&mut store, "init") {
+            let _ = store.set_fuel(DEFAULT_CALL_FUEL);
             let rc = init.call(&mut store, ())
                 .map_err(|e| PluginError::InitFailed(e.to_string()))?;
             if rc != 0 {
@@ -203,22 +283,28 @@ fn call_data_hook(plugin: &mut LoadedPlugin, func_name: &str, data: &[u8]) -> Op
         .get_typed_func::<i32, i32>(&mut plugin.store, "malloc")
         .ok()?;
 
-    let len = data.len() as i32;
+    let len = i32::try_from(data.len()).ok()?;
+    let _ = plugin.store.set_fuel(DEFAULT_CALL_FUEL);
     let ptr = malloc.call(&mut plugin.store, len).ok()?;
-    if ptr == 0 { return None; }
+    if ptr <= 0 {
+        return None;
+    }
 
-    // Write data to guest memory
+    // Write data to guest memory (checked bounds; never panic on bogus guest ptr)
     let memory = plugin.instance.get_memory(&mut plugin.store, "memory")?;
-    memory.data_mut(&mut plugin.store)[ptr as usize..ptr as usize + data.len()]
-        .copy_from_slice(data);
+    let mem_bytes = memory.data_mut(&mut plugin.store);
+    let range = checked_guest_range(ptr, len, mem_bytes.len())?;
+    mem_bytes.get_mut(range)?.copy_from_slice(data);
 
-    // Call the hook
+    // Call the hook with a fresh fuel budget
+    let _ = plugin.store.set_fuel(DEFAULT_CALL_FUEL);
     if let Err(e) = hook.call(&mut plugin.store, (ptr, len)) {
         log::warn!("[plugin] {func_name} error: {e}");
     }
 
     // Free guest memory
     if let Ok(free) = plugin.instance.get_typed_func::<(i32, i32), ()>(&mut plugin.store, "free") {
+        let _ = plugin.store.set_fuel(DEFAULT_CALL_FUEL);
         let _ = free.call(&mut plugin.store, (ptr, len));
     }
 
@@ -240,12 +326,53 @@ fn read_plugin_string(
     func_name: &str,
 ) -> Option<String> {
     let func = instance.get_typed_func::<(), i32>(&mut *store, func_name).ok()?;
+    let _ = store.set_fuel(DEFAULT_CALL_FUEL);
     let ptr = func.call(&mut *store, ()).ok()?;
-    if ptr == 0 { return None; }
-
     let memory = instance.get_memory(&mut *store, "memory")?;
-    let data = memory.data(&*store);
-    let start = ptr as usize;
-    let end = data[start..].iter().position(|&b| b == 0).map(|i| start + i).unwrap_or(start);
-    String::from_utf8(data[start..end].to_vec()).ok()
+    read_cstr_bounded(memory.data(&*store), ptr, MAX_PLUGIN_STR_BYTES)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checked_guest_range_rejects_negative_overflow_and_oob() {
+        assert_eq!(checked_guest_range(0, 0, 16), Some(0..0));
+        assert_eq!(checked_guest_range(4, 12, 16), Some(4..16));
+        assert_eq!(checked_guest_range(-1, 4, 16), None);
+        assert_eq!(checked_guest_range(4, -1, 16), None);
+        assert_eq!(checked_guest_range(i32::MAX, i32::MAX, 1024), None);
+        assert_eq!(checked_guest_range(10, 7, 16), None);
+    }
+
+    #[test]
+    fn read_cstr_bounded_handles_negative_oob_and_missing_nul() {
+        let mem = b"\0hello\0worldwithoutnul";
+        assert_eq!(read_cstr_bounded(mem, 0, 64), None);
+        assert_eq!(read_cstr_bounded(mem, -5, 64), None);
+        assert_eq!(read_cstr_bounded(mem, 100, 64), None);
+        assert_eq!(read_cstr_bounded(mem, 1, 64), Some("hello".into()));
+        assert_eq!(read_cstr_bounded(mem, 7, 5), Some("world".into()));
+    }
+
+    #[test]
+    fn output_and_log_buffers_enforce_caps() {
+        let mut out = Vec::new();
+        append_capped_bytes(&mut out, &vec![b'x'; MAX_OUTPUT_BYTES + 100], MAX_OUTPUT_BYTES);
+        assert_eq!(out.len(), MAX_OUTPUT_BYTES);
+        append_capped_bytes(&mut out, b"more", MAX_OUTPUT_BYTES);
+        assert_eq!(out.len(), MAX_OUTPUT_BYTES);
+
+        let mut logs = Vec::new();
+        // Multi-byte char truncation stays on a valid UTF-8 boundary.
+        let big = "中".repeat(MAX_LOG_MSG_BYTES);
+        push_capped_log(&mut logs, big, MAX_LOG_MESSAGES, MAX_LOG_MSG_BYTES);
+        assert_eq!(logs.len(), 1);
+        assert!(logs[0].len() <= MAX_LOG_MSG_BYTES);
+        for _ in 0..(MAX_LOG_MESSAGES + 50) {
+            push_capped_log(&mut logs, "ok".into(), MAX_LOG_MESSAGES, MAX_LOG_MSG_BYTES);
+        }
+        assert_eq!(logs.len(), MAX_LOG_MESSAGES);
+    }
 }

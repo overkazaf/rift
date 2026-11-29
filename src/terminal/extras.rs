@@ -227,6 +227,7 @@ impl Terminal {
                 row.iter_mut().for_each(|c| c.set_link(0));
             }
             self.hyperlinks.truncate(1);
+            self.local_extras.retain(|_, e| e.link == 0);
         }
         self.hyperlinks.push(Hyperlink { id, uri: uri.to_string() });
         self.cur_link = (self.hyperlinks.len() - 1) as u16;
@@ -253,7 +254,7 @@ impl Terminal {
         if cell.c == '\0' && col > 0 {
             cell = &line[col - 1];
         }
-        self.hyperlink_uri(cell.link())
+        self.hyperlink_uri(self.cell_link(cell))
     }
 
     // ── Notifications (OSC 9 / OSC 777) ──

@@ -632,6 +632,9 @@ pub struct Tab {
     pub active: usize,
     /// The active pane fills the whole content area; other panes keep running.
     pub zoomed: bool,
+    /// Deferred content area for an inactive tab whose resize/reflow was
+    /// postponed while another tab was visible (flushed on tab switch).
+    pub pending_area: Option<PaneRect>,
 }
 
 impl Tab {
@@ -642,6 +645,29 @@ impl Tab {
             root: PaneNode::Leaf(pane),
             active: 0,
             zoomed: false,
+            pending_area: None,
+        }
+    }
+
+    /// Resize every pane in this tab to fit `area` (honouring zoom and divider
+    /// `pane_inset`) and clear any deferred `pending_area`.
+    pub fn resize_to(&mut self, cell_width: usize, cell_height: usize, area: PaneRect, pane_inset: usize) {
+        self.pending_area = None;
+        let mut layouts: Vec<(usize, PaneRect)> = {
+            let mut l: Vec<(usize, PaneRect, bool)> = self.tree_layouts(area).into_iter().map(|(i, r)| (i, r, false)).collect();
+            inset_at_dividers(&mut l, area, pane_inset);
+            l.into_iter().map(|(i, r, _)| (i, r)).collect()
+        };
+        if self.is_zoomed() {
+            let active = self.active;
+            if let Some(l) = layouts.iter_mut().find(|(i, _)| *i == active) {
+                l.1 = area;
+            }
+        }
+        for (pane, (_, rect)) in self.panes_mut().into_iter().zip(layouts) {
+            let cols = (rect.width / cell_width.max(1)).clamp(1, crate::terminal::MAX_COLS);
+            let rows = (rect.height / cell_height.max(1)).clamp(1, crate::terminal::MAX_ROWS);
+            pane.resize(cols, rows);
         }
     }
 

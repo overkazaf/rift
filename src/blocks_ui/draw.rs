@@ -274,32 +274,4 @@ pub fn draw(
             render_text(buffer, w, &mut renderer.font, b.label, b.x0 + cw, tb.y, col);
         }
     }
-
-    // Toast, bottom-centre of the active pane.
-    if let Some(msg) = ui.active_toast().map(str::to_owned) {
-        let rect = layouts.iter().find(|(_, _, a)| *a).map(|(_, r, _)| *r).unwrap_or(content_area);
-        draw_toast(renderer, buffer, w, h, rect, &msg, accent);
-    }
-}
-
-fn draw_toast(renderer: &mut Renderer, buffer: &mut [u32], w: usize, h: usize, rect: PaneRect, msg: &str, accent: Rgb) {
-    let cw = renderer.cell_width();
-    let ch = renderer.cell_height();
-    let text_w = msg.chars().count() * cw;
-    let pw = text_w + 2 * cw;
-    let ph = ch + 8;
-    let x = rect.x + rect.width.saturating_sub(pw) / 2;
-    let y = (rect.y + rect.height).saturating_sub(ph + ch * 2);
-    if y + ph > h || x + pw > w {
-        return;
-    }
-    let bg = lighten(renderer.theme.bg, 30);
-    fill(buffer, w, x, x + pw, y, y + ph, pack_rgb(bg));
-    let bpx = pack_rgb(dim(accent, 0.8));
-    fill(buffer, w, x, x + pw, y, y + 1, bpx);
-    fill(buffer, w, x, x + pw, y + ph - 1, y + ph, bpx);
-    fill(buffer, w, x, x + 1, y, y + ph, bpx);
-    fill(buffer, w, x + pw - 1, x + pw, y, y + ph, bpx);
-    let fg = renderer.theme.fg;
-    render_text(buffer, w, &mut renderer.font, msg, x + cw, y + 4, fg);
 }

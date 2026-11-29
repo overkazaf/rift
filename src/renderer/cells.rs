@@ -67,14 +67,28 @@ impl Cd {
     }
 }
 
+/// Reusable per-row scratch buffers hoisted onto [`Renderer`] so dirty rows
+/// perform zero heap allocations during steady-state scrolling/typing.
+#[derive(Default)]
+pub(super) struct RowScratch {
+    pub cds: Vec<Cd>,
+    pub covered: Vec<bool>,
+    pub shaped: Vec<(usize, ShapeFace, Arc<ShapedRun>)>,
+    pub brk: Vec<bool>,
+    pub text: Vec<char>,
+    pub url_ranges: Vec<(usize, usize)>,
+    #[cfg(feature = "gpu")]
+    pub cursor_quads: Vec<super::gpu_text::Inst>,
+}
+
 type RunKey = (u8, Rgb, Rgb, bool, u64, Rgb, bool);
 
 impl Renderer {
-    /// Resolve every cell of a row. Cells under a Kitty image are skipped;
-    /// with `blit` (UI-layer buffer + its height) their image slice is drawn
-    /// into the buffer as well.
+    /// Resolve every cell of a row into `cds` (reusing its allocation). Cells
+    /// under a Kitty image are skipped; with `blit` (UI-layer buffer + its
+    /// height) their image slice is drawn into the buffer as well.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn resolve_row_cells(
+    pub(super) fn resolve_row_cells_into(
         &mut self,
         terminal: &Terminal,
         row: usize,
@@ -85,7 +99,8 @@ impl Renderer {
         images_visible: bool,
         url_ranges: &[(usize, usize)],
         mut blit: Option<(&mut [u32], usize)>,
-    ) -> Vec<Cd> {
+        cds: &mut Vec<Cd>,
+    ) {
         let (cw, ch) = (self.font.cell_width, self.font.cell_height);
         let y0 = rect.y + row * ch;
         let theme_bg = self.theme.bg;
@@ -94,7 +109,8 @@ impl Renderer {
         let accent = self.theme.cursor;
         let sel_span = self.sel_span(row);
         let sel_bg = self.sel_bg;
-        let mut cds: Vec<Cd> = Vec::with_capacity(cells.len());
+        cds.clear();
+        cds.reserve(cells.len());
         for (col, cell) in cells.iter().enumerate() {
             let x0 = rect.x + col * cw;
             let mut cd = Cd::skipped(x0);
@@ -165,19 +181,21 @@ impl Renderer {
             };
             cds.push(cd);
         }
-
-        cds
     }
 
-    /// Group eligible cells into runs and shape them. Fills `covered` for
-    /// cells drawn by a shaped glyph and `shaped` with `(first col, face, run)`.
-    pub(super) fn find_ligatures(
+    /// Group eligible cells into runs and shape them, reusing scratch vectors.
+    /// Fills `covered` for cells drawn by a shaped glyph and `shaped` with
+    /// `(first col, face, run)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn find_ligatures_into(
         &mut self,
         cells: &[Cell],
         cds: &[Cd],
         row: usize,
         covered: &mut [bool],
         shaped: &mut Vec<(usize, ShapeFace, Arc<ShapedRun>)>,
+        brk: &mut Vec<bool>,
+        text: &mut Vec<char>,
     ) {
         // Fonts without ligature features (Menlo, DejaVu Sans Mono, ...) never change shape.
         match self.font.shaping_face(0) {
@@ -185,7 +203,8 @@ impl Renderer {
             _ => return,
         }
         let mut faces: [Option<Option<ShapeFace>>; 4] = [None; 4];
-        let mut brk = vec![false; cds.len() + 1];
+        brk.clear();
+        brk.resize(cds.len() + 1, false);
         if self.cur_pane == self.hl_pane {
             if let Some(rects) = self.hl_rows.get(&row) {
                 for r in rects {
@@ -217,7 +236,6 @@ impl Renderer {
             (cd.style, cd.text, cd.bg, cd.fill, cd.deco.bits(), cd.ul, cd.url)
         };
         let mut col = 0;
-        let mut text: Vec<char> = Vec::new();
         while col < cds.len() {
             let Some(face) = eligible(&mut self.font, &mut faces, col) else {
                 col += 1;
@@ -239,7 +257,7 @@ impl Renderer {
             if text.len() < 2 {
                 continue;
             }
-            if let Some(run) = self.shaper.shape(&face, size, cw, &text) {
+            if let Some(run) = self.shaper.shape(&face, size, cw, text) {
                 for (i, c) in run.covered.iter().enumerate() {
                     if *c {
                         covered[start + i] = true;

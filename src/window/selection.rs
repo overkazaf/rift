@@ -400,59 +400,160 @@ pub fn line_at(term: &crate::terminal::Terminal, row: usize) -> (Pos, Pos) {
     ((first, 0), (last, term.cols.saturating_sub(1)))
 }
 
+#[cfg(target_os = "macos")]
+#[allow(deprecated, unexpected_cfgs)]
+fn macos_copy_native(text: &str) -> bool {
+    use cocoa::base::{id, nil};
+    use cocoa::foundation::{NSAutoreleasePool, NSString};
+    use objc::{class, msg_send, sel, sel_impl};
+    unsafe {
+        let pool = NSAutoreleasePool::new(nil);
+        let pb: id = msg_send![class!(NSPasteboard), generalPasteboard];
+        if pb.is_null() {
+            let _: () = msg_send![pool, drain];
+            return false;
+        }
+        let _: i64 = msg_send![pb, clearContents];
+        let ns_str: id = NSString::alloc(nil).init_str(text);
+        let pb_type: id = NSString::alloc(nil).init_str("public.utf8-plain-text");
+        let ok: bool = msg_send![pb, setString: ns_str forType: pb_type];
+        let _: () = msg_send![ns_str, release];
+        let _: () = msg_send![pb_type, release];
+        let _: () = msg_send![pool, drain];
+        ok
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(deprecated, unexpected_cfgs)]
+fn macos_paste_native() -> Option<String> {
+    use cocoa::base::{id, nil};
+    use cocoa::foundation::{NSAutoreleasePool, NSString};
+    use objc::{class, msg_send, sel, sel_impl};
+    unsafe {
+        let pool = NSAutoreleasePool::new(nil);
+        let pb: id = msg_send![class!(NSPasteboard), generalPasteboard];
+        let result = if pb.is_null() {
+            None
+        } else {
+            let pb_type: id = NSString::alloc(nil).init_str("public.utf8-plain-text");
+            let ns_str: id = msg_send![pb, stringForType: pb_type];
+            let _: () = msg_send![pb_type, release];
+            if ns_str.is_null() {
+                None
+            } else {
+                let cstr: *const std::os::raw::c_char = msg_send![ns_str, UTF8String];
+                if cstr.is_null() {
+                    None
+                } else {
+                    Some(std::ffi::CStr::from_ptr(cstr).to_string_lossy().into_owned())
+                }
+            }
+        };
+        let _: () = msg_send![pool, drain];
+        result
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn pipe_to_cmd(program: &str, args: &[&str], text: &str) -> bool {
+    use std::io::Write;
+    let Ok(mut child) = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(text.as_bytes());
+    }
+    child.wait().map_or(false, |s| s.success())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn read_from_cmd(program: &str, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new(program).args(args).output().ok()?;
+    if output.status.success() {
+        Some(String::from_utf8_lossy(&output.stdout).to_string())
+    } else {
+        None
+    }
+}
+
 pub fn copy_to_clipboard(text: &str) {
     if text.is_empty() {
         return;
     }
     #[cfg(target_os = "macos")]
     {
-        use std::io::Write;
-        if let Ok(mut child) = std::process::Command::new("pbcopy")
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-        {
-            if let Some(ref mut stdin) = child.stdin {
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            let _ = child.wait();
+        if !macos_copy_native(text) {
+            let _ = pipe_to_cmd("pbcopy", &[], text);
         }
     }
     #[cfg(target_os = "linux")]
     {
-        use std::io::Write;
-        if let Ok(mut child) = std::process::Command::new("xclip")
-            .args(["-selection", "clipboard"])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-        {
-            if let Some(ref mut stdin) = child.stdin {
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            let _ = child.wait();
+        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        let ok = (wayland && pipe_to_cmd("wl-copy", &[], text))
+            || pipe_to_cmd("xclip", &["-selection", "clipboard"], text)
+            || pipe_to_cmd("xsel", &["--clipboard", "--input"], text)
+            || (!wayland && pipe_to_cmd("wl-copy", &[], text));
+        if !ok {
+            log::warn!("Clipboard copy failed (tried wl-copy / xclip / xsel)");
         }
     }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = pipe_to_cmd("clip", &[], text);
+    }
     log::info!("Copied {} bytes to clipboard", text.len());
+}
+
+/// Copy `text` to the system clipboard and return its character count (0 if
+/// empty), avoiding double selection extraction when callers show a toast.
+#[allow(dead_code)]
+pub fn copy_and_count(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    copy_to_clipboard(text);
+    text.chars().count()
 }
 
 pub fn paste_from_clipboard() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
-        let output = std::process::Command::new("pbpaste").output().ok()?;
-        if output.status.success() {
-            return Some(String::from_utf8_lossy(&output.stdout).to_string());
-        }
+        return macos_paste_native().or_else(|| read_from_cmd("pbpaste", &[]));
     }
     #[cfg(target_os = "linux")]
     {
-        let output = std::process::Command::new("xclip")
-            .args(["-selection", "clipboard", "-o"])
-            .output()
-            .ok()?;
-        if output.status.success() {
-            return Some(String::from_utf8_lossy(&output.stdout).to_string());
+        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        if wayland {
+            if let Some(s) = read_from_cmd("wl-paste", &["--no-newline"]) {
+                return Some(s);
+            }
         }
+        if let Some(s) = read_from_cmd("xclip", &["-selection", "clipboard", "-o"]) {
+            return Some(s);
+        }
+        if let Some(s) = read_from_cmd("xsel", &["--clipboard", "--output"]) {
+            return Some(s);
+        }
+        if !wayland {
+            return read_from_cmd("wl-paste", &["--no-newline"]);
+        }
+        None
     }
-    None
+    #[cfg(target_os = "windows")]
+    {
+        return read_from_cmd("powershell", &["-NoProfile", "-Command", "Get-Clipboard -Raw"]);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        None
+    }
 }
 
 /// Make text safe to write into a PTY as user input.

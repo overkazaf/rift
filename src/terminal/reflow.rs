@@ -152,6 +152,8 @@ impl Terminal {
             self.tab_stops[i] = i % 8 == 0;
         }
         self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
+        self.grid.mark_all_dirty();
+        self.invalidate_scroll_shift();
     }
 
     /// kitty / Ghostty "clear prompt on resize": at a shell prompt (OSC 133
@@ -193,10 +195,16 @@ impl Terminal {
     }
 
     fn push_scrollback(&mut self, mut row: Vec<Cell>) {
-        super::grid::trim_row(&mut row);
+        let len = super::grid::trimmed_len(&row);
+        row.truncate(len);
+        if row.capacity() > len.max(16) * 2 {
+            row.shrink_to_fit();
+        }
         self.scrollback.push_back(row);
         if self.scrollback.len() > self.max_scrollback {
-            self.scrollback.pop_front();
+            if let Some(old) = self.scrollback.pop_front() {
+                self.recycle_row(old);
+            }
             self.blocks.shift_lines(1);
         }
     }
@@ -275,6 +283,8 @@ impl Terminal {
         let mut out: Vec<Vec<Cell>> = Vec::with_capacity(all.len());
         let mut remap: Vec<usize> = Vec::with_capacity(all.len());
         let mut cur_out = (0usize, 0usize);
+        // Reused scratch buffer across all logical lines (avoids 10k+ allocs/resize).
+        let mut units: Vec<(Cell, usize)> = Vec::with_capacity(old_cols.max(new_cols));
         let mut i = 0;
         while i < all.len() {
             if i >= tail {
@@ -297,7 +307,27 @@ impl Terminal {
                 end += 1;
             }
             let has_cursor = cursor_abs >= start && cursor_abs <= end;
-            let mut units: Vec<(Cell, usize)> = Vec::new();
+            // Fast path: single non-wrapped row without cursor whose content
+            // already fits in `new_cols` — reuse its buffer in place with zero
+            // intermediate `units` / `wrap_units` allocation.
+            if start == end && !has_cursor {
+                let take = all[start]
+                    .iter()
+                    .rposition(|c| !cell_is_blank(c))
+                    .map_or(0, |p| p + 1);
+                if take <= new_cols && !all[start][..take].iter().any(|c| c.is_spacer()) {
+                    let mut row = std::mem::take(&mut all[start]);
+                    row.truncate(take);
+                    if let Some(l) = row.last_mut() {
+                        l.set_wrap(false);
+                    }
+                    remap.push(out.len());
+                    out.push(row);
+                    i = end + 1;
+                    continue;
+                }
+            }
+            units.clear();
             let mut cursor_unit = 0usize;
             for r in start..=end {
                 let row = &all[r];
@@ -349,6 +379,11 @@ impl Terminal {
         let grid_start = total.saturating_sub(new_rows).min(cr);
         let mut grid: Vec<Vec<Cell>> = out.split_off(grid_start);
         grid.truncate(new_rows);
+        // Grid rows must always be padded to exact `new_cols` (fast-path rows
+        // above were kept trimmed).
+        for r in grid.iter_mut() {
+            r.resize(new_cols, Cell::default());
+        }
         while grid.len() < new_rows {
             grid.push(blank_row(new_cols));
         }
@@ -356,9 +391,21 @@ impl Terminal {
         let mut sb: std::collections::VecDeque<Vec<Cell>> = out.into();
         if sb.len() > self.max_scrollback {
             dropped = sb.len() - self.max_scrollback;
-            sb.drain(..dropped);
+            for _ in 0..dropped {
+                if let Some(old) = sb.pop_front() {
+                    self.recycle_row(old);
+                }
+            }
         }
-        sb.iter_mut().for_each(super::grid::trim_row);
+        for r in sb.iter_mut() {
+            let len = super::grid::trimmed_len(r);
+            r.truncate(len);
+            // Avoid calling `shrink_to_fit` (realloc) on every row; only shrink
+            // rows with substantial wasted capacity.
+            if r.capacity() > len.max(16) * 2 {
+                r.shrink_to_fit();
+            }
+        }
         self.scrollback = sb;
 
         let map_line = move |l: usize| -> usize {

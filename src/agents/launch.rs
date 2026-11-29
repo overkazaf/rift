@@ -10,12 +10,58 @@ use super::AgentKind;
 
 // ───────────────────────────── installed CLIs ─────────────────────────────
 
+/// Newest `~/.nvm/versions/node/*/bin` directory, if nvm is installed.
+fn newest_nvm_bin(home: &Path) -> Option<PathBuf> {
+    let versions_dir = home.join(".nvm/versions/node");
+    let entries = std::fs::read_dir(versions_dir).ok()?;
+    let mut bins: Vec<(Vec<u32>, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        let ver: Vec<u32> = s
+            .trim_start_matches('v')
+            .split('.')
+            .filter_map(|p| p.parse::<u32>().ok())
+            .collect();
+        let bin = entry.path().join("bin");
+        if bin.is_dir() {
+            bins.push((ver, bin));
+        }
+    }
+    bins.sort_by(|a, b| a.0.cmp(&b.0));
+    bins.pop().map(|(_, p)| p)
+}
+
 /// Directories GUI-launched apps often miss on `PATH`.
 fn extra_dirs() -> Vec<PathBuf> {
-    let mut v: Vec<PathBuf> = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/opt/local/bin"].iter().map(PathBuf::from).collect();
+    let mut v: Vec<PathBuf> = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/opt/local/bin"]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
     if let Some(h) = dirs::home_dir() {
-        for d in [".local/bin", ".claude/local", ".bun/bin", ".npm-global/bin", ".cargo/bin", ".volta/bin", ".opencode/bin", ".cursor/bin", "go/bin"] {
+        for d in [
+            ".local/bin",
+            ".bun/bin",
+            ".npm-global/bin",
+            ".cargo/bin",
+            ".volta/bin",
+            ".fnm/aliases/default/bin",
+            ".mise/shims",
+            ".asdf/shims",
+            "go/bin",
+        ] {
             v.push(h.join(d));
+        }
+        if let Some(nvm) = newest_nvm_bin(&h) {
+            v.push(nvm);
+        }
+        for &(_, sp) in super::spec::BUILTINS {
+            for rel in sp.extra_bin_dirs {
+                let p = h.join(rel);
+                if !v.contains(&p) {
+                    v.push(p);
+                }
+            }
         }
     }
     v
@@ -36,21 +82,49 @@ pub fn find_in_dirs(bin: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     dirs.iter().map(|d| d.join(bin)).find(|p| is_executable(p))
 }
 
-/// Search `$PATH`, then the usual install locations.
+/// Search `$PATH`, then the usual install locations (or check directly if `bin` contains `/`).
 pub fn find_binary(bin: &str) -> Option<PathBuf> {
+    if bin.contains('/') {
+        let p = if let Some(rest) = bin.strip_prefix("~/") {
+            dirs::home_dir().map(|h| h.join(rest)).unwrap_or_else(|| PathBuf::from(bin))
+        } else {
+            PathBuf::from(bin)
+        };
+        return is_executable(&p).then_some(p);
+    }
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
     dirs.extend(extra_dirs());
     find_in_dirs(bin, &dirs)
 }
 
-/// Agent CLIs found on this machine, in `AgentKind::ALL` order.
+/// Agent CLIs found on this machine, in `AgentKind::all()` order.
 pub fn installed_agents() -> Vec<AgentKind> {
-    AgentKind::ALL.into_iter().filter(|k| find_binary(k.binary()).is_some()).collect()
+    AgentKind::all().into_iter().filter(|k| find_binary(k.binary()).is_some()).collect()
+}
+
+/// Quote a single shell word only when it contains characters that need quoting.
+fn quote_arg(arg: &str) -> String {
+    if !arg.is_empty() && arg.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '=' | '@' | '+' | '~')) {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
 }
 
 /// The command typed into the new shell.
 pub fn launch_command(kind: AgentKind) -> String {
-    kind.binary().to_string()
+    let bin = quote_arg(kind.binary());
+    let args = kind.launch_args();
+    if args.is_empty() {
+        bin
+    } else {
+        let mut out = bin;
+        for a in args {
+            out.push(' ');
+            out.push_str(&quote_arg(a));
+        }
+        out
+    }
 }
 
 /// Tab title for a launched agent: "claude · agent/claude-1".
@@ -394,5 +468,17 @@ mod tests {
         assert_eq!(info.name, "proj");
         assert_eq!(info.branch.as_deref(), Some("agent/claude-1"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn newest_nvm_bin_picks_highest_semver() {
+        let home = std::env::temp_dir().join(format!("rift-nvm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        for v in ["v18.19.0", "v20.11.1", "v22.4.0"] {
+            std::fs::create_dir_all(home.join(".nvm/versions/node").join(v).join("bin")).unwrap();
+        }
+        let picked = newest_nvm_bin(&home).expect("nvm bin");
+        assert!(picked.ends_with("v22.4.0/bin"), "got {}", picked.display());
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

@@ -100,14 +100,40 @@ pub fn detect_urls(line: &str) -> Vec<(usize, usize, String)> {
     results
 }
 
-/// Open a URL using the system browser.
+/// Validate that `url` uses an explicit `http://` or `https://` scheme,
+/// has a non-empty host, and contains no control characters or shell-breaking
+/// whitespace. Prevents `open`/`xdg-open`/`cmd /C start` from launching local
+/// files, applications, or unexpected URI handlers.
+pub fn is_safe_open_url(url: &str) -> bool {
+    let u = url.trim();
+    if u.is_empty() || u.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let rest = if let Some(r) = u.get(..8).filter(|p| p.eq_ignore_ascii_case("https://")).map(|_| &u[8..]) {
+        r
+    } else if let Some(r) = u.get(..7).filter(|p| p.eq_ignore_ascii_case("http://")).map(|_| &u[7..]) {
+        r
+    } else {
+        return false;
+    };
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host = &rest[..host_end];
+    !host.is_empty() && !host.starts_with('-')
+}
+
+/// Open a URL using the system browser (strictly `http://` or `https://`).
 pub fn open_url(url: &str) {
+    let url = url.trim();
+    if !is_safe_open_url(url) {
+        log::warn!("Refusing to open non-http(s) URL: {:?}", url);
+        return;
+    }
     log::info!("Opening URL: {}", url);
     // Reaped on a detached thread: one zombie per clicked URL would otherwise
     // linger until exit.
     #[cfg(target_os = "macos")]
     {
-        let _ = crate::platform::spawn::spawn_reaped(std::process::Command::new("open").arg(url));
+        let _ = crate::platform::spawn::spawn_reaped(std::process::Command::new("open").arg("--").arg(url));
     }
     #[cfg(target_os = "linux")]
     {
@@ -115,7 +141,12 @@ pub fn open_url(url: &str) {
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = crate::platform::spawn::spawn_reaped(std::process::Command::new("cmd").args(["/C", "start", url]));
+        // Reject Windows cmd metacharacters if ever compiled on Windows.
+        if url.chars().any(|c| matches!(c, '&' | '|' | '^' | '<' | '>' | '"' | '%')) {
+            log::warn!("Refusing to open URL with unsafe cmd characters on Windows");
+            return;
+        }
+        let _ = crate::platform::spawn::spawn_reaped(std::process::Command::new("cmd").args(["/C", "start", "", url]));
     }
 }
 
@@ -127,4 +158,26 @@ pub fn url_at_col(line: &str, col: usize) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_http_and_https_urls_only() {
+        assert!(is_safe_open_url("https://example.com/path?a=1&b=2#frag"));
+        assert!(is_safe_open_url("http://localhost:8080/test"));
+        assert!(is_safe_open_url("HTTPS://DOCS.RS/crate"));
+
+        assert!(!is_safe_open_url(""));
+        assert!(!is_safe_open_url("https://"));
+        assert!(!is_safe_open_url("file:///etc/passwd"));
+        assert!(!is_safe_open_url("javascript:alert(1)"));
+        assert!(!is_safe_open_url("ssh://host"));
+        assert!(!is_safe_open_url("/Applications/Calculator.app"));
+        assert!(!is_safe_open_url("https://example.com\nwhoami"));
+        assert!(!is_safe_open_url("https://example.com/a b"));
+        assert!(!is_safe_open_url("http://-a/foo"));
+    }
 }

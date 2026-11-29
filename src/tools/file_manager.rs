@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub struct FileManager {
     pub visible: bool,
@@ -14,18 +14,47 @@ struct FileEntry {
     size: u64,
 }
 
+impl Default for FileManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl FileManager {
     pub fn new() -> Self {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-        let mut fm = Self {
+        Self {
             visible: false,
             entries: Vec::new(),
             selected: 0,
             cwd,
             scroll: 0,
-        };
-        fm.refresh();
-        fm
+        }
+    }
+
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    /// Update the directory shown by the file manager (typically the active
+    /// pane's CWD). Ignores paths that are not existing directories.
+    pub fn set_cwd(&mut self, cwd: Option<PathBuf>) {
+        if let Some(dir) = cwd.filter(|p| p.is_dir()) {
+            self.cwd = dir;
+            if self.visible {
+                self.refresh();
+            }
+        }
+    }
+
+    /// Open the file manager rooted at `cwd` (falling back to the current CWD
+    /// if `cwd` is not a valid directory).
+    pub fn open_in_dir(&mut self, cwd: PathBuf) {
+        if cwd.is_dir() {
+            self.cwd = cwd;
+        }
+        self.visible = true;
+        self.refresh();
     }
 
     pub fn toggle(&mut self) {
@@ -194,5 +223,44 @@ fn format_size(bytes: u64) -> String {
         format!("{:.1}M", bytes as f64 / (1024.0 * 1024.0))
     } else {
         format!("{:.1}G", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_in_dir_lists_dirs_before_files_and_opens_file() {
+        let dir = std::env::temp_dir().join(format!("rift-fm-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("alpha.txt"), b"hi").unwrap();
+        std::fs::write(dir.join(".hidden"), b"x").unwrap();
+
+        let mut fm = FileManager::new();
+        assert!(!fm.visible);
+        assert!(fm.entries.is_empty(), "new() should not scan disk eagerly");
+
+        fm.open_in_dir(dir.clone());
+        assert!(fm.visible);
+        assert_eq!(fm.cwd(), dir.as_path());
+        let names: Vec<&str> = fm.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["..", "sub", "alpha.txt"]);
+
+        // Navigate down twice to alpha.txt and open it.
+        fm.handle_key(FileManagerKey::Down);
+        fm.handle_key(FileManagerKey::Down);
+        let act = fm.handle_key(FileManagerKey::Enter);
+        match act {
+            Some(FileManagerAction::OpenFile(p)) => assert!(p.ends_with("alpha.txt")),
+            None => panic!("expected OpenFile"),
+        }
+
+        // Non-existent dir is ignored by set_cwd.
+        fm.set_cwd(Some(dir.join("does-not-exist")));
+        assert_eq!(fm.cwd(), dir.as_path());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

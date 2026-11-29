@@ -1,10 +1,18 @@
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use crate::tools::bg_cmd::{run_spec_cancel, BgTask, CmdSpec};
+
+const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct GitPanel {
     pub visible: bool,
     info: Option<GitInfo>,
     active_section: usize,
     scroll: usize,
+    cwd: Option<PathBuf>,
+    task: BgTask<Option<GitInfo>>,
 }
 
 struct GitInfo {
@@ -15,11 +23,13 @@ struct GitInfo {
     is_dirty: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct FileStatus {
     state: char,
     path: String,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct CommitInfo {
     hash: String,
     message: String,
@@ -35,6 +45,12 @@ pub enum GitPanelKey {
     Char(char),
 }
 
+impl Default for GitPanel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl GitPanel {
     pub fn new() -> Self {
         Self {
@@ -42,23 +58,54 @@ impl GitPanel {
             info: None,
             active_section: 0,
             scroll: 0,
+            cwd: None,
+            task: BgTask::new(),
         }
+    }
+
+    /// Set the working directory (typically the active pane's CWD) used when
+    /// running `git` commands.
+    pub fn set_cwd(&mut self, cwd: Option<PathBuf>) {
+        self.cwd = cwd;
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.task.is_loading()
     }
 
     pub fn toggle(&mut self) {
         self.visible = !self.visible;
         if self.visible {
             self.refresh();
+        } else {
+            self.task.cancel();
         }
     }
 
+    /// Kick off an asynchronous refresh of git status/log/branches. Never
+    /// blocks the UI thread; call [`poll_async`] to adopt finished results.
     pub fn refresh(&mut self) {
-        self.info = GitInfo::collect();
+        let cwd = self.cwd.clone();
+        self.task.spawn("git-panel", true, move |cancel| {
+            GitInfo::collect_in(cwd.as_deref(), cancel)
+        });
+    }
+
+    /// Adopt completed background results. Returns `true` when state changed.
+    pub fn poll_async(&mut self) -> bool {
+        let Some(info) = self.task.poll() else {
+            return false;
+        };
+        self.info = info;
+        true
     }
 
     pub fn handle_key(&mut self, key: GitPanelKey) {
         match key {
-            GitPanelKey::Escape => self.visible = false,
+            GitPanelKey::Escape => {
+                self.visible = false;
+                self.task.cancel();
+            }
             GitPanelKey::Tab => {
                 self.active_section = (self.active_section + 1) % 3;
                 self.scroll = 0;
@@ -82,7 +129,7 @@ impl GitPanel {
         font: &mut crate::renderer::font::FontManager,
         theme: &crate::config::Theme,
     ) {
-        use crate::ui::kit::{Column, Ctx, ListItem, PanelSpec, Tokens, Tone, TableRow, Width};
+        use crate::ui::kit::{Column, Ctx, ListItem, PanelSpec, TableRow, Tokens, Tone, Width};
         if !self.visible {
             return;
         }
@@ -91,14 +138,29 @@ impl GitPanel {
         cx.backdrop(tk.backdrop);
         let Some(ref info) = self.info else {
             let rect = cx.centered_cols(48, cx.title_h() + cx.footer_h() + 2 * tk.sp.md + 4 * tk.row_h);
-            let body = cx.panel(rect, &PanelSpec::new("Git").sub("not available").hints(&[("r", "refresh")]));
-            cx.empty_state(body, "Not a git repository", "Run from inside a repo, then press r");
+            if self.is_loading() {
+                let spec = PanelSpec::new("Git")
+                    .sub("loading...")
+                    .badge("refreshing", Tone::Accent)
+                    .hints(&[("Esc", "close")]);
+                let body = cx.panel(rect, &spec);
+                cx.empty_state(body, "Loading git status...", "Inspecting repository in background");
+            } else {
+                let body = cx.panel(rect, &PanelSpec::new("Git").sub("not available").hints(&[("r", "refresh")]));
+                cx.empty_state(body, "Not a git repository", "Run from inside a repo, then press r");
+            }
             return;
         };
 
         let rect = cx.centered_cols(64, height * 3 / 4);
         let title_sub = format!("on {}", info.branch);
-        let (badge, tone) = if info.is_dirty { ("dirty", Tone::Warning) } else { ("clean", Tone::Success) };
+        let (badge, tone) = if self.is_loading() {
+            ("refreshing", Tone::Accent)
+        } else if info.is_dirty {
+            ("dirty", Tone::Warning)
+        } else {
+            ("clean", Tone::Success)
+        };
         let spec = PanelSpec::new("Git")
             .sub(&title_sub)
             .badge(badge, tone)
@@ -169,46 +231,21 @@ impl GitPanel {
 }
 
 impl GitInfo {
-    fn collect() -> Option<Self> {
-        let branch = run_git(&["branch", "--show-current"])?;
+    fn collect_in(cwd: Option<&Path>, cancel: &AtomicBool) -> Option<Self> {
+        let mut branch = run_git(cwd, &["branch", "--show-current"], cancel)?;
+        if branch.is_empty() {
+            branch = run_git(cwd, &["rev-parse", "--short", "HEAD"], cancel)
+                .unwrap_or_else(|| "HEAD".into());
+        }
 
-        let status_raw = run_git(&["status", "--porcelain"]).unwrap_or_default();
-        let status: Vec<FileStatus> = status_raw
-            .lines()
-            .filter(|l| l.len() >= 3)
-            .map(|l| {
-                let first = l.chars().next().unwrap_or(' ');
-                let second = l.chars().nth(1).unwrap_or(' ');
-                let state = if second != ' ' { second } else { first };
-                FileStatus {
-                    state,
-                    path: l[3..].to_string(),
-                }
-            })
-            .collect();
+        let status_raw = run_git(cwd, &["status", "--porcelain"], cancel).unwrap_or_default();
+        let status = parse_status(&status_raw);
 
-        let log_raw = run_git(&["log", "--oneline", "--graph", "-30"]).unwrap_or_default();
-        let log: Vec<CommitInfo> = log_raw
-            .lines()
-            .map(|l| {
-                let graph_end = l.find(|c: char| c.is_alphanumeric()).unwrap_or(l.len());
-                let graph = l[..graph_end].to_string();
-                let rest = &l[graph_end..];
-                let parts: Vec<&str> = rest.splitn(2, ' ').collect();
-                CommitInfo {
-                    hash: parts.first().unwrap_or(&"").to_string(),
-                    message: parts.get(1).unwrap_or(&"").to_string(),
-                    graph,
-                }
-            })
-            .collect();
+        let log_raw = run_git(cwd, &["log", "--oneline", "--graph", "-30"], cancel).unwrap_or_default();
+        let log = parse_log(&log_raw);
 
-        let branches_raw = run_git(&["branch"]).unwrap_or_default();
-        let branches: Vec<String> = branches_raw
-            .lines()
-            .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty())
-            .collect();
+        let branches_raw = run_git(cwd, &["branch"], cancel).unwrap_or_default();
+        let branches = parse_branches(&branches_raw);
 
         let is_dirty = !status.is_empty();
         Some(GitInfo {
@@ -221,22 +258,87 @@ impl GitInfo {
     }
 }
 
-fn run_git(args: &[&str]) -> Option<String> {
-    let output = Command::new("git").args(args).output().ok()?;
-    if output.status.success() {
-        Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+fn parse_status(raw: &str) -> Vec<FileStatus> {
+    raw.lines()
+        .filter(|l| l.len() >= 3)
+        .map(|l| {
+            let mut chars = l.chars();
+            let first = chars.next().unwrap_or(' ');
+            let second = chars.next().unwrap_or(' ');
+            let state = if second != ' ' { second } else { first };
+            let path = l.get(3..).unwrap_or("").to_string();
+            FileStatus { state, path }
+        })
+        .collect()
+}
+
+fn parse_log(raw: &str) -> Vec<CommitInfo> {
+    raw.lines()
+        .map(|l| {
+            let graph_end = l.find(|c: char| c.is_alphanumeric()).unwrap_or(l.len());
+            let graph = l[..graph_end].to_string();
+            let rest = &l[graph_end..];
+            let (hash, message) = rest.split_once(' ').unwrap_or((rest, ""));
+            CommitInfo {
+                hash: hash.to_string(),
+                message: message.to_string(),
+                graph,
+            }
+        })
+        .collect()
+}
+
+fn parse_branches(raw: &str) -> Vec<String> {
+    raw.lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+fn run_git(cwd: Option<&Path>, args: &[&str], cancel: &AtomicBool) -> Option<String> {
+    let mut spec = CmdSpec::new("git")
+        .arg("--no-optional-locks")
+        .args(args.iter().copied())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .timeout(GIT_TIMEOUT);
+    if let Some(dir) = cwd {
+        spec = spec.cwd(dir);
+    }
+    let out = run_spec_cancel(&spec, Some(cancel)).ok()?;
+    if out.success {
+        Some(out.stdout_str().trim().to_string())
     } else {
         None
     }
 }
 
 #[cfg(test)]
-mod qa_tests {
+mod tests {
     use super::*;
     use crate::ui::kit::gallery::qa::each_theme;
 
     #[test]
-    fn renders_all_sections_and_empty() {
+    fn parses_status_log_and_branches() {
+        let st = parse_status(" M src/main.rs\nA  new.rs\n?? notes.txt\n");
+        assert_eq!(st.len(), 3);
+        assert_eq!(st[0], FileStatus { state: 'M', path: "src/main.rs".into() });
+        assert_eq!(st[1], FileStatus { state: 'A', path: "new.rs".into() });
+        assert_eq!(st[2], FileStatus { state: '?', path: "notes.txt".into() });
+
+        let log = parse_log("* a1b2c3d feat: async git\n| * d4e5f60 fix: bug\n");
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].hash, "a1b2c3d");
+        assert_eq!(log[0].message, "feat: async git");
+        assert_eq!(log[0].graph, "* ");
+        assert_eq!(log[1].graph, "| * ");
+
+        let br = parse_branches("* main\n  feature/x\n\n");
+        assert_eq!(br, vec!["* main", "feature/x"]);
+    }
+
+    #[test]
+    fn renders_all_sections_empty_and_loading() {
         let info = || GitInfo {
             branch: "main".into(),
             status: vec![
@@ -249,10 +351,29 @@ mod qa_tests {
             is_dirty: true,
         };
         for section in 0..3 {
-            let g = GitPanel { visible: true, info: Some(info()), active_section: section, scroll: 0 };
+            let mut g = GitPanel::new();
+            g.visible = true;
+            g.info = Some(info());
+            g.active_section = section;
             each_theme(&format!("git{section}"), |b, w, h, f, t| g.render(b, w, h, f, t));
         }
-        let none = GitPanel { visible: true, info: None, active_section: 0, scroll: 0 };
+        let mut none = GitPanel::new();
+        none.visible = true;
         each_theme("git-none", |b, w, h, f, t| none.render(b, w, h, f, t));
+    }
+
+    #[test]
+    fn set_cwd_and_async_refresh_in_non_repo_completes_without_blocking() {
+        let dir = std::env::temp_dir();
+        let mut g = GitPanel::new();
+        g.set_cwd(Some(dir));
+        g.refresh();
+        assert!(g.is_loading());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !g.poll_async() {
+            assert!(std::time::Instant::now() < deadline, "git refresh did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!g.is_loading());
     }
 }

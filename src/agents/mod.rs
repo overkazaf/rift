@@ -78,6 +78,7 @@ pub mod autopilot;
 pub mod cli;
 pub mod console;
 pub mod control;
+pub mod custom;
 pub mod detect;
 pub mod dock;
 pub mod git;
@@ -89,12 +90,15 @@ pub mod policy;
 pub mod prompt;
 pub mod registry;
 pub mod runtime;
+pub mod spec;
 pub mod state;
 pub mod ui;
 
 use std::time::Instant;
 
+pub use custom::CustomAgentConfig;
 pub use registry::AgentRegistry;
+pub use spec::{supported_agents_summary, AgentSpec, DeliveryHint, ExitSequence};
 
 /// Which coding agent a session runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -102,92 +106,113 @@ pub enum AgentKind {
     ClaudeCode,
     Codex,
     Gemini,
+    Agy,
+    Pi,
     OpenCode,
     Aider,
     CursorAgent,
+    Goose,
+    Amp,
+    Droid,
+    Kiro,
+    Copilot,
+    QwenCode,
+    /// User-defined agent from `[agents.custom.<slug>]` in `config.toml`.
+    Custom(u16),
 }
 
 impl AgentKind {
-    pub const ALL: [AgentKind; 6] = [
+    /// Built-in agents. For built-ins plus configured custom agents, use [`AgentKind::all`].
+    pub const ALL: [AgentKind; 14] = [
         AgentKind::ClaudeCode,
         AgentKind::Codex,
         AgentKind::Gemini,
+        AgentKind::Agy,
+        AgentKind::Pi,
         AgentKind::OpenCode,
         AgentKind::Aider,
         AgentKind::CursorAgent,
+        AgentKind::Goose,
+        AgentKind::Amp,
+        AgentKind::Droid,
+        AgentKind::Kiro,
+        AgentKind::Copilot,
+        AgentKind::QwenCode,
     ];
+
+    /// Built-in agents followed by any active `[agents.custom.*]` agents.
+    pub fn all() -> Vec<AgentKind> {
+        let mut v = Self::ALL.to_vec();
+        v.extend(custom::active_kinds());
+        v
+    }
+
+    /// Canonical declarative specification for this agent (built-in or custom).
+    pub fn spec(self) -> &'static AgentSpec {
+        match self {
+            AgentKind::Custom(id) => custom::spec(id).unwrap_or(&spec::FALLBACK_SPEC),
+            k => spec::builtin_spec(k).unwrap_or(&spec::FALLBACK_SPEC),
+        }
+    }
 
     /// Product name, e.g. "Claude Code".
     pub fn name(self) -> &'static str {
-        match self {
-            AgentKind::ClaudeCode => "Claude Code",
-            AgentKind::Codex => "Codex",
-            AgentKind::Gemini => "Gemini CLI",
-            AgentKind::OpenCode => "opencode",
-            AgentKind::Aider => "Aider",
-            AgentKind::CursorAgent => "Cursor CLI",
-        }
+        self.spec().name
     }
 
     /// Short lowercase slug used in branch names, tab titles and `--agent`.
     pub fn slug(self) -> &'static str {
-        match self {
-            AgentKind::ClaudeCode => "claude",
-            AgentKind::Codex => "codex",
-            AgentKind::Gemini => "gemini",
-            AgentKind::OpenCode => "opencode",
-            AgentKind::Aider => "aider",
-            AgentKind::CursorAgent => "cursor",
-        }
+        self.spec().slug
     }
 
     /// Executable launched by "New Agent".
     pub fn binary(self) -> &'static str {
-        match self {
-            AgentKind::ClaudeCode => "claude",
-            AgentKind::Codex => "codex",
-            AgentKind::Gemini => "gemini",
-            AgentKind::OpenCode => "opencode",
-            AgentKind::Aider => "aider",
-            AgentKind::CursorAgent => "cursor-agent",
-        }
+        self.spec().binary
+    }
+
+    /// Extra default arguments appended when launching this agent.
+    pub fn launch_args(self) -> &'static [&'static str] {
+        self.spec().default_args
     }
 
     /// One-letter glyph for the sidebar icon (ASCII: every font has it).
     pub fn glyph(self) -> char {
-        match self {
-            AgentKind::ClaudeCode => 'C',
-            AgentKind::Codex => 'X',
-            AgentKind::Gemini => 'G',
-            AgentKind::OpenCode => 'O',
-            AgentKind::Aider => 'A',
-            AgentKind::CursorAgent => 'U',
-        }
+        self.spec().glyph
     }
 
     /// Brand-ish colour of the icon chip.
     pub fn color(self) -> (u8, u8, u8) {
-        match self {
-            AgentKind::ClaudeCode => (217, 119, 87),
-            AgentKind::Codex => (16, 163, 127),
-            AgentKind::Gemini => (66, 133, 244),
-            AgentKind::OpenCode => (180, 180, 190),
-            AgentKind::Aider => (84, 190, 100),
-            AgentKind::CursorAgent => (130, 140, 255),
-        }
+        self.spec().color
     }
 
-    /// Parse a slug / name / binary (`claude`, `Claude Code`, `cursor-agent`, ...).
+    /// How workflows should pass initial prompts to this agent.
+    pub fn delivery(self) -> DeliveryHint {
+        self.spec().delivery
+    }
+
+    /// Keystroke sequence sent to quit this agent cleanly on Restart.
+    pub fn exit_seq(self) -> ExitSequence {
+        self.spec().exit_seq
+    }
+
+    /// Parse a slug / name / binary / alias (`claude`, `Claude Code`, `agy`, `pi`,
+    /// `cursor-agent`, or a configured custom agent).
     pub fn parse(s: &str) -> Option<AgentKind> {
         let s = s.trim().to_ascii_lowercase();
-        AgentKind::ALL.into_iter().find(|k| {
-            s == k.slug() || s == k.binary() || s == k.name().to_ascii_lowercase()
-        }).or(match s.as_str() {
-            "claude-code" | "claudecode" | "claude_code" => Some(AgentKind::ClaudeCode),
-            "gemini-cli" | "gemini_cli" => Some(AgentKind::Gemini),
-            "cursor-cli" | "cursor_agent" => Some(AgentKind::CursorAgent),
-            _ => None,
-        })
+        if s.is_empty() {
+            return None;
+        }
+        spec::BUILTINS
+            .iter()
+            .find(|(_, sp)| {
+                s == sp.slug
+                    || s == sp.binary
+                    || s == sp.name.to_ascii_lowercase()
+                    || sp.binaries.contains(&s.as_str())
+                    || sp.aliases.contains(&s.as_str())
+            })
+            .map(|(k, _)| *k)
+            .or_else(|| custom::parse(&s))
     }
 }
 
@@ -347,11 +372,21 @@ pub struct AgentsConfig {
     /// Width of the Mission Control dock in character cells (0 = default 34);
     /// saved when you drag the dock's edge.
     pub dock_cols: usize,
+    /// User-defined agents from `[agents.custom.<slug>]` sections.
+    pub custom: Vec<CustomAgentConfig>,
 }
 
 impl Default for AgentsConfig {
     fn default() -> Self {
-        Self { enabled: true, notify: true, sound: false, approval_patterns: Vec::new(), default_agent: String::new(), dock_cols: 0 }
+        Self {
+            enabled: true,
+            notify: true,
+            sound: false,
+            approval_patterns: Vec::new(),
+            default_agent: String::new(),
+            dock_cols: 0,
+            custom: Vec::new(),
+        }
     }
 }
 

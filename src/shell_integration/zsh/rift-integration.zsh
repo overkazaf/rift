@@ -15,7 +15,7 @@ typeset -g _rift_cmd_ran=0
 # Percent-encode $1 into $REPLY (RFC 3986 unreserved chars + '/').
 _rift_urlencode() {
   emulate -L zsh
-  local LC_ALL=C str=$1 out= c i
+  local LC_ALL=C str=$1 out= c h i
   if [[ $str != *[^A-Za-z0-9/._~-]* ]]; then
     REPLY=$str
     return
@@ -25,7 +25,8 @@ _rift_urlencode() {
     if [[ $c == [A-Za-z0-9/._~-] ]]; then
       out+=$c
     else
-      out+=$(printf '%%%02X' "'$c")
+      builtin printf -v h '%%%02X' "'$c"
+      out+=$h
     fi
   done
   REPLY=$out

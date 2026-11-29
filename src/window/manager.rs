@@ -18,6 +18,27 @@ pub enum TabEvent {
     Moved { from: usize, to: usize },
 }
 
+/// Cached theme colors reported to OSC 4/10/11/12 queries so `sync_theme_colors`
+/// can short-circuit in O(1) when unchanged and apply automatically to new panes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ReportedColors {
+    fg: (u8, u8, u8),
+    bg: (u8, u8, u8),
+    cursor: (u8, u8, u8),
+    palette: [(u8, u8, u8); 16],
+}
+
+impl ReportedColors {
+    fn from_theme(theme: &crate::config::Theme) -> Self {
+        Self { fg: theme.fg, bg: theme.bg, cursor: theme.cursor, palette: theme.palette }
+    }
+
+    fn apply_to(self, term: &mut crate::terminal::Terminal) {
+        term.set_reported_colors(self.fg, self.bg, self.cursor);
+        term.set_reported_palette(&self.palette);
+    }
+}
+
 pub struct WindowManager {
     /// Stable id of the window this manager belongs to (0 when headless).
     win: u64,
@@ -26,15 +47,20 @@ pub struct WindowManager {
     next_pane_id: usize,
     /// `None` for headless managers (screenshots): panes are inert.
     proxy: Option<EventLoopProxy<()>>,
-    /// Content area from the last `resize_all`; used for geometric decisions
+    /// Content area from the last `resize_to`; used for geometric decisions
     /// (e.g. which pane takes focus after a close).
     last_area: PaneRect,
+    /// Cell dimensions `(cw, ch)` from the last `resize_to`, used to flush
+    /// deferred inactive-tab resizes when switching tabs.
+    last_cell: (usize, usize),
     tab_events: Vec<TabEvent>,
     /// Rotating start index for fair round-robin output processing.
     rr_next: usize,
     backlog: bool,
     /// Scrollback capacity applied to every new pane (config `scrollback_lines`).
     scrollback_lines: usize,
+    /// Theme colors applied automatically to newly created panes.
+    reported_colors: Option<ReportedColors>,
     /// Extra gap (px) between pane text and a split divider; see
     /// [`crate::window::tab::inset_at_dividers`]. Dividers, border hit-tests
     /// and drags use the raw split geometry (`Tab::layouts`).
@@ -62,10 +88,12 @@ impl WindowManager {
             next_pane_id: first + 1,
             proxy: Some(proxy),
             last_area: PaneRect { x: 0, y: 0, width: 0, height: 0 },
+            last_cell: (0, 0),
             tab_events: Vec::new(),
             rr_next: 0,
             backlog: false,
             scrollback_lines: 10_000,
+            reported_colors: None,
             pane_inset: 0,
         }
     }
@@ -80,10 +108,12 @@ impl WindowManager {
             next_pane_id: 1,
             proxy: None,
             last_area: PaneRect { x: 0, y: 0, width: 0, height: 0 },
+            last_cell: (0, 0),
             tab_events: Vec::new(),
             rr_next: 0,
             backlog: false,
             scrollback_lines: 10_000,
+            reported_colors: None,
             pane_inset: 0,
         }
     }
@@ -107,6 +137,9 @@ impl WindowManager {
             None => Pane::scripted(id, cols, rows),
         };
         pane.terminal.set_max_scrollback(self.scrollback_lines);
+        if let Some(rc) = self.reported_colors {
+            rc.apply_to(&mut pane.terminal);
+        }
         pane
     }
 
@@ -147,9 +180,26 @@ impl WindowManager {
         self.active_tab_mut().active_pane_mut()
     }
 
+    /// Active local pane's OSC 7 working directory, if known (SSH remote paths
+    /// are excluded since they are meaningless locally).
+    pub fn active_local_cwd(&self) -> Option<String> {
+        let tab = self.tabs.get(self.active_tab)?;
+        let p = tab.active_pane();
+        match p.pty {
+            PtyKind::Local(_) | PtyKind::Inert => p.terminal.cwd.clone(),
+            PtyKind::Ssh(_) => None,
+        }
+    }
+
     pub fn new_tab(&mut self, cols: usize, rows: usize) {
+        let cwd = self.active_local_cwd();
         let id = self.alloc_id();
-        let pane = self.make_pane(id, cols, rows, None);
+        let mut pane = self.make_pane(id, cols, rows, cwd.as_deref());
+        // Preserve inherited cwd in headless/scripted mode too so callers and
+        // tests observe consistent CWD inheritance before OSC 7 arrives.
+        if pane.terminal.cwd.is_none() {
+            pane.terminal.cwd = cwd;
+        }
         self.push_auto_tab(Tab::new(pane));
     }
 
@@ -235,19 +285,24 @@ impl WindowManager {
             if self.active_tab >= self.tabs.len() {
                 self.active_tab = self.tabs.len() - 1;
             }
+            self.flush_pending_resize();
         }
         false
     }
 
+    #[allow(dead_code)]
     pub fn next_tab(&mut self) {
         if !self.tabs.is_empty() {
             self.active_tab = (self.active_tab + 1) % self.tabs.len();
+            self.flush_pending_resize();
         }
     }
 
+    #[allow(dead_code)]
     pub fn prev_tab(&mut self) {
         if !self.tabs.is_empty() {
             self.active_tab = self.active_tab.checked_sub(1).unwrap_or(self.tabs.len() - 1);
+            self.flush_pending_resize();
         }
     }
 
@@ -357,6 +412,11 @@ impl WindowManager {
         tab.zoomed = false;
         self.next_pane_id = next;
         self.set_scrollback_lines(self.scrollback_lines);
+        if let Some(rc) = self.reported_colors {
+            for pane in self.tabs[tab_idx].panes_mut() {
+                rc.apply_to(&mut pane.terminal);
+            }
+        }
     }
 
     pub fn focus_next_pane(&mut self) {
@@ -418,12 +478,17 @@ impl WindowManager {
     }
 
     /// Tell every terminal the theme colours so OSC 4 / 10 / 11 / 12 queries
-    /// are answered truthfully.
+    /// are answered truthfully. Short-circuits in O(1) when the theme colours
+    /// have not changed, and caches them for automatic application to future panes.
     pub fn sync_theme_colors(&mut self, theme: &crate::config::Theme) {
+        let rc = ReportedColors::from_theme(theme);
+        if self.reported_colors == Some(rc) {
+            return;
+        }
+        self.reported_colors = Some(rc);
         for tab in &mut self.tabs {
             for pane in tab.panes_mut() {
-                pane.terminal.set_reported_colors(theme.fg, theme.bg, theme.cursor);
-                pane.terminal.set_reported_palette(&theme.palette);
+                rc.apply_to(&mut pane.terminal);
             }
         }
     }
@@ -472,29 +537,51 @@ impl WindowManager {
         self.resize_to(cell_width, cell_height, area);
     }
 
-    /// Size every pane's PTY/grid for the content `area` (the same rect the
-    /// renderer lays panes out in, docks included).
+    /// Size the active tab's panes immediately for `area` and defer inactive
+    /// tabs via [`Tab::pending_area`] so live window/divider dragging never
+    /// reflows hidden scrollback buffers synchronously. Deferred tabs are
+    /// flushed automatically on tab switch or via [`Self::flush_pending_resize`].
     pub fn resize_to(&mut self, cell_width: usize, cell_height: usize, area: PaneRect) {
         self.last_area = area;
+        self.last_cell = (cell_width, cell_height);
+        let active = self.active_tab;
+        let inset = self.pane_inset;
 
-        for tab in &mut self.tabs {
-            // Unzoomed tree geometry for every pane; the zoomed pane alone
-            // gets the whole area (the others keep their tree size).
-            let mut layouts: Vec<(usize, PaneRect)> = {
-                let mut l: Vec<(usize, PaneRect, bool)> = tab.tree_layouts(area).into_iter().map(|(i, r)| (i, r, false)).collect();
-                crate::window::tab::inset_at_dividers(&mut l, area, self.pane_inset);
-                l.into_iter().map(|(i, r, _)| (i, r)).collect()
-            };
-            if tab.is_zoomed() {
-                let active = tab.active;
-                if let Some(l) = layouts.iter_mut().find(|(i, _)| *i == active) {
-                    l.1 = area;
-                }
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            if i == active {
+                tab.resize_to(cell_width, cell_height, area, inset);
+            } else {
+                tab.pending_area = Some(area);
             }
-            for (pane, (_, rect)) in tab.panes_mut().into_iter().zip(layouts) {
-                let cols = (rect.width / cell_width.max(1)).clamp(1, crate::terminal::MAX_COLS);
-                let rows = (rect.height / cell_height.max(1)).clamp(1, crate::terminal::MAX_ROWS);
-                pane.resize(cols, rows);
+        }
+    }
+
+    /// Apply any deferred resize on the currently active tab.
+    pub fn flush_pending_resize(&mut self) {
+        let (cw, ch) = self.last_cell;
+        if cw == 0 || ch == 0 {
+            return;
+        }
+        let inset = self.pane_inset;
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            if let Some(area) = tab.pending_area.take() {
+                tab.resize_to(cw, ch, area, inset);
+            }
+        }
+    }
+
+    /// Apply any deferred resizes across every tab (e.g. after a resize drag
+    /// settles or before saving/inspecting all tabs).
+    #[allow(dead_code)]
+    pub fn flush_all_pending_resizes(&mut self) {
+        let (cw, ch) = self.last_cell;
+        if cw == 0 || ch == 0 {
+            return;
+        }
+        let inset = self.pane_inset;
+        for tab in &mut self.tabs {
+            if let Some(area) = tab.pending_area.take() {
+                tab.resize_to(cw, ch, area, inset);
             }
         }
     }
@@ -518,6 +605,9 @@ impl WindowManager {
 
     pub fn add_ssh_tab(&mut self, mut pane: Pane, title: &str) {
         pane.terminal.set_max_scrollback(self.scrollback_lines);
+        if let Some(rc) = self.reported_colors {
+            rc.apply_to(&mut pane.terminal);
+        }
         let mut tab = Tab::new(pane);
         tab.title = title.to_string();
         self.tabs.push(tab);
@@ -538,12 +628,14 @@ impl WindowManager {
         } else if self.active_tab > idx {
             self.active_tab -= 1;
         }
+        self.flush_pending_resize();
         false
     }
 
     pub fn switch_tab(&mut self, idx: usize) {
         if idx < self.tabs.len() {
             self.active_tab = idx;
+            self.flush_pending_resize();
         }
     }
 }
@@ -760,5 +852,60 @@ mod padding_tests {
         assert_eq!(two[0].1.width, 2);
         inset_at_dividers(&mut two, area, 8);
         assert!(two[0].1.width >= 1);
+    }
+
+    #[test]
+    fn lazy_inactive_tab_resize_flushes_on_switch() {
+        let mut wm = WindowManager::headless(80, 24);
+        wm.new_tab(80, 24);
+        wm.new_tab(80, 24);
+        // Active tab is 2; tabs 0 and 1 are inactive.
+        assert_eq!(wm.active_tab, 2);
+
+        let area = PaneRect { x: 0, y: 0, width: 120 * CW, height: 40 * CH };
+        wm.resize_to(CW, CH, area);
+
+        // Active tab resized immediately; inactive tabs deferred via pending_area.
+        assert_eq!((wm.tabs[2].active_pane().terminal.cols, wm.tabs[2].active_pane().terminal.rows), (120, 40));
+        assert!(wm.tabs[2].pending_area.is_none());
+        assert_eq!(wm.tabs[0].pending_area, Some(area));
+        assert_eq!(wm.tabs[1].pending_area, Some(area));
+        assert_eq!((wm.tabs[0].active_pane().terminal.cols, wm.tabs[0].active_pane().terminal.rows), (80, 24));
+        assert_eq!((wm.tabs[1].active_pane().terminal.cols, wm.tabs[1].active_pane().terminal.rows), (80, 24));
+
+        // Switching to tab 0 flushes its deferred resize immediately.
+        wm.switch_tab(0);
+        assert!(wm.tabs[0].pending_area.is_none());
+        assert_eq!((wm.tabs[0].active_pane().terminal.cols, wm.tabs[0].active_pane().terminal.rows), (120, 40));
+        // Tab 1 is still deferred until visited or explicitly flushed.
+        assert_eq!(wm.tabs[1].pending_area, Some(area));
+
+        wm.next_tab(); // switches to tab 1
+        assert!(wm.tabs[1].pending_area.is_none());
+        assert_eq!((wm.tabs[1].active_pane().terminal.cols, wm.tabs[1].active_pane().terminal.rows), (120, 40));
+    }
+
+    #[test]
+    fn new_tab_inherits_active_local_cwd() {
+        let mut wm = WindowManager::headless(80, 24);
+        wm.active_pane_mut().terminal.cwd = Some("/tmp/rift-project".to_string());
+        wm.new_tab(80, 24);
+        assert_eq!(wm.active_pane().terminal.cwd.as_deref(), Some("/tmp/rift-project"));
+    }
+
+    #[test]
+    fn sync_theme_colors_applies_to_new_panes_and_dedups() {
+        let mut wm = WindowManager::headless(80, 24);
+        let theme = crate::config::Theme::catppuccin_mocha();
+        wm.sync_theme_colors(&theme);
+        // Repeated call is a fast no-op.
+        wm.sync_theme_colors(&theme);
+        // Newly created tab inherits the cached reported theme colors.
+        wm.new_tab(80, 24);
+        wm.active_pane_mut().feed(b"\x1b]10;?\x07");
+        let reply = wm.active_pane().terminal.response_queue.first().expect("OSC 10 reply");
+        let s = std::str::from_utf8(reply).unwrap();
+        let expected = format!("rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}", theme.fg.0, theme.fg.0, theme.fg.1, theme.fg.1, theme.fg.2, theme.fg.2);
+        assert!(s.contains(&expected), "got {s}, expected {expected}");
     }
 }

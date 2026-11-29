@@ -7,7 +7,8 @@
 //! so this module includes a small, self-contained JSON encoder/decoder
 //! that is just enough to round-trip `SessionState`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::terminal::{Cell, Terminal};
 use crate::workflow::queue::TaskQueue;
@@ -93,10 +94,8 @@ pub fn save_windows(windows: Vec<WindowSession>, focused: usize) -> Result<(), S
 
 fn write_session_file(file: &SessionFile) -> Result<(), String> {
     let path = session_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    }
-    std::fs::write(&path, file.to_json()).map_err(|e| format!("write {}: {e}", path.display()))?;
+    write_atomic(&path, file.to_json().as_bytes())
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
     let tabs: usize = file.windows.iter().map(|w| w.state.tabs.len()).sum();
     log::info!("Session saved: {} window(s), {tabs} tab(s) -> {}", file.windows.len(), path.display());
     Ok(())
@@ -382,13 +381,75 @@ fn text_to_row(line: &str, cols: usize) -> Vec<Cell> {
     row
 }
 
-// ── Paths ──
+// ── Shared config directory & atomic persistence helpers ──
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Canonical Rift configuration/state directory (`~/.config/rift`), falling
+/// back to `dirs::config_dir()/rift` only when `$HOME` is unavailable.
+pub(crate) fn rift_dir() -> Option<PathBuf> {
+    if let Some(home) = dirs::home_dir() {
+        return Some(home.join(".config").join("rift"));
+    }
+    dirs::config_dir().map(|d| d.join("rift"))
+}
+
+/// Write `bytes` to `path` atomically via a PID+counter-unique sibling temp
+/// file followed by `rename`. Creates parent directories if missing and cleans
+/// up the temp file on failure so a crash or concurrent write never truncates
+/// the destination file.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_inner(path, bytes, None)
+}
+
+/// Like [`write_atomic`], setting Unix file permissions (`mode`, e.g. `0o600`)
+/// before renaming into place.
+#[allow(dead_code)]
+pub(crate) fn write_atomic_mode(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+    write_atomic_inner(path, bytes, Some(mode))
+}
+
+fn write_atomic_inner(path: &Path, bytes: &[u8], mode: Option<u32>) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("rift");
+    let tmp = parent.join(format!(".{base}.tmp.{}.{seq}", std::process::id()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(m) = mode {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(m);
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+
+        let mut f = opts.open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        #[cfg(unix)]
+        if let Some(m) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(m));
+        }
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_res
+}
 
 fn session_path() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_default()
-        .join(".config")
-        .join("rift")
+    rift_dir()
+        .unwrap_or_else(|| PathBuf::from(".config").join("rift"))
         .join("session.json")
 }
 
@@ -1125,5 +1186,36 @@ mod tests {
         assert_eq!(st.tabs.len(), 2);
         assert_eq!(st.tabs[1].title, "work");
         assert_eq!(st.active_tab, 1);
+    }
+
+    #[test]
+    fn write_atomic_creates_overwrites_and_leaves_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!("rift-atomic-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("nested").join("data.json");
+
+        write_atomic(&path, b"first").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+
+        write_atomic(&path, b"second-payload").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second-payload");
+
+        let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(leftovers, vec!["data.json"]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let secret = dir.join("secret.log");
+            write_atomic_mode(&secret, b"private", 0o600).unwrap();
+            let mode = std::fs::metadata(&secret).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

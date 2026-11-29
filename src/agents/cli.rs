@@ -71,13 +71,13 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-/// State implied by a Claude Code hook name.
+/// State implied by a Claude Code or Antigravity (`agy`) lifecycle hook name.
 pub fn state_for_hook_name(name: &str) -> Option<HookKind> {
     match name {
         "Notification" => Some(HookKind::Waiting),
         "Stop" | "SubagentStop" => Some(HookKind::Done),
-        "UserPromptSubmit" => Some(HookKind::Working),
-        "SessionEnd" => Some(HookKind::Idle),
+        "UserPromptSubmit" | "PreInvocation" | "PreToolUse" | "PostToolUse" | "PostInvocation" => Some(HookKind::Working),
+        "SessionStart" | "SessionEnd" => Some(HookKind::Idle),
         _ => None,
     }
 }
@@ -89,13 +89,27 @@ pub fn apply_payload(a: &mut Args, payload: &str) {
         a.cwd = j.get("cwd").and_then(Json::as_str).map(str::to_string);
     }
     if a.message.is_none() {
-        a.message = ["message", "last-assistant-message", "last_assistant_message", "reason"]
+        a.message = ["message", "last-assistant-message", "last_assistant_message", "lastUserInput", "reason"]
             .iter()
             .find_map(|k| j.get(k).and_then(Json::as_str))
             .map(str::to_string);
     }
+    if a.agent.is_none() {
+        if j.get("hookEventName").is_some()
+            && j.get("transcriptPath")
+                .and_then(Json::as_str)
+                .is_some_and(|p| p.to_ascii_lowercase().contains("antigravity"))
+        {
+            a.agent = Some(AgentKind::Agy);
+        }
+    }
     if a.state.is_none() {
-        if let Some(k) = j.get("hook_event_name").and_then(Json::as_str).and_then(state_for_hook_name) {
+        if let Some(k) = j
+            .get("hook_event_name")
+            .or_else(|| j.get("hookEventName"))
+            .and_then(Json::as_str)
+            .and_then(state_for_hook_name)
+        {
             a.state = Some(k);
         }
         // Codex notify payload: {"type":"agent-turn-complete", ...}
@@ -161,6 +175,8 @@ fn read_stdin_payload() -> Option<String> {
 /// Entry point: `args` are the arguments after `agent-event`. Returns the exit code.
 #[cfg(unix)]
 pub fn run(args: &[String]) -> i32 {
+    // Load `[agents.custom.*]` so `--agent <custom-slug>` resolves in hooks too.
+    let _ = crate::config::toml::load_config();
     let mut a = match parse_args(args) {
         Ok(a) => a,
         Err(e) => {
@@ -272,6 +288,27 @@ mod tests {
         apply_payload(&mut a, r#"{"hook_event_name":"Stop"}"#);
         assert_eq!(a.state, Some(HookKind::Idle));
         apply_payload(&mut a, "not json");
+    }
+
+    #[test]
+    fn agy_camel_case_hook_payloads_infer_state_and_agent() {
+        let mut a = Args::default();
+        apply_payload(
+            &mut a,
+            r#"{"hookEventName":"PreInvocation","cwd":"/repo","lastUserInput":"Fix tests","transcriptPath":"/repo/.gemini/antigravity-cli/transcript.jsonl"}"#,
+        );
+        assert_eq!(a.state, Some(HookKind::Working));
+        assert_eq!(a.agent, Some(AgentKind::Agy));
+        assert_eq!(a.cwd.as_deref(), Some("/repo"));
+        assert_eq!(a.message.as_deref(), Some("Fix tests"));
+
+        let mut a = Args::default();
+        apply_payload(&mut a, r#"{"hookEventName":"Stop","cwd":"/repo"}"#);
+        assert_eq!(a.state, Some(HookKind::Done));
+
+        let mut a = Args::default();
+        apply_payload(&mut a, r#"{"hookEventName":"SessionStart","cwd":"/repo"}"#);
+        assert_eq!(a.state, Some(HookKind::Idle));
     }
 
     #[test]

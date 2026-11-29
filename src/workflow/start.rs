@@ -59,7 +59,10 @@ pub fn open_template(app: &mut App, name: &str) {
 fn open_with(app: &mut App, tpl: Template) {
     let installed = runtime::installed(app);
     if installed.is_empty() {
-        app.win.blocks_ui.show_toast("No agent CLI found on PATH (claude, codex, gemini, opencode, aider, cursor-agent)");
+        app.win.blocks_ui.show_toast(format!(
+            "No agent CLI found on PATH ({})",
+            crate::agents::supported_agents_summary(6)
+        ));
         app.request_redraw();
         return;
     }

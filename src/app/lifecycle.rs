@@ -1,9 +1,12 @@
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::window::WindowAttributes;
 
+use crate::ui::menubar::MenuBarEvent;
+use crate::ui::toast::ToastSeverity;
 use crate::window::Pane;
 
 use super::App;
@@ -68,8 +71,8 @@ pub fn on_resumed(app: &mut App, event_loop: &ActiveEventLoop) {
 }
 
 /// Wire an OS window into the ACTIVE window state: IME, icon, transparency,
-/// font for the display's scale factor, softbuffer surface and (optionally)
-/// the wgpu pipeline. `logical_size` overrides the cols x rows based size.
+/// font for the display's scale factor, GPU pipeline (preferred) or softbuffer
+/// surface (CPU fallback only). `logical_size` overrides the cols x rows based size.
 pub fn attach_window(app: &mut App, window: Arc<winit::window::Window>, logical_size: Option<(u32, u32)>) {
     // Enable IME (Pinyin, Kana, Hangul ...) so composed text arrives as Ime events.
     window.set_ime_allowed(true);
@@ -83,17 +86,20 @@ pub fn attach_window(app: &mut App, window: Arc<winit::window::Window>, logical_
     }
 
     // Native macOS window transparency
-    if app.config.opacity < 1.0 {
+    if app.config.opacity < 0.99 {
         log::info!("Window opacity: {:.0}%", app.config.opacity * 100.0);
         #[cfg(target_os = "macos")]
         crate::platform::macos::apply_transparency(&window, app.config.opacity as f64);
     }
     let scale_factor = window.scale_factor();
+    app.win.scale_factor = scale_factor;
+    app.win.renderer.tab_bar_pad = (16.0 * scale_factor).round() as usize;
     log::info!("Display scale_factor: {scale_factor}");
 
-    let physical_font_size = app.config.font_size * scale_factor as f32;
+    // Avoid redundant double FontManager::new when scale_factor == 1.0
+    let physical_font_size = app.win.active_font_size * scale_factor as f32;
     let font_path = crate::config::resolve_font_path(&app.config);
-    app.win.renderer.reinit_font(&font_path, physical_font_size);
+    app.win.renderer.reinit_font_if_needed(&font_path, physical_font_size);
 
     let (pw, ph) = match logical_size {
         Some((w, h)) => (w as f64, h as f64),
@@ -109,16 +115,22 @@ pub fn attach_window(app: &mut App, window: Arc<winit::window::Window>, logical_
 
     let _ = window.request_inner_size(winit::dpi::LogicalSize::new(pw, ph));
 
-    let context = softbuffer::Context::new(window.clone()).unwrap();
-    let surface = softbuffer::Surface::new(&context, window.clone()).unwrap();
-
-    // Initialize wgpu GPU pipeline (if feature enabled and `renderer` allows it)
+    // GPU-first: try initializing wgpu before allocating any softbuffer surface.
     #[cfg(feature = "gpu")]
     init_gpu(app, &window);
     #[cfg(not(feature = "gpu"))]
     if app.config.renderer == crate::config::RendererMode::Gpu {
         log::warn!("renderer = \"gpu\" but this build has no GPU support (cargo build --features gpu); using the CPU renderer");
     }
+
+    // Only allocate softbuffer Context/Surface when GPU pipeline is absent!
+    if app.gpu_pipeline_absent() {
+        let context = softbuffer::Context::new(window.clone()).unwrap();
+        let surface = softbuffer::Surface::new(&context, window.clone()).unwrap();
+        app.win.context = Some(context);
+        app.win.surface = Some(surface);
+    }
+
     #[cfg(feature = "gpu")]
     let gpu_text = app.win.renderer.gpu_text_active();
     #[cfg(not(feature = "gpu"))]
@@ -127,9 +139,8 @@ pub fn attach_window(app: &mut App, window: Arc<winit::window::Window>, logical_
 
     app.menubar.set_gpu_effects(app.win.renderer.shader.gpu_active());
 
+    window.request_redraw();
     app.win.window = Some(window);
-    app.win.context = Some(context);
-    app.win.surface = Some(surface);
 }
 
 // ── Redraw ──
@@ -141,46 +152,320 @@ pub fn startup_active(app: &App) -> bool {
         && app.startup_time.elapsed().as_secs_f32() < crate::ui::splash::SPLASH_SECS
 }
 
+/// True when any software-drawn overlay, chrome decoration, dock, toast, or
+/// inline IME composition is active above the base terminal + tab-bar layer.
+/// When `false` (and `ui_had_extras` is also `false`), the GPU path can update
+/// only terminal instances with zero CPU buffer touch / upload.
+#[cfg(feature = "gpu")]
+fn has_dynamic_ui(
+    app: &App,
+    global_ui: bool,
+    agents_dock_rect: &Option<crate::ui::kit::Rect>,
+    blayout: &Option<crate::network::browser::chrome::BrowserLayout>,
+) -> bool {
+    if super::overlays::any_modal_open(app) {
+        return true;
+    }
+    if app.win.mui.menu.visible
+        || app.win.tab_menu.visible
+        || app.win.mui.tabs.editor.is_some()
+        || app.win.autocomplete.visible
+        || app.win.blocks_ui.toasts.is_visible()
+        || app.win.blocks_ui.hover.is_some()
+        || app.win.blocks_ui.selected.is_some()
+        || app.win.chat.visible
+        || blayout.is_some()
+        || app.win.hud_visible
+        || agents_dock_rect.is_some()
+        || !app.agents.sessions().is_empty()
+        || app.win.error_notif.visible
+        || app.win.teaching.enabled
+        || app.win.ssh_connecting.is_some()
+        || !app.win.ime_preedit.is_empty()
+        || app.win.inline_ai.popover.is_some()
+        || app.win.inline_ai.fix.current.is_some()
+        || !matches!(app.win.inline_ai.nl, crate::ai::inline::NlState::Idle)
+        || app.win.inline_ai.active_toast().is_some()
+        || !app.review.chips.is_empty()
+        || app.review.next_deadline().is_some()
+    {
+        return true;
+    }
+    if global_ui
+        && (app.agents_rt.progress_label().is_some()
+            || app.workflows.progress_label().is_some()
+            || crate::workflow::countdown_active(app))
+    {
+        return true;
+    }
+    // Command blocks (OSC 133) paint gutter bars / chips onto the UI buffer.
+    app.win.wm.active_tab().panes().iter().any(|p| {
+        !p.terminal.is_alt_screen() && p.terminal.blocks.osc_seen() && p.terminal.blocks.block_count() > 0
+    })
+}
+
 pub fn redraw(app: &mut App) {
-    // Process-global overlays (change review, MCP activity, workflow wizards,
-    // spawn progress toasts) are drawn in the focused window only.
-    let global_ui = app.is_focused_window();
-    let agents_dock_rect = crate::agents::runtime::current_dock_rect(app);
-    let (geo_w, geo_h) = app.win.window.as_ref().map_or((0, 0), |w| {
-        let s = w.inner_size();
-        (s.width as usize, s.height as usize)
-    });
-    let content_area = app.content_area_for(geo_w, geo_h);
-    let chrome_x = app.chrome_area_for(geo_w, geo_h).x;
-    let blayout = app.browser_visible().then(|| app.browser_geometry_for(geo_w, geo_h));
     // DEC 2026 synchronized output: hold the frame while the app is mid-update
     // (the scheduler re-requests a redraw once the 150 ms safety timeout hits).
     if app.win.wm.active_pane().terminal.sync_pending() {
         return;
     }
-    let splash = startup_active(app);
-    let Some(window) = &app.win.window else { return };
-    let Some(surface) = &mut app.win.surface else { return };
-
+    let Some(window) = app.win.window.clone() else { return };
     let size = window.inner_size();
     let (width, height) = (size.width, size.height);
-    if width == 0 || height == 0 { return; }
-
-    let tbh = app.win.renderer.cell_height() + 16;
-
-    let (Some(nz_w), Some(nz_h)) = (NonZeroU32::new(width), NonZeroU32::new(height)) else {
-        return;
-    };
-    if let Err(e) = surface.resize(nz_w, nz_h) {
-        log::warn!("Surface resize failed: {e}");
+    if width == 0 || height == 0 {
         return;
     }
 
+    let global_ui = app.is_focused_window();
+    let agents_dock_rect = crate::agents::runtime::current_dock_rect(app);
+    let (geo_w, geo_h) = (width as usize, height as usize);
+    let content_area = app.content_area_for(geo_w, geo_h);
+    let blayout = app.browser_visible().then(|| app.browser_geometry_for(geo_w, geo_h));
+    let splash = startup_active(app);
+    let tbh = app.tab_bar_height();
+    let hud_h = if app.win.hud_visible { app.win.renderer.cell_height() * 3 + 20 } else { 0 };
+
+    app.win.renderer.tab_scroll = app.win.mui.tabs.scroll_offset;
+    app.win.renderer.tab_bar_pad = (16.0 * app.win.scale_factor).round() as usize;
+
+    let cmd_held = app.win.modifiers.super_key();
+    let split_ui = crate::renderer::SplitUiState {
+        hover_pane: app.win.hover_pane,
+        hover_border: app.win.hover_border,
+        dragging_border: app.win.dragging_border,
+        zoomed: app.win.wm.active_tab().is_zoomed(),
+    };
+    app.win.renderer.set_selection(
+        app.win.wm.active_tab().active,
+        Some(&app.win.selection),
+        app.win.window_focused,
+    );
+    #[cfg(feature = "gpu")]
+    let gpu_text_frame = app.win.renderer.gpu_text_active();
+    #[cfg(feature = "gpu")]
+    if gpu_text_frame {
+        let (pane, rects) = gpu_highlights(&app.win.wm, &app.win.search, &app.win.renderer, content_area);
+        app.win.renderer.set_highlights(pane, rects);
+    }
+    app.win.renderer.link_hover = app.win.link_hover;
+    app.win.renderer.chrome = app.win.mui.chrome(Instant::now());
+    app.win.renderer.chrome.mcp_clients = app.mcp.clients().min(u16::MAX as usize) as u16;
+
+    // ── GPU-First Path (Zero Softbuffer, Zero-Upload on Terminal-Only Frames) ──
+    #[cfg(feature = "gpu")]
+    if app.win.gpu_pipeline.is_some() {
+        let effect = app.win.renderer.active_effect();
+        let time = app.win.renderer.start_time.elapsed().as_secs_f32();
+        let opacity = if cfg!(target_os = "macos") { 1.0 } else { app.win.renderer.opacity };
+
+        let special_mode = splash || app.win.tutorial.playing() || app.win.timewarp_browser.active;
+        let dyn_ui = !special_mode && has_dynamic_ui(app, global_ui, &agents_dock_rect, &blayout);
+        let ui_valid = app.win.gpu_pipeline.as_ref().is_some_and(|g| g.ui_valid_for(width, height));
+
+        // Fast path: terminal-only frame -> 0 bytes CPU UI copy, 0 bytes GPU UI upload!
+        if !special_mode && gpu_text_frame && ui_valid && !dyn_ui && !app.win.ui_had_extras && !app.win.renderer.ui_dirty() {
+            super::ime::update_cursor_area(&app.win.wm, &app.win.renderer, &window, &mut app.win.ime_area, content_area);
+            let need_ui = app.win.renderer.render_terminal_only(&app.win.wm, content_area, width, height, cmd_held, split_ui);
+            if !need_ui {
+                let t_present = Instant::now();
+                let mut presented = false;
+                if let Some(ref mut gpu) = app.win.gpu_pipeline {
+                    presented = gpu.render_scene_opt(
+                        app.win.renderer.gpu.as_deref_mut(),
+                        None,
+                        true,
+                        width,
+                        height,
+                        effect,
+                        time,
+                        opacity,
+                    );
+                    if presented {
+                        let st = gpu.last;
+                        app.win.renderer.prof_add(crate::renderer::Phase::GpuInst, st.t_inst);
+                        app.win.renderer.prof_add(crate::renderer::Phase::GpuUi, st.t_ui);
+                    }
+                }
+                if app.win.renderer.take_redraw_request() || !presented {
+                    window.request_redraw();
+                }
+                app.win.needs_render = !presented;
+                if presented {
+                    finish_frame(app, t_present);
+                }
+                return;
+            }
+        }
+
+        // Reusable CPU UI buffer (never touches softbuffer!).
+        let need_len = geo_w * geo_h;
+        let mut ui_buf = std::mem::take(&mut app.win.ui_buf);
+        if ui_buf.len() != need_len {
+            ui_buf.resize(need_len, 0);
+        }
+
+        let frame_kind = paint_frame_into_buffer(
+            app,
+            &window,
+            &mut ui_buf,
+            width,
+            height,
+            splash,
+            global_ui,
+            agents_dock_rect,
+            content_area,
+            &blayout,
+            tbh,
+            hud_h,
+            cmd_held,
+            split_ui,
+            gpu_text_frame,
+        );
+
+        let t_present = Instant::now();
+        match frame_kind {
+            FrameKind::Opaque => {
+                let mut presented = false;
+                if let Some(ref mut gpu) = app.win.gpu_pipeline {
+                    presented = gpu.render_frame(&ui_buf, width, height, effect, time);
+                }
+                app.win.ui_buf = ui_buf;
+                app.win.ui_had_extras = true;
+                app.win.needs_render = !presented;
+                if splash || !presented {
+                    window.request_redraw();
+                }
+                return;
+            }
+            FrameKind::Normal => {
+                let mut presented = false;
+                if let Some(ref mut gpu) = app.win.gpu_pipeline {
+                    presented = gpu.render_scene_opt(
+                        if gpu_text_frame { app.win.renderer.gpu.as_deref_mut() } else { None },
+                        Some(&ui_buf),
+                        gpu_text_frame,
+                        width,
+                        height,
+                        effect,
+                        time,
+                        opacity,
+                    );
+                    if presented {
+                        let st = gpu.last;
+                        app.win.renderer.prof_add(crate::renderer::Phase::GpuInst, st.t_inst);
+                        app.win.renderer.prof_add(crate::renderer::Phase::GpuUi, st.t_ui);
+                    }
+                }
+                app.win.ui_buf = ui_buf;
+                if presented {
+                    app.win.ui_had_extras = dyn_ui;
+                    app.win.needs_render = false;
+                    if app.win.renderer.take_redraw_request() {
+                        window.request_redraw();
+                    }
+                    finish_frame(app, t_present);
+                } else {
+                    // Surface acquisition failed (Outdated/Lost/Timeout/Occluded):
+                    // `sync_ui` never ran, so keep UI dirty and request a repaint
+                    // so a closing overlay/toast cannot stick as a ghost frame.
+                    app.win.renderer.mark_ui_dirty();
+                    app.win.needs_render = true;
+                    window.request_redraw();
+                }
+                return;
+            }
+        }
+    }
+
+    // ── Softbuffer CPU Fallback Path ──
+    let (Some(nz_w), Some(nz_h)) = (NonZeroU32::new(width), NonZeroU32::new(height)) else {
+        return;
+    };
+    let mut surface = match app.win.surface.take() {
+        Some(s) => s,
+        None => return,
+    };
+    if let Err(e) = surface.resize(nz_w, nz_h) {
+        log::warn!("Surface resize failed: {e}");
+        app.win.surface = Some(surface);
+        return;
+    }
     let Ok(mut buffer) = surface.buffer_mut() else {
         log::warn!("Surface buffer_mut failed, skipping frame");
+        app.win.surface = Some(surface);
         return;
     };
 
+    let frame_kind = paint_frame_into_buffer(
+        app,
+        &window,
+        &mut buffer,
+        width,
+        height,
+        splash,
+        global_ui,
+        agents_dock_rect,
+        content_area,
+        &blayout,
+        tbh,
+        hud_h,
+        cmd_held,
+        split_ui,
+        false,
+    );
+
+    // Pixel-level opacity fallback (non-macOS CPU path only).
+    #[cfg(not(target_os = "macos"))]
+    if matches!(frame_kind, FrameKind::Normal) && app.win.renderer.opacity < 0.99 {
+        let alpha = (app.win.renderer.opacity * 255.0) as u32;
+        for px in buffer.iter_mut() {
+            let r = ((*px >> 16) & 0xff) * alpha / 255;
+            let g = ((*px >> 8) & 0xff) * alpha / 255;
+            let b = (*px & 0xff) * alpha / 255;
+            *px = (r << 16) | (g << 8) | b;
+        }
+    }
+
+    let t_present = Instant::now();
+    if let Err(e) = buffer.present() {
+        log::warn!("softbuffer present failed: {e}");
+    }
+    app.win.surface = Some(surface);
+    app.win.needs_render = false;
+    match frame_kind {
+        FrameKind::Opaque => {
+            if splash {
+                window.request_redraw();
+            }
+        }
+        FrameKind::Normal => finish_frame(app, t_present),
+    }
+}
+
+enum FrameKind {
+    Opaque,
+    Normal,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_frame_into_buffer(
+    app: &mut App,
+    window: &winit::window::Window,
+    buffer: &mut [u32],
+    width: u32,
+    height: u32,
+    splash: bool,
+    global_ui: bool,
+    agents_dock_rect: Option<crate::ui::kit::Rect>,
+    content_area: crate::window::PaneRect,
+    blayout: &Option<crate::network::browser::chrome::BrowserLayout>,
+    tbh: usize,
+    hud_h: usize,
+    cmd_held: bool,
+    split_ui: crate::renderer::SplitUiState,
+    gpu_text_frame: bool,
+) -> FrameKind {
     // Startup splash (<= 1.2s, skippable, `startup_animation = false` disables)
     if splash {
         let t = app.startup_time.elapsed().as_secs_f32();
@@ -191,63 +476,29 @@ pub fn redraw(app: &mut App) {
             "v{}  |  by {}  |  ko-fi.com/john5555555555",
             crate::config::VERSION, crate::config::AUTHOR
         );
-        {
-            let mut cx = crate::ui::kit::Ctx::new(&mut buffer, width as usize, height as usize, &mut app.win.renderer.font, &tk);
-            crate::ui::splash::draw(&mut cx, t, secondary, &footer);
-        }
-
-        #[cfg(feature = "gpu")]
-        if let Some(ref mut gpu) = app.win.gpu_pipeline {
-            let effect = app.win.renderer.active_effect();
-            let time = app.win.renderer.start_time.elapsed().as_secs_f32();
-            gpu.render_frame(&buffer, width, height, effect, time);
-            drop(buffer);
-            if let Some(win) = &app.win.window { win.request_redraw(); }
-            return;
-        }
-        if let Err(e) = buffer.present() { log::warn!("present: {e}"); }
-        if let Some(win) = &app.win.window { win.request_redraw(); }
-        return;
+        let mut cx = crate::ui::kit::Ctx::new(buffer, width as usize, height as usize, &mut app.win.renderer.font, &tk);
+        crate::ui::splash::draw(&mut cx, t, secondary, &footer);
+        return FrameKind::Opaque;
     }
 
-    // Single source of truth for the pane area (also used by PTY resize,
-    // mouse, IME and selection): see `App::content_area_for`.
-    debug_assert_eq!(chrome_x, agents_dock_rect.map_or(0, |r| r.w));
-    debug_assert_eq!((geo_w, geo_h), (width as usize, height as usize));
-    let hud_h = if app.win.hud_visible { app.win.renderer.cell_height() * 3 + 20 } else { 0 };
-
-    // Tutorial player (Help > Tutorials): like Time Warp, recorded frames
-    // replace the live view; the live panes keep running untouched.
+    // Tutorial player (Help > Tutorials)
     if app.win.tutorial.playing() {
         let cell = (app.win.renderer.cell_width(), app.win.renderer.cell_height());
         app.win.tutorial.start_pending(cell);
-        app.win.tutorial.tick(std::time::Instant::now());
+        app.win.tutorial.tick(Instant::now());
     }
     if let Some(player) = app.win.tutorial.player.as_mut() {
-        crate::tools::tutorial::view::draw_player(player, &mut buffer, width as usize, height as usize, &mut app.win.renderer, &app.keymap);
-        #[cfg(feature = "gpu")]
-        if let Some(ref mut gpu) = app.win.gpu_pipeline {
-            let effect = app.win.renderer.active_effect();
-            let time = app.win.renderer.start_time.elapsed().as_secs_f32();
-            gpu.render_frame(&buffer, width, height, effect, time);
-            drop(buffer);
-            return;
-        }
-        if let Err(e) = buffer.present() { log::warn!("present: {e}"); }
-        return;
+        crate::tools::tutorial::view::draw_player(player, buffer, width as usize, height as usize, &mut app.win.renderer, &app.keymap);
+        return FrameKind::Opaque;
     }
 
     // TimeWarp mode: render snapshot instead of live terminal
     if app.win.timewarp_browser.active {
         if let Some((grid, crow, ccol, age)) = app.win.timewarp.get(app.win.timewarp_browser.position) {
-            // Fill background
             let bg = crate::ui::pack(app.win.renderer.theme.bg.0, app.win.renderer.theme.bg.1, app.win.renderer.theme.bg.2);
             buffer.fill(bg);
+            app.win.renderer.render_snapshot(grid, crow, ccol, buffer, width as usize, height as usize, (content_area.x, content_area.y.max(tbh)));
 
-            // Render snapshot grid
-            app.win.renderer.render_snapshot(grid, crow, ccol, &mut buffer, width as usize, height as usize, (content_area.x, content_area.y.max(tbh)));
-
-            // Status bar at bottom
             let ch = app.win.renderer.cell_height();
             let pos = app.win.timewarp_browser.position;
             let total = app.win.timewarp.snapshot_count();
@@ -264,136 +515,111 @@ pub fn redraw(app: &mut App) {
                 if off < buffer.len() { buffer[off..end].fill(bar_bg); }
             }
             crate::ui::render_text(
-                &mut buffer, width as usize, &mut app.win.renderer.font,
+                buffer, width as usize, &mut app.win.renderer.font,
                 &status, 8, bar_y + 4, (200, 160, 255),
             );
         }
-
-        #[cfg(feature = "gpu")]
-        if let Some(ref mut gpu) = app.win.gpu_pipeline {
-            let effect = app.win.renderer.active_effect();
-            let time = app.win.renderer.start_time.elapsed().as_secs_f32();
-            gpu.render_frame(&buffer, width, height, effect, time);
-            drop(buffer);
-            return;
-        }
-        if let Err(e) = buffer.present() { log::warn!("present: {e}"); }
-        return;
+        return FrameKind::Opaque;
     }
 
     // Normal mode: Terminal content + tab bar
-    let cmd_held = app.win.modifiers.super_key();
-    let split_ui = crate::renderer::SplitUiState {
-        hover_pane: app.win.hover_pane,
-        hover_border: app.win.hover_border,
-        dragging_border: app.win.dragging_border,
-        zoomed: app.win.wm.active_tab().is_zoomed(),
-    };
-    // Selection is painted in the cell pass (behind the glyphs) of the active
-    // pane, by both the CPU and the GPU text paths.
-    app.win.renderer.set_selection(
-        app.win.wm.active_tab().active,
-        Some(&app.win.selection),
-        app.win.window_focused,
-    );
-    // GPU text: search matches become instance quads of the rows they cover.
-    #[cfg(feature = "gpu")]
-    let gpu_text_frame = app.win.renderer.gpu_text_active();
-    #[cfg(not(feature = "gpu"))]
-    let gpu_text_frame = false;
-    #[cfg(feature = "gpu")]
-    if gpu_text_frame {
-        let (pane, rects) = gpu_highlights(&app.win.wm, &app.win.search, &app.win.renderer, content_area);
-        app.win.renderer.set_highlights(pane, rects);
-    }
-    app.win.renderer.link_hover = app.win.link_hover;
-    app.win.renderer.chrome = app.win.mui.chrome(std::time::Instant::now());
-    app.win.renderer.chrome.mcp_clients = app.mcp.clients().min(u16::MAX as usize) as u16;
-    app.win.renderer.render_tabbed_with_cmd(&app.win.wm, content_area, &mut buffer, width, height, cmd_held, &app.win.blocks, split_ui);
+    app.win.renderer.render_tabbed_with_cmd(&app.win.wm, content_area, buffer, width, height, cmd_held, &app.win.blocks, split_ui);
     // Command-block chrome (gutter bars, chips, toolbar) on the output buffer
-    crate::blocks_ui::draw::draw(&app.win.wm, &mut app.win.renderer, &app.win.blocks_ui, &mut buffer, width, height, content_area);
-    // Change Review chips ("3 files changed · Review") at each pane's bottom-right.
+    crate::blocks_ui::draw::draw(&app.win.wm, &mut app.win.renderer, &app.win.blocks_ui, buffer, width, height, content_area);
+    // Change Review chips at each pane's bottom-right.
     let review_key = app.keymap.display(super::keymap::Action::ReviewChanges);
     let review_key = if review_key == "(unbound)" { String::new() } else { review_key };
     app.review.draw_chips(
         &app.win.wm, &mut app.win.renderer.font, &app.win.renderer.theme,
-        &mut buffer, width as usize, height as usize, content_area, &review_key, global_ui,
+        buffer, width as usize, height as usize, content_area, &review_key, global_ui,
     );
     // Agent Mission Control: dock, tab badges, amber borders for waiting agents.
     {
         let dock_composing = app.win.agents_ui.composing();
         crate::agents::runtime::draw(
-            &app.agents, &mut app.win.agents_ui, &app.win.wm, &mut app.win.renderer, &mut buffer,
-            width as usize, height as usize, content_area, agents_dock_rect, std::time::Instant::now(),
+            &app.agents, &mut app.win.agents_ui, &app.win.wm, &mut app.win.renderer, buffer,
+            width as usize, height as usize, content_area, agents_dock_rect, Instant::now(),
             if dock_composing { app.win.ime_preedit.as_str() } else { "" },
         );
     }
-    let t_overlays = std::time::Instant::now();
+    let t_overlays = Instant::now();
 
-    // IME: position the OS candidate window and draw inline preedit text
-    // (While renaming a tab the preedit belongs to the rename field instead.)
-    // (While the Cmd+K popover is open the preedit belongs to its input.)
-    if app.win.mui.tabs.editor.is_none() && app.win.inline_ai.popover.is_none() && !app.win.chat.focused && !app.win.agents_ui.composing() && !(global_ui && app.workflows.ui.text_input_active()) {
+    // IME: position OS candidate window & draw inline preedit text when terminal owns focus.
+    let ime_owned_by_ui = app.win.mui.tabs.editor.is_some()
+        || app.win.inline_ai.popover.is_some()
+        || app.win.chat.focused
+        || app.win.agents_ui.composing()
+        || app.win.search.visible
+        || app.win.command_palette.visible
+        || (global_ui && app.workflows.ui.text_input_active());
+    if !ime_owned_by_ui {
         super::ime::update_cursor_area(&app.win.wm, &app.win.renderer, window, &mut app.win.ime_area, content_area);
-        super::ime::render_preedit(&app.win.wm, &mut app.win.renderer, &app.win.ime_preedit, &mut buffer, width as usize, content_area);
+        super::ime::render_preedit(
+            &app.win.wm,
+            &mut app.win.renderer,
+            &app.win.ime_preedit,
+            app.win.ime_preedit_cursor,
+            buffer,
+            width as usize,
+            content_area,
+        );
     }
 
     // Inline AI: Cmd+K popover, suggestion / hint bars, toast
-    crate::ai::inline::draw(&app.win.wm, &mut app.win.renderer, &mut app.win.inline_ai, &mut buffer, width as usize, height as usize, content_area, &app.win.ime_preedit);
+    crate::ai::inline::draw(&app.win.wm, &mut app.win.renderer, &mut app.win.inline_ai, buffer, width as usize, height as usize, content_area, &app.win.ime_preedit);
     if let Some(r) = app.win.inline_ai.ime_hint() {
         super::ime::set_cursor_area(window, &mut app.win.ime_area, (r.x, r.y, r.w, r.h));
     }
-    // Mission Control reply composer: the candidate window follows its caret.
     if app.win.agents_ui.composing() {
         if let Some(r) = app.win.agents_ui.ime_rect {
             super::ime::set_cursor_area(window, &mut app.win.ime_area, (r.x, r.y, r.w, r.h));
         }
     }
-
-    // Workflow wizard / queue editor: the candidate window follows the text caret.
     if global_ui && app.workflows.ui.text_input_active() {
         if let Some(r) = app.workflows.ui.ime_rect() {
             super::ime::set_cursor_area(window, &mut app.win.ime_area, r);
         }
     }
 
-    // Search match highlights
+    // Search match highlights (CPU path — O(log M) binary search via visible_matches)
     if app.win.search.visible && !app.win.search.matches.is_empty() && !gpu_text_frame {
         let cw = app.win.renderer.cell_width();
         let ch = app.win.renderer.cell_height();
         let w = width as usize;
         let terminal = &app.win.wm.active_pane().terminal;
         let accent = app.win.renderer.theme.cursor;
-        // Map absolute line -> on-screen row within the active pane (fold-aware)
         let row_abs = crate::blocks_ui::view::view_abs_rows(terminal);
-        let pane_rect = app.win.wm.pane_layouts(content_area)
-            .into_iter()
-            .find(|(_, _, active)| *active)
-            .map(|(_, r, _)| r)
-            .unwrap_or(content_area);
-        let max_col = pane_rect.width / cw.max(1);
+        if let Some((min_abs, max_abs)) = visible_abs_bounds(&row_abs) {
+            let pane_rect = app.win.wm.pane_layouts(content_area)
+                .into_iter()
+                .find(|(_, _, active)| *active)
+                .map(|(_, r, _)| r)
+                .unwrap_or(content_area);
+            let max_col = pane_rect.width / cw.max(1);
+            let (base_idx, vis_matches) = app.win.search.visible_matches(min_abs, max_abs);
 
-        for (i, m) in app.win.search.matches.iter().enumerate() {
-            let Some(screen_row) = row_abs.iter().position(|r| *r == Some(m.row)) else { continue };
-            let y0 = pane_rect.y + screen_row * ch;
-            if y0 + ch > pane_rect.y + pane_rect.height { continue; }
-            let is_current = i == app.win.search.current_match;
+            for (offset, m) in vis_matches.iter().enumerate() {
+                let i = base_idx + offset;
+                let Some(screen_row) = row_abs.iter().position(|r| *r == Some(m.row)) else { continue };
+                let y0 = pane_rect.y + screen_row * ch;
+                if y0 + ch > pane_rect.y + pane_rect.height { continue; }
+                let is_current = i == app.win.search.current_match;
 
-            for col in m.col_start..m.col_end.min(max_col) {
-                let x0 = pane_rect.x + col * cw;
-                // Highlight: current match = accent bg, others = dim accent bg
-                let (hr, hg, hb) = if is_current { accent } else { crate::ui::dim(accent, 0.3) };
-                let alpha: u32 = if is_current { 120 } else { 60 };
-                let inv = 255 - alpha;
-                for cy in 0..ch {
-                    for cx in 0..cw {
-                        let idx = (y0 + cy) * w + x0 + cx;
-                        if idx < buffer.len() {
-                            let px = buffer[idx];
-                            let r = ((px >> 16) & 0xff) * inv / 255 + hr as u32 * alpha / 255;
-                            let g = ((px >> 8) & 0xff) * inv / 255 + hg as u32 * alpha / 255;
-                            let b = (px & 0xff) * inv / 255 + hb as u32 * alpha / 255;
-                            buffer[idx] = (r.min(255) << 16) | (g.min(255) << 8) | b.min(255);
+                for col in m.col_start..m.col_end.min(max_col) {
+                    let x0 = pane_rect.x + col * cw;
+                    let (hr, hg, hb) = if is_current { accent } else { crate::ui::dim(accent, 0.3) };
+                    let alpha: u32 = if is_current { 120 } else { 60 };
+                    let inv = 255 - alpha;
+                    for cy in 0..ch {
+                        for cx in 0..cw {
+                            let idx = (y0 + cy) * w + x0 + cx;
+                            if idx < buffer.len() {
+                                let px = buffer[idx];
+                                let r = ((px >> 16) & 0xff) * inv / 255 + hr as u32 * alpha / 255;
+                                let g = ((px >> 8) & 0xff) * inv / 255 + hg as u32 * alpha / 255;
+                                let b = (px & 0xff) * inv / 255 + hb as u32 * alpha / 255;
+                                buffer[idx] = (r.min(255) << 16) | (g.min(255) << 8) | b.min(255);
+                            }
                         }
                     }
                 }
@@ -401,14 +627,14 @@ pub fn redraw(app: &mut App) {
         }
     }
 
-    // HUD — cyberpunk dashboard at bottom (UI kit: tokens + Ctx)
+    // HUD — cyberpunk dashboard at bottom
     if app.win.hud_visible {
         let ch = app.win.renderer.cell_height();
-        let bar_h = ch * 3 + 20; // three rows + padding
+        let bar_h = ch * 3 + 20;
         let h = height as usize;
         if h > bar_h + 4 {
             let tk = crate::ui::kit::Tokens::new(&app.win.renderer.theme, app.win.renderer.cell_width(), ch);
-            let mut cx = crate::ui::kit::Ctx::new(&mut buffer, width as usize, h, &mut app.win.renderer.font, &tk);
+            let mut cx = crate::ui::kit::Ctx::new(buffer, width as usize, h, &mut app.win.renderer.font, &tk);
             crate::tools::hud::draw(&mut cx, &app.win.hud, h - bar_h, bar_h);
         }
     }
@@ -427,133 +653,100 @@ pub fn redraw(app: &mut App) {
         let cx = pane_rect.x + pane.terminal.cursor_col * cw;
         let cy = pane_rect.y + pane.terminal.cursor_row * ch;
         app.win.autocomplete.render(
-            &mut buffer, width as usize, height as usize,
+            buffer, width as usize, height as usize,
             &mut app.win.renderer.font, &app.win.renderer.theme, cx, cy,
         );
     }
 
-    // Docked AI chat sidebar (right edge, below the tab bar / above the HUD).
+    // Docked AI chat sidebar
     if let Some(area) = app.win.chat.dock_rect(width as usize, height as usize, tbh, hud_h) {
         app.win.chat.render(
-            &mut buffer, width as usize, height as usize,
+            buffer, width as usize, height as usize,
             &mut app.win.renderer.font, &app.win.renderer.theme,
             area, &app.win.advisor, &app.win.ime_preedit,
         );
-        // Keep the OS candidate window next to the composer caret.
         if app.win.chat.focused {
             if let Some((x, y, w, h)) = app.win.chat.take_ime_area() {
-                window.set_ime_cursor_area(
-                    winit::dpi::PhysicalPosition::new(x, y),
-                    winit::dpi::PhysicalSize::new(w.max(1), h.max(1)),
-                );
+                super::ime::set_cursor_area(window, &mut app.win.ime_area, (x as usize, y as usize, w as usize, h as usize));
             }
         }
     }
 
-    // Search overlay
+    // Browser chrome (toolbar, divider) drawn above the native WebView's area
+    if let (Some(layout), Some(wv)) = (blayout, &app.win.webview) {
+        crate::network::browser::render(
+            buffer, width as usize, height as usize, layout, &mut app.win.browser, wv,
+            app.win.webview_maximized, &mut app.win.renderer.font, &app.win.renderer.theme,
+        );
+    }
+
+    let ime_arg = (!app.win.ime_preedit.is_empty()).then_some((app.win.ime_preedit.as_str(), app.win.ime_preedit_cursor));
+
+    // Search overlay (anchored below tab bar, with IME preedit & caret tracking)
     if app.win.search.visible {
-        app.win.search.render(
-            &mut buffer, width as usize, height as usize,
+        let top_y = tbh + (8.0 * app.win.scale_factor).round() as usize;
+        if let Some(caret) = app.win.search.render_at(
+            buffer, width as usize, height as usize,
             &mut app.win.renderer.font, &app.win.renderer.theme,
-        );
+            top_y, ime_arg,
+        ) {
+            super::ime::set_cursor_area(window, &mut app.win.ime_area, (caret.x, caret.y, caret.w, caret.h));
+        }
     }
 
-    // Compare view overlay
+    // Active modal panels
     if app.win.compare_view.visible {
-        app.win.compare_view.render(
-            &mut buffer, width as usize, height as usize,
-            &mut app.win.renderer.font, &app.win.renderer.theme,
-        );
+        app.win.compare_view.render(buffer, width as usize, height as usize, &mut app.win.renderer.font, &app.win.renderer.theme);
     }
-
-    // Tool panels
     if app.win.file_manager.visible {
-        app.win.file_manager.render(
-            &mut buffer, width as usize, height as usize,
-            &mut app.win.renderer.font, &app.win.renderer.theme,
-        );
+        app.win.file_manager.render(buffer, width as usize, height as usize, &mut app.win.renderer.font, &app.win.renderer.theme);
     }
     if app.win.git_panel.visible {
-        app.win.git_panel.render(
-            &mut buffer, width as usize, height as usize,
-            &mut app.win.renderer.font, &app.win.renderer.theme,
-        );
+        app.win.git_panel.render(buffer, width as usize, height as usize, &mut app.win.renderer.font, &app.win.renderer.theme);
     }
     if app.win.cicd.visible {
-        app.win.cicd.render(
-            &mut buffer, width as usize, height as usize,
-            &mut app.win.renderer.font, &app.win.renderer.theme,
-        );
+        app.win.cicd.render(buffer, width as usize, height as usize, &mut app.win.renderer.font, &app.win.renderer.theme);
     }
     if app.win.heatmap.visible {
-        app.win.heatmap.render(
-            &mut buffer, width as usize, height as usize,
-            &mut app.win.renderer.font, &app.win.renderer.theme,
-        );
+        app.win.heatmap.render(buffer, width as usize, height as usize, &mut app.win.renderer.font, &app.win.renderer.theme);
     }
     if app.win.docker.visible {
-        app.win.docker.render(
-            &mut buffer, width as usize, height as usize,
-            &mut app.win.renderer.font, &app.win.renderer.theme,
-        );
+        app.win.docker.render(buffer, width as usize, height as usize, &mut app.win.renderer.font, &app.win.renderer.theme);
     }
     if app.win.network_monitor.visible {
-        app.win.network_monitor.render(
-            &mut buffer, width as usize, height as usize,
-            &mut app.win.renderer.font, &app.win.renderer.theme,
-        );
+        app.win.network_monitor.render(buffer, width as usize, height as usize, &mut app.win.renderer.font, &app.win.renderer.theme);
     }
     if app.win.process_tree.visible {
-        app.win.process_tree.render(
-            &mut buffer, width as usize, height as usize,
-            &mut app.win.renderer.font, &app.win.renderer.theme,
-        );
+        app.win.process_tree.render(buffer, width as usize, height as usize, &mut app.win.renderer.font, &app.win.renderer.theme);
     }
     if global_ui && app.review.ui.visible {
-        app.review.render(
-            &mut buffer, width as usize, height as usize,
-            &mut app.win.renderer.font, &app.win.renderer.theme,
-        );
+        app.review.render(buffer, width as usize, height as usize, &mut app.win.renderer.font, &app.win.renderer.theme);
     }
-    // Workflow overlays (wizard, queue editor, compare) and the queue countdown toast.
     if global_ui {
-        crate::workflow::render(&mut app.workflows, &app.agents, &mut app.win.renderer, &mut buffer, width as usize, height as usize);
+        crate::workflow::render(&mut app.workflows, &app.agents, &mut app.win.renderer, buffer, width as usize, height as usize);
     }
     if global_ui && app.mcp.overlay.visible {
         app.mcp.overlay.render(
-            &mut buffer, width as usize, height as usize,
+            buffer, width as usize, height as usize,
             &mut app.win.renderer.font, &app.win.renderer.theme,
             app.mcp.shared.as_deref(), &app.mcp.status,
         );
     }
     if app.win.agents_ui.policy_log.visible {
-        // Beside the dock, not over it: a running countdown stays readable.
         let area = agents_dock_rect.map(|d| crate::ui::kit::Rect::new(d.right(), 0, (width as usize).saturating_sub(d.right()), height as usize));
-        app.win.agents_ui.policy_log.render(&mut buffer, width as usize, height as usize, &mut app.win.renderer.font, &app.win.renderer.theme, area);
+        app.win.agents_ui.policy_log.render(buffer, width as usize, height as usize, &mut app.win.renderer.font, &app.win.renderer.theme, area);
     }
     if app.win.system_info.visible {
-        app.win.system_info.render(
-            &mut buffer, width as usize, height as usize,
-            &mut app.win.renderer.font, &app.win.renderer.theme,
-        );
+        app.win.system_info.render(buffer, width as usize, height as usize, &mut app.win.renderer.font, &app.win.renderer.theme);
     }
     if app.win.port_dashboard.visible {
-        app.win.port_dashboard.render(
-            &mut buffer, width as usize, height as usize,
-            &mut app.win.renderer.font, &app.win.renderer.theme,
-        );
+        app.win.port_dashboard.render(buffer, width as usize, height as usize, &mut app.win.renderer.font, &app.win.renderer.theme);
     }
     if app.win.regex_playground.visible {
-        app.win.regex_playground.render(
-            &mut buffer, width as usize, height as usize,
-            &mut app.win.renderer.font, &app.win.renderer.theme,
-        );
+        app.win.regex_playground.render(buffer, width as usize, height as usize, &mut app.win.renderer.font, &app.win.renderer.theme);
     }
     if app.win.error_notif.visible {
-        app.win.error_notif.render(
-            &mut buffer, width as usize, height as usize,
-            &mut app.win.renderer.font, &app.win.renderer.theme,
-        );
+        app.win.error_notif.render(buffer, width as usize, height as usize, &mut app.win.renderer.font, &app.win.renderer.theme);
     }
     if app.win.teaching.enabled {
         let cw = app.win.renderer.cell_width();
@@ -561,192 +754,110 @@ pub fn redraw(app: &mut App) {
         let pane = app.win.wm.active_pane();
         let cx = pane.terminal.cursor_col * cw;
         let cy = tbh + pane.terminal.cursor_row * ch;
-        app.win.teaching.render(
-            &mut buffer, width as usize, height as usize,
-            &mut app.win.renderer.font, &app.win.renderer.theme, cx, cy,
-        );
+        app.win.teaching.render(buffer, width as usize, height as usize, &mut app.win.renderer.font, &app.win.renderer.theme, cx, cy);
     }
 
-    // Overlay panels (rendered back to front: prefs, ssh, webview, welcome on top)
-    app.win.renderer.render_overlay(&app.win.prefs, &mut buffer, width, height);
+    app.win.renderer.render_overlay(&app.win.prefs, buffer, width, height);
     if app.win.ssh_dialog.visible {
-        app.win.ssh_dialog.render(
-            &mut buffer, width as usize, height as usize,
-            &mut app.win.renderer.font, &app.win.renderer.theme,
-        );
-    }
-    // Browser chrome (toolbar, divider) drawn above the native WebView's area
-    if let (Some(layout), Some(wv)) = (&blayout, &app.win.webview) {
-        crate::network::browser::render(
-            &mut buffer, width as usize, height as usize, layout, &mut app.win.browser, wv,
-            app.win.webview_maximized, &mut app.win.renderer.font, &app.win.renderer.theme,
-        );
+        app.win.ssh_dialog.render(buffer, width as usize, height as usize, &mut app.win.renderer.font, &app.win.renderer.theme);
     }
     if app.win.webview_dialog.visible {
-        app.win.webview_dialog.render(
-            &mut buffer, width as usize, height as usize,
-            &mut app.win.renderer.font, &app.win.renderer.theme,
-        );
+        app.win.webview_dialog.render(buffer, width as usize, height as usize, &mut app.win.renderer.font, &app.win.renderer.theme);
     }
-    // Command Palette — Cmd+P. Rendered above the other tool overlays but
-    // below the Welcome guide.
     if app.win.command_palette.visible {
-        app.win.command_palette.render(
-            &mut buffer, width as usize, height as usize,
+        if let Some(caret) = app.win.command_palette.render_with_ime(
+            buffer, width as usize, height as usize,
             &mut app.win.renderer.font, &app.win.renderer.theme,
-        );
+            ime_arg,
+        ) {
+            super::ime::set_cursor_area(window, &mut app.win.ime_area, (caret.x, caret.y, caret.w, caret.h));
+        }
     }
     if let Some(sel) = app.win.tutorial.picker {
         crate::tools::tutorial::view::draw_picker(
-            sel, &crate::tools::tutorial::TutorialUi::catalog(), &mut buffer, width as usize, height as usize,
+            sel, &crate::tools::tutorial::TutorialUi::catalog(), buffer, width as usize, height as usize,
             &mut app.win.renderer.font, &app.win.renderer.theme,
         );
     }
     if app.win.welcome.visible {
-        app.win.welcome.render(
-            &mut buffer, width as usize, height as usize,
+        app.win.welcome.render_with_keymap(
+            buffer, width as usize, height as usize,
             &mut app.win.renderer.font, &app.win.renderer.theme,
+            &app.keymap,
         );
     }
-
-    // Observer summary overlay
     if let Some(ref summary) = app.win.observer_summary {
         crate::ui::observer_summary::render(
-            &mut buffer, width as usize, height as usize,
+            buffer, width as usize, height as usize,
             &mut app.win.renderer.font, &app.win.renderer.theme, summary, app.observer.enabled,
         );
     }
-
-    // UI Gallery (Help > UI Gallery, or RIFT_UI_GALLERY=1)
     if crate::ui::kit::gallery::visible() {
-        crate::ui::kit::gallery::render(
-            &mut buffer, width as usize, height as usize,
-            &mut app.win.renderer.font, &app.win.renderer.theme,
-        );
+        crate::ui::kit::gallery::render(buffer, width as usize, height as usize, &mut app.win.renderer.font, &app.win.renderer.theme);
     }
-
-    // Smart History Search — full-width bottom panel, drawn after every other overlay.
     if app.win.history.visible {
-        app.win.history.render(
-            &mut buffer, width as usize, height as usize,
-            &mut app.win.renderer.font, &app.win.renderer.theme,
-        );
+        app.win.history.render(buffer, width as usize, height as usize, &mut app.win.renderer.font, &app.win.renderer.theme);
     }
 
-    // Loading spinner for async operations (the AI panel animates its own).
+    // Loading spinners for async operations
     if let Some(ref c) = app.win.ssh_connecting {
         let msg = format!("Connecting to {}@{}:{}", c.req.user, c.req.host, c.req.port);
         let elapsed = app.win.renderer.start_time.elapsed().as_secs_f32();
         let tk = crate::ui::kit::Tokens::new(&app.win.renderer.theme, app.win.renderer.font.cell_width, app.win.renderer.font.cell_height);
-        let mut cx = crate::ui::kit::Ctx::new(&mut buffer, width as usize, height as usize, &mut app.win.renderer.font, &tk);
+        let mut cx = crate::ui::kit::Ctx::new(buffer, width as usize, height as usize, &mut app.win.renderer.font, &tk);
         cx.spinner_toast(&msg, elapsed);
     }
-
-    // Worktree creation for "New Agent" / workflows in progress.
     if let Some(label) = app.agents_rt.progress_label().or_else(|| app.workflows.progress_label()).filter(|_| global_ui) {
         let elapsed = app.win.renderer.start_time.elapsed().as_secs_f32();
         let tk = crate::ui::kit::Tokens::new(&app.win.renderer.theme, app.win.renderer.font.cell_width, app.win.renderer.font.cell_height);
-        let mut cx = crate::ui::kit::Ctx::new(&mut buffer, width as usize, height as usize, &mut app.win.renderer.font, &tk);
+        let mut cx = crate::ui::kit::Ctx::new(buffer, width as usize, height as usize, &mut app.win.renderer.font, &tk);
         cx.spinner_toast(label, elapsed);
     }
 
-    // Inline tab rename field and the right-click menu sit above the overlays.
+    // Transient popovers: inline tab rename field, pane context menu, tab context menu.
     if let Some(ed) = &app.win.mui.tabs.editor {
-        let slot = crate::ui::tabbar::layout(width as usize, app.win.wm.tab_count(), tbh)
-            .tabs
-            .get(ed.idx)
-            .copied();
-        if let Some(slot) = slot {
+        let cw = app.win.renderer.cell_width();
+        let vp = crate::ui::tabbar::layout_scrolled(width as usize, app.win.wm.tab_count(), tbh, cw, app.win.mui.tabs.scroll_offset);
+        if let Some(&(_, slot)) = vp.tabs.iter().find(|&&(idx, _)| idx == ed.idx) {
             crate::ui::tabbar::render_editor(
-                &mut buffer, width as usize, height as usize,
+                buffer, width as usize, height as usize,
                 &mut app.win.renderer.font, &app.win.renderer.theme,
                 ed, &app.win.ime_preedit, slot, tbh,
             );
         }
     }
     if app.win.mui.menu.visible {
-        app.win.mui.menu.render(
-            &mut buffer, width as usize, height as usize,
-            &mut app.win.renderer.font, &app.win.renderer.theme,
-        );
+        app.win.mui.menu.render(buffer, width as usize, height as usize, &mut app.win.renderer.font, &app.win.renderer.theme);
+    }
+    if app.win.tab_menu.visible {
+        app.win.tab_menu.render(buffer, width as usize, height as usize, &mut app.win.renderer.font, &app.win.renderer.theme);
     }
 
-    // Preview-Then-Accept danger confirmation — drawn last, on top of every
-    // other overlay and HUD element, so it can never be obscured.
+    // Dedicated topmost toast layer — rendered AFTER all overlays & menus and BELOW blocking modals.
+    app.win.blocks_ui.toasts.render(
+        buffer, width as usize, height as usize,
+        &mut app.win.renderer.font, &app.win.renderer.theme,
+    );
+
+    // Blocking modals: Preview-Then-Accept and ConfirmModal sit strictly on top.
     if app.win.exec_preview.visible {
-        app.win.exec_preview.render(
-            &mut buffer, width as usize, height as usize,
-            &mut app.win.renderer.font, &app.win.renderer.theme,
-        );
+        app.win.exec_preview.render(buffer, width as usize, height as usize, &mut app.win.renderer.font, &app.win.renderer.theme);
     }
-
-    // Consent / paste / SSH host-key confirmations: topmost of all.
     if app.win.confirm.visible() {
-        app.win.confirm.render(
-            &mut buffer, width as usize, height as usize,
-            &mut app.win.renderer.font, &app.win.renderer.theme,
-        );
+        app.win.confirm.render(buffer, width as usize, height as usize, &mut app.win.renderer.font, &app.win.renderer.theme);
     }
 
-    // Pixel-level opacity fallback (non-macOS only; macOS uses native NSWindow alpha).
-    // With the GPU pipeline the composite shader applies it instead.
-    // (Reads the field directly: a &self method call would conflict with the
-    // live &mut borrow of app.win.surface held by `buffer`.)
-    #[cfg(all(not(target_os = "macos"), feature = "gpu"))]
-    let no_gpu = app.win.gpu_pipeline.is_none();
-    #[cfg(all(not(target_os = "macos"), not(feature = "gpu")))]
-    let no_gpu = true;
-    #[cfg(not(target_os = "macos"))]
-    if app.win.renderer.opacity < 0.99 && no_gpu {
-        let alpha = (app.win.renderer.opacity * 255.0) as u32;
-        for px in buffer.iter_mut() {
-            let r = ((*px >> 16) & 0xff) * alpha / 255;
-            let g = ((*px >> 8) & 0xff) * alpha / 255;
-            let b = (*px & 0xff) * alpha / 255;
-            *px = (r << 16) | (g << 8) | b;
-        }
-    }
-
-    let t_present = std::time::Instant::now();
-    app.win.renderer.prof_add(crate::renderer::Phase::Overlays, t_present - t_overlays);
-
-    // GPU rendering path: terminal layer from instance buffers, UI layer
-    // diff-uploaded from the CPU buffer, effects over the composite.
-    #[cfg(feature = "gpu")]
-    if app.win.gpu_pipeline.is_some() {
-        let effect = app.win.renderer.active_effect();
-        let time = app.win.renderer.start_time.elapsed().as_secs_f32();
-        let opacity = if cfg!(target_os = "macos") { 1.0 } else { app.win.renderer.opacity };
-        let Some(gpu) = app.win.gpu_pipeline.as_mut() else { return };
-        gpu.render_scene(
-            if gpu_text_frame { app.win.renderer.gpu.as_deref_mut() } else { None },
-            &buffer, gpu_text_frame, width, height, effect, time, opacity,
-        );
-        let st = gpu.last;
-        app.win.renderer.prof_add(crate::renderer::Phase::GpuInst, st.t_inst);
-        app.win.renderer.prof_add(crate::renderer::Phase::GpuUi, st.t_ui);
-        drop(buffer);
-        if app.win.renderer.take_redraw_request() {
-            if let Some(w) = &app.win.window { w.request_redraw(); }
-        }
-        finish_frame(app, t_present);
-        return;
-    }
-
-    // Softbuffer fallback
-    if let Err(e) = buffer.present() {
-        log::warn!("softbuffer present failed: {e}");
-    }
-    finish_frame(app, t_present);
+    app.win.renderer.prof_add(crate::renderer::Phase::Overlays, t_overlays.elapsed());
+    FrameKind::Normal
 }
 
 /// Bookkeeping after a normal-mode frame was presented: profiling sample and
 /// the timestamp the PTY-burst coalescing in `about_to_wait` paces against.
-fn finish_frame(app: &mut App, t_present: std::time::Instant) {
+fn finish_frame(app: &mut App, t_present: Instant) {
     app.win.renderer.prof_add(crate::renderer::Phase::Present, t_present.elapsed());
     app.win.renderer.prof_frame_end();
     let s = &mut app.win.sched;
-    s.last_redraw = Some(std::time::Instant::now());
+    s.last_redraw = Some(Instant::now());
     s.redraw_pending = false;
 }
 
@@ -756,14 +867,12 @@ pub fn handle_resize(app: &mut App, width: u32, height: u32) {
     if width == 0 || height == 0 { return; }
     let cw = app.win.renderer.cell_width();
     let ch = app.win.renderer.cell_height();
-    // Same rect the renderer, mouse and IME use.
     let area = app.content_area_for(width as usize, height as usize);
     app.win.wm.pane_inset = app.padding().split_inset();
     if area.width > 0 {
         app.win.wm.resize_to(cw, ch, area);
     }
-    // Whatever moved (dock toggled, browser docked, window resized) changes
-    // pixels outside the damage tracker's view: repaint everything.
+    super::tabs::ensure_active_visible(app);
     app.win.renderer.invalidate_all();
 
     crate::network::browser::apply_bounds(app);
@@ -773,16 +882,20 @@ pub fn handle_resize(app: &mut App, width: u32, height: u32) {
 
 /// Target minimum spacing between redraws while PTY output is streaming
 /// (~vsync at 120Hz); keystroke-driven redraws are not throttled.
-const PTY_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(8);
-/// Safety-net poll while idle. Every producer (PTY/SSH reader, menu callback, AI
-/// and HUD workers) now wakes the loop through the proxy, so this only bounds
-/// the latency of anything that forgot to; idle wakeups stay at <= 1/s.
+const PTY_FRAME_INTERVAL: Duration = Duration::from_millis(8);
+/// Pacing for GPU/CPU shader animations (~60Hz).
+const SHADER_ANIM_INTERVAL: Duration = Duration::from_millis(16);
+/// Pacing for spinner / agent-activity / AI-streaming animations (10Hz).
+const SPINNER_ANIM_INTERVAL: Duration = Duration::from_millis(100);
+/// Safety-net poll while idle (<= 1/s).
 const IDLE_POLL_MS: u64 = 1000;
 
 /// Redraw scheduling state for `about_to_wait` / `redraw`.
 #[derive(Default)]
 pub struct Sched {
-    last_redraw: Option<std::time::Instant>,
+    last_redraw: Option<Instant>,
+    /// Last paced animation frame (shader / spinner / agent-activity).
+    last_anim: Option<Instant>,
     /// PTY output was processed but not yet drawn (throttled).
     redraw_pending: bool,
     /// Last cursor blink phase we requested a redraw for.
@@ -800,72 +913,109 @@ pub fn about_to_wait(app: &mut App, event_loop: &ActiveEventLoop) {
 }
 
 fn about_to_wait_inner(app: &mut App, event_loop: &ActiveEventLoop) {
-    // Windows asked to close by the last handlers (close button, Close Window,
-    // closing a window's last pane, an answered confirmation).
     super::window_ops::flush_closes(app, event_loop);
 
-    // Global work runs with the focused window active.
     app.activate_focused();
     let in_startup = startup_active(app);
 
-    // PTY reader thread calls proxy.send_event(()) which wakes the loop from Wait.
-    // Use 16ms for animations, otherwise a short poll for responsiveness.
+    let now = Instant::now();
     let has_shader = app.all_window_states().any(|w| w.renderer.shader.animating(w.renderer.start_time.elapsed().as_secs_f32()));
     let poll_ms = if has_shader || in_startup { 16 } else { IDLE_POLL_MS };
-    let mut wake_at = std::time::Instant::now() + std::time::Duration::from_millis(poll_ms);
+    let mut wake_at = now + Duration::from_millis(poll_ms);
     event_loop.set_control_flow(ControlFlow::WaitUntil(wake_at));
 
-    // During startup animation, just keep redrawing
     if in_startup {
         app.request_redraw_all();
         return;
     }
 
-    // Poll menu events (menu bar is global: actions act on the focused window)
-    while let Some(action) = app.menubar.poll_event() {
+    // Poll menu events (supports custom Quit -> multi-window running-process check)
+    while let Some(ev) = app.menubar.poll_event_ex() {
         app.activate_focused();
-        shortcuts::handle_menu_action(app, action, event_loop);
+        match ev {
+            MenuBarEvent::Quit => super::window_ops::request_quit(app, event_loop),
+            MenuBarEvent::Action(action) => shortcuts::handle_menu_action(app, action, event_loop),
+        }
     }
     super::window_ops::flush_closes(app, event_loop);
     app.activate_focused();
 
-    // MCP: answer queued requests from connected coding agents (never blocks).
     crate::mcp::host::poll(app);
-
-    // Update checks / background upgrade results (Help > Check for Updates).
     crate::update::ui::poll(app, event_loop);
-
-    // Change Review: collect finished git jobs (snapshots, diffs, reverts).
     crate::review::poll(app);
     crate::workflow::poll(app, &mut wake_at);
     if let Some(d) = app.review.next_deadline() {
         wake_at = wake_at.min(d);
     }
     if app.review.busy() {
-        wake_at = wake_at.min(std::time::Instant::now() + std::time::Duration::from_millis(250));
+        wake_at = wake_at.min(Instant::now() + Duration::from_millis(250));
     }
     event_loop.set_control_flow(ControlFlow::WaitUntil(wake_at));
 
-    // One-time cloud-AI consent prompt (an env API key alone never enables AI).
     crate::ai::consent::maybe_prompt(app);
 
-    // Everything that belongs to a window: webview, SSH, chat, PTY output,
-    // notifications, HUD, overlays, redraw scheduling.
     app.each_window(|app| window_tick(app, event_loop, &mut wake_at));
     app.activate_focused();
 
-    // Agent Mission Control: detection, state machine, notifications (all
-    // windows' panes; the registry is global).
     crate::agents::runtime::poll(app, &mut wake_at);
     event_loop.set_control_flow(ControlFlow::WaitUntil(wake_at));
 }
 
-/// `about_to_wait` work of ONE window (the active one).
-fn window_tick(app: &mut App, event_loop: &ActiveEventLoop, wake_at: &mut std::time::Instant) {
-    let has_shader = app.win.renderer.shader.animating(app.win.renderer.start_time.elapsed().as_secs_f32());
-    if crate::agents::runtime::animating(app) {
-        *wake_at = (*wake_at).min(std::time::Instant::now() + std::time::Duration::from_millis(100));
+/// Poll all visible async dev-tool panels. Returns `(changed, any_loading)`.
+fn poll_async_panels(app: &mut App) -> (bool, bool) {
+    let mut changed = false;
+    let mut loading = false;
+
+    if app.win.git_panel.visible {
+        if app.win.git_panel.poll_async() { changed = true; }
+        loading |= app.win.git_panel.is_loading();
     }
+    if app.win.cicd.visible {
+        if app.win.cicd.poll_async() { changed = true; }
+        loading |= app.win.cicd.is_loading();
+    }
+    if app.win.docker.visible {
+        if app.win.docker.poll_async() { changed = true; }
+        loading |= app.win.docker.is_loading();
+    }
+    if app.win.port_dashboard.visible {
+        if app.win.port_dashboard.poll_async() { changed = true; }
+        loading |= app.win.port_dashboard.is_loading();
+    }
+    if app.win.process_tree.visible {
+        if app.win.process_tree.poll_async() { changed = true; }
+        loading |= app.win.process_tree.is_loading();
+    }
+    if app.win.network_monitor.visible {
+        if app.win.network_monitor.poll_async() { changed = true; }
+        loading |= app.win.network_monitor.is_loading();
+    }
+    if app.win.system_info.visible {
+        if app.win.system_info.poll_async() { changed = true; }
+        loading |= app.win.system_info.is_loading();
+    }
+    if app.win.hud.poll_async() {
+        changed = true;
+    }
+    if app.win.hud_visible && app.win.hud.needs_update() {
+        app.win.hud.set_cwd(super::overlays::active_cwd_path(app));
+        app.win.hud.update();
+    }
+    if app.win.hud_visible {
+        loading |= app.win.hud.is_loading();
+    }
+    (changed, loading)
+}
+
+/// `about_to_wait` work of ONE window (the active one).
+fn window_tick(app: &mut App, event_loop: &ActiveEventLoop, wake_at: &mut Instant) {
+    let now = Instant::now();
+    let has_shader = app.win.renderer.shader.animating(app.win.renderer.start_time.elapsed().as_secs_f32());
+    let agents_anim = crate::agents::runtime::animating(app);
+    if agents_anim {
+        *wake_at = (*wake_at).min(now + SPINNER_ANIM_INTERVAL);
+    }
+
     // Browser: drain webview events (title/url/loading/focus)
     crate::network::browser::poll(app);
 
@@ -882,16 +1032,17 @@ fn window_tick(app: &mut App, event_loop: &ActiveEventLoop, wake_at: &mut std::t
     }
 
     // Poll SSH connection
+    let mut ssh_finished = false;
     if let Some(ref connecting) = app.win.ssh_connecting {
         if let Ok(result) = connecting.rx.try_recv() {
             let info = app.win.ssh_connecting.take().unwrap();
+            ssh_finished = true;
             match result {
                 Ok(ssh) => {
                     let id = app.win.wm.alloc_pane_id();
                     let cols = app.win.wm.active_pane().terminal.cols;
                     let rows = app.win.wm.active_pane().terminal.rows;
                     let pane = Pane::from_ssh(id, cols, rows, ssh);
-                    // Use alias as tab title if set, otherwise user@host:port
                     let title = if !info.req.alias.is_empty() {
                         info.req.alias.clone()
                     } else {
@@ -899,6 +1050,7 @@ fn window_tick(app: &mut App, event_loop: &ActiveEventLoop, wake_at: &mut std::t
                     };
                     app.win.wm.add_ssh_tab(pane, &title);
                     app.win.ssh_dialog.save_host(&info.req);
+                    super::tabs::ensure_active_visible(app);
                     log::info!("SSH: connected as '{}', new tab opened", title);
                 }
                 Err(e) => {
@@ -914,29 +1066,27 @@ fn window_tick(app: &mut App, event_loop: &ActiveEventLoop, wake_at: &mut std::t
         }
     }
 
-    // Chat: drain streamed deltas (the stream thread wakes the loop; the
-    // chat kicks off the Advisor review itself when an answer completes).
+    // Chat / Advisor polling
     let chat_changed = crate::ai::chat::poll(app);
     let advisor_busy = app.win.advisor.is_loading();
     app.win.advisor.poll();
     let advisor_changed = advisor_busy && !app.win.advisor.is_loading();
 
-    // Input the shell refused to read was dropped at the pty high-water mark
-    // (Ctrl+S flow control, a hung program): say so once per episode.
+    // PTY write backpressure warning
     if let Some(msg) = app.win.wm.take_write_errors() {
         log::warn!("{msg}");
-        app.win.blocks_ui.show_toast(msg);
-        app.win.needs_render = true;
+        app.toast(msg, ToastSeverity::Warning);
+        app.request_redraw();
     }
 
     // Process PTY output from all panes
-    let t_pty = std::time::Instant::now();
+    let t_pty = Instant::now();
     let pty_changed = app.win.wm.process_all_output();
     if pty_changed {
         app.win.renderer.prof_add(crate::renderer::Phase::Pty, t_pty.elapsed());
-    }
-    if pty_changed {
-        app.win.wm.sync_theme_colors(&app.win.renderer.theme);
+        // Wake adaptive 1000ms idle agent polling immediately on PTY activity.
+        app.agents_rt.wake_poll();
+        // Theme colors are synced automatically on pane creation & theme change (not in hot loop).
         app.win.wm.flush_all_responses();
         app.update_title();
 
@@ -947,32 +1097,27 @@ fn window_tick(app: &mut App, event_loop: &ActiveEventLoop, wake_at: &mut std::t
             let line: String = crate::terminal::grid::cells_text(&term.grid[row]);
             let trimmed = line.trim();
             if !trimmed.is_empty() {
-                // Observer
                 if app.observer.enabled {
                     app.observer.on_output(trimmed);
                 }
-                // Block tracking (Warp-style command blocks)
                 let scrollback_line = term.scrollback.len() + row;
                 if !term.blocks.osc_seen() {
                     app.win.blocks.on_output_line(trimmed, scrollback_line);
                 }
-                // Error detection (cheap pre-check avoids building context every line)
-                if app.win.error_detector.matches_any(trimmed) {
-                    let recent: Vec<String> = term.grid.iter()
-                        .map(|r| r.iter().map(|c| c.c).collect::<String>())
-                        .collect();
-                    if let Some(err) = app.win.error_detector.check_line(trimmed, scrollback_line, &recent) {
-                        app.win.error_notif.show(err, 10);
-                    }
+                // Lazy error detection: zero grid-line Vec allocations unless a rule actually triggers past cooldown!
+                if let Some(err) = app.win.error_detector.check_line_lazy(trimmed, scrollback_line, || {
+                    term.grid.iter().map(|r| crate::terminal::grid::cells_text(r)).collect()
+                }) {
+                    app.win.error_notif.show(err, 10);
+                    app.win.needs_render = true;
                 }
             }
         }
 
         // Handle OSC 52 clipboard requests + bell for all panes
-        let mut osc52_toast: Option<&str> = None;
+        let mut osc52_toast: Option<(&str, ToastSeverity)> = None;
         for tab in &mut app.win.wm.tabs {
             for pane in tab.panes_mut() {
-                // OSC 52 clipboard
                 if let Some(req) = pane.terminal.clipboard_request.take() {
                     match req {
                         crate::terminal::ClipboardRequest::Set(b64_data) => {
@@ -981,7 +1126,7 @@ fn window_tick(app: &mut App, event_loop: &ActiveEventLoop, wake_at: &mut std::t
                                 .and_then(|bytes| String::from_utf8(bytes).ok());
                             if let Some(text) = decoded {
                                 crate::window::selection::copy_to_clipboard(&text);
-                                osc52_toast = Some("Clipboard set by program");
+                                osc52_toast = Some(("Clipboard set by program", ToastSeverity::Info));
                             }
                         }
                         crate::terminal::ClipboardRequest::Query => {
@@ -992,7 +1137,6 @@ fn window_tick(app: &mut App, event_loop: &ActiveEventLoop, wake_at: &mut std::t
                             }
                         }
                         crate::terminal::ClipboardRequest::Blocked { query, oversized } => {
-                            // Toast once per kind per run; never spam.
                             let (flag, msg) = if query {
                                 (&mut app.osc52_warned.0, "A program asked to read your clipboard \u{2014} blocked (set [security] osc52 in config.toml)")
                             } else if oversized {
@@ -1002,12 +1146,11 @@ fn window_tick(app: &mut App, event_loop: &ActiveEventLoop, wake_at: &mut std::t
                             };
                             if !*flag {
                                 *flag = true;
-                                osc52_toast = Some(msg);
+                                osc52_toast = Some((msg, ToastSeverity::Warning));
                             }
                         }
                     }
                 }
-                // Bell → request attention (dock bounce on macOS)
                 if pane.terminal.bell {
                     pane.terminal.bell = false;
                     #[cfg(target_os = "macos")]
@@ -1019,8 +1162,8 @@ fn window_tick(app: &mut App, event_loop: &ActiveEventLoop, wake_at: &mut std::t
                 }
             }
         }
-        if let Some(msg) = osc52_toast {
-            app.win.blocks_ui.show_toast(msg);
+        if let Some((msg, sev)) = osc52_toast {
+            app.toast(msg, sev);
             app.win.needs_render = true;
         }
 
@@ -1043,8 +1186,7 @@ fn window_tick(app: &mut App, event_loop: &ActiveEventLoop, wake_at: &mut std::t
             }
         }
 
-        // OSC 9 / OSC 777 desktop notifications (AI agents' "needs you" signal):
-        // always drained; posted only when the user can't already see the pane.
+        // OSC 9 / OSC 777 desktop notifications
         {
             let focused = app.win.window_focused;
             let active_tab = app.win.wm.active_tab;
@@ -1054,22 +1196,15 @@ fn window_tick(app: &mut App, event_loop: &ActiveEventLoop, wake_at: &mut std::t
                 for (pi, pane) in tab.panes_mut().into_iter().enumerate() {
                     let notes = pane.terminal.take_notifications();
                     let visible = ti == active_tab && (!zoomed || pi == active_leaf);
-                    if notes.is_empty() {
-                        continue;
-                    }
-                    // Agent panes: Mission Control classifies the notification and posts its own.
+                    if notes.is_empty() { continue; }
                     if crate::agents::runtime::route_notifications(
-                        &mut app.agents, app.config.agents.notify, pane.id, &notes, std::time::Instant::now(),
+                        &mut app.agents, app.config.agents.notify, pane.id, &notes, Instant::now(),
                     ) {
                         continue;
                     }
-                    if focused && visible {
-                        continue;
-                    }
+                    if focused && visible { continue; }
                     for n in notes {
-                        if posted >= 3 {
-                            break; // per-pass cap: a misbehaving program can't spam the desktop
-                        }
+                        if posted >= 3 { break; }
                         posted += 1;
                         let title = if n.title.is_empty() { "rift" } else { n.title.as_str() };
                         crate::tools::notify::Notifier::send(title, &n.body);
@@ -1083,20 +1218,18 @@ fn window_tick(app: &mut App, event_loop: &ActiveEventLoop, wake_at: &mut std::t
         app.win.timewarp.capture(&pane.terminal.grid, pane.terminal.cursor_row, pane.terminal.cursor_col);
     }
 
-    // Update HUD system info periodically
-    app.win.hud.poll();
-    if app.win.hud_visible && app.win.hud.needs_update() {
-        app.win.hud.update();
-    }
+    // Poll async dev-tool panels & HUD
+    let (async_changed, async_loading) = poll_async_panels(app);
 
     // Scrollbar auto-hide, drag-select auto-scroll, tab-list bookkeeping.
     if let Some(t) = super::mouse::tick(app) {
         *wake_at = (*wake_at).min(t);
-        event_loop.set_control_flow(ControlFlow::WaitUntil(*wake_at));
     }
 
-    // Error notification auto-dismiss
+    // Error notification auto-dismiss (redraw only if visibility flipped)
+    let err_was = app.win.error_notif.visible;
     app.win.error_notif.tick();
+    let err_changed = err_was != app.win.error_notif.visible;
 
     // Teaching mode poll LLM response
     app.win.teaching.poll();
@@ -1107,46 +1240,37 @@ fn window_tick(app: &mut App, event_loop: &ActiveEventLoop, wake_at: &mut std::t
     // Inline AI: background fix / `#` results, failure detection, spinner
     crate::ai::inline::tick(app, wake_at);
 
-    // Request redraw if anything needs it
-    let ssh_pending = app.win.ssh_connecting.is_some();
-    // Streaming answers animate (caret, spinner); redraw while they run.
-    let ai_waiting = app.win.chat.animating() || chat_changed || advisor_changed || (advisor_busy && app.win.chat.visible);
-    let any_overlay = app.win.prefs.visible
-        || app.win.confirm.visible()
-        || app.win.welcome.visible
-        || app.win.ssh_dialog.visible
-        || app.win.autocomplete.visible
-        || app.win.compare_view.visible
-        || app.win.command_palette.visible
-        || app.win.search.visible
-        || app.win.file_manager.visible
-        || app.win.git_panel.visible
-        || app.win.cicd.visible
-        || app.win.heatmap.visible
-        || app.win.docker.visible
-        || app.win.network_monitor.visible
-        || app.win.process_tree.visible
-        // Global overlays are drawn in the focused window only.
-        || (app.is_focused_window() && (app.mcp.overlay.visible || app.review.ui.visible || app.workflows.overlay_visible()))
-        || app.win.agents_ui.policy_log.visible
-        || app.win.system_info.visible
-        || app.win.port_dashboard.visible
-        || app.win.regex_playground.visible
-        || app.win.error_notif.visible
-        || app.win.history.visible
-        || app.win.teaching.enabled
-        || app.win.tutorial.animating();
-    let timewarp_active = app.win.timewarp_browser.active;
-    let agents_anim = crate::agents::runtime::animating(app);
-
-    if has_shader || ssh_pending || ai_waiting || any_overlay || timewarp_active || app.win.hud_visible || agents_anim {
+    // ── Paced Animation & Event-Driven Redraw Scheduling ──
+    // Static overlays (Welcome, Prefs, Confirm, Search, Palette, Git, FileManager,
+    // History, TimeWarp, HUD, etc.) do NOT spin-redraw while idle!
+    let immediate = ssh_finished || chat_changed || advisor_changed || async_changed || err_changed || app.win.needs_render;
+    let mut requested = immediate;
+    if immediate {
         app.request_redraw();
-        return;
     }
 
-    // Cursor blink (Bar/Underline, ~2Hz): only redraw on phase flips; the
-    // renderer repaints just the cursor row.
-    let blink_style = {
+    let ssh_pending = app.win.ssh_connecting.is_some();
+    let ai_waiting = app.win.chat.animating() || (advisor_busy && app.win.chat.visible);
+    let tutorial_anim = app.win.tutorial.animating();
+    let slow_anim = agents_anim || ssh_pending || ai_waiting || tutorial_anim || async_loading;
+
+    if has_shader || slow_anim {
+        let interval = if has_shader { SHADER_ANIM_INTERVAL } else { SPINNER_ANIM_INTERVAL };
+        let due = app.win.sched.last_anim.map_or(true, |t| now.duration_since(t) >= interval);
+        if due {
+            app.win.sched.last_anim = Some(now);
+            if !requested {
+                app.request_redraw();
+                requested = true;
+            }
+            *wake_at = (*wake_at).min(now + interval);
+        } else if let Some(last) = app.win.sched.last_anim {
+            *wake_at = (*wake_at).min(last + interval);
+        }
+    }
+
+    // Cursor blink (Bar/Underline, ~2Hz) — honored only when cursor_blink is enabled.
+    let blink_style = app.win.cursor_blink && {
         let t = &app.win.wm.active_pane().terminal;
         t.cursor_visible
             && !t.is_scrolled_back()
@@ -1161,46 +1285,46 @@ fn window_tick(app: &mut App, event_loop: &ActiveEventLoop, wake_at: &mut std::t
             sched.last_blink_phase = Some(phase);
             blink_due = true;
         }
-        let next = app.win.renderer.start_time
-            + std::time::Duration::from_secs_f32((phase + 1) as f32 / 2.0);
+        let next = app.win.renderer.start_time + Duration::from_secs_f32((phase + 1) as f32 / 2.0);
         *wake_at = (*wake_at).min(next);
     }
 
     // PTY bursts: everything pending was just parsed above; draw at most once
-    // per PTY_FRAME_INTERVAL while output keeps streaming.
+    // per PTY_FRAME_INTERVAL while output keeps streaming (never throttled down
+    // to slow_anim's 100ms cadence or dropped when slow_anim ends mid-interval).
     if pty_changed { app.win.sched.redraw_pending = true; }
     let (pending, last) = (app.win.sched.redraw_pending, app.win.sched.last_redraw);
     let sync_hold = app.win.wm.active_pane().terminal.sync_remaining();
     if let Some(rem) = sync_hold.filter(|_| pending) {
-        *wake_at = (*wake_at).min(std::time::Instant::now() + rem);
+        *wake_at = (*wake_at).min(now + rem);
     }
     if pending && sync_hold.is_none() {
         let ready_at = last.map(|t| t + PTY_FRAME_INTERVAL);
         match ready_at {
-            Some(t) if t > std::time::Instant::now() => *wake_at = (*wake_at).min(t),
+            Some(t) if t > now => *wake_at = (*wake_at).min(t),
             _ => {
-                app.request_redraw();
+                if !requested {
+                    app.request_redraw();
+                    requested = true;
+                }
                 app.win.sched.redraw_pending = false;
                 blink_due = false;
             }
         }
     }
-    if blink_due {
+    if blink_due && !requested {
         app.request_redraw();
     }
     event_loop.set_control_flow(ControlFlow::WaitUntil(*wake_at));
 }
 
 fn load_icon_from_png(png_data: &[u8]) -> Option<winit::window::Icon> {
-    // Minimal PNG decoder for the embedded icon (RGBA, non-interlaced)
     if png_data.len() < 33 || &png_data[0..8] != b"\x89PNG\r\n\x1a\n" {
         return None;
     }
-    // Read IHDR
     let width = u32::from_be_bytes([png_data[16], png_data[17], png_data[18], png_data[19]]);
     let height = u32::from_be_bytes([png_data[20], png_data[21], png_data[22], png_data[23]]);
 
-    // Collect all IDAT chunks
     let mut idat_data = Vec::new();
     let mut pos = 8;
     while pos + 12 <= png_data.len() {
@@ -1212,23 +1336,35 @@ fn load_icon_from_png(png_data: &[u8]) -> Option<winit::window::Icon> {
         pos += 12 + chunk_len;
     }
 
-    // Decompress
     use std::io::Read;
     let mut decoder = flate2::read::ZlibDecoder::new(&idat_data[..]);
     let mut raw = Vec::new();
     decoder.read_to_end(&mut raw).ok()?;
 
-    // Unfilter (filter type 0 = None for our generated icon)
     let stride = (width as usize) * 4;
     let mut rgba = Vec::with_capacity((width * height * 4) as usize);
     for row in 0..height as usize {
-        let offset = row * (stride + 1) + 1; // skip filter byte
+        let offset = row * (stride + 1) + 1;
         if offset + stride <= raw.len() {
             rgba.extend_from_slice(&raw[offset..offset + stride]);
         }
     }
 
     winit::window::Icon::from_rgba(rgba, width, height).ok()
+}
+
+/// Compute inclusive `(min_abs, max_abs)` bounds of visible rows for O(log M)
+/// binary-search lookup into `SearchOverlay::visible_matches`.
+fn visible_abs_bounds(row_abs: &[Option<usize>]) -> Option<(usize, usize)> {
+    let mut min_v = usize::MAX;
+    let mut max_v = 0usize;
+    let mut any = false;
+    for r in row_abs.iter().flatten().copied() {
+        min_v = min_v.min(r);
+        max_v = max_v.max(r);
+        any = true;
+    }
+    any.then_some((min_v, max_v))
 }
 
 // ── GPU renderer glue ──
@@ -1261,8 +1397,7 @@ fn init_gpu(app: &mut App, window: &Arc<winit::window::Window>) {
     }
 }
 
-/// Search-match highlights of the active pane as per-row quads (the
-/// selection is part of the cell pass, see `Renderer::set_selection`).
+/// Search-match highlights of the active pane as per-row quads (O(log M) via `visible_matches`).
 #[cfg(feature = "gpu")]
 fn gpu_highlights(
     wm: &crate::window::WindowManager,
@@ -1274,8 +1409,7 @@ fn gpu_highlights(
     let tab = wm.active_tab();
     let pane_idx = tab.active;
     let mut out = Vec::new();
-    let want_search = search.visible && !search.matches.is_empty();
-    if !want_search {
+    if !search.visible || search.matches.is_empty() {
         return (pane_idx, out);
     }
     let cw = renderer.cell_width().max(1);
@@ -1286,16 +1420,19 @@ fn gpu_highlights(
         .unwrap_or(content_area);
     let max_col = rect.width / cw;
     let row_abs = crate::blocks_ui::view::view_abs_rows(&wm.active_pane().terminal);
-    if want_search {
-        let accent = renderer.theme.cursor;
-        for (i, m) in search.matches.iter().enumerate() {
-            let Some(row) = row_abs.iter().position(|r| *r == Some(m.row)) else { continue };
-            let is_current = i == search.current_match;
-            let (c, a) = if is_current { (accent, 120u8) } else { (crate::ui::dim(accent, 0.3), 60u8) };
-            let c1 = m.col_end.min(max_col);
-            if c1 > m.col_start {
-                out.push(HlRect { row, c0: m.col_start, c1, rgba: [c.0, c.1, c.2, a] });
-            }
+    let Some((min_abs, max_abs)) = visible_abs_bounds(&row_abs) else {
+        return (pane_idx, out);
+    };
+    let accent = renderer.theme.cursor;
+    let (base_idx, vis_matches) = search.visible_matches(min_abs, max_abs);
+    for (offset, m) in vis_matches.iter().enumerate() {
+        let i = base_idx + offset;
+        let Some(row) = row_abs.iter().position(|r| *r == Some(m.row)) else { continue };
+        let is_current = i == search.current_match;
+        let (c, a) = if is_current { (accent, 120u8) } else { (crate::ui::dim(accent, 0.3), 60u8) };
+        let c1 = m.col_end.min(max_col);
+        if c1 > m.col_start {
+            out.push(HlRect { row, c0: m.col_start, c1, rgba: [c.0, c.1, c.2, a] });
         }
     }
     (pane_idx, out)

@@ -797,7 +797,7 @@ fn par_vs_single_passes() {
     let (w, h) = (3834usize, 2160usize);
     let a: Vec<u32> = (0..w * h).map(|i| (i as u32).wrapping_mul(2654435761)).collect();
     let mut b = vec![0u32; w * h];
-    let mut best = |name: &str, f: &mut dyn FnMut()| {
+    let best = |name: &str, f: &mut dyn FnMut()| {
         let mut m = f64::MAX;
         for _ in 0..15 {
             let t = Instant::now();
@@ -821,4 +821,113 @@ fn par_vs_single_passes() {
     best("diff parallel", &mut || {
         std::hint::black_box(super::gpu::diff_rows_for_test(&a, &c, w, h).len());
     });
+}
+
+#[test]
+fn terminal_only_path_skips_ui_upload_and_matches_cpu() {
+    let Some(mut r) = Rig::new(60, 20, &font_path(), true) else { return };
+    r.feed(b"first line\r\nsecond line\r\n");
+    // Initial full frame populates both terminal and UI layers.
+    let (g0, s0) = r.gpu_frame();
+    let c0 = r.cpu_frame();
+    assert_eq!(diff(&g0, &c0, r.w, 1).bad, 0, "initial frame mismatch");
+    assert!(s0.ui_bytes > 0);
+    assert!(!r.gpu.ui_dirty());
+
+    // Terminal-only mutation (typing a few chars): UI layer is clean so
+    // `render_terminal_only` returns false and GPU skips `sync_ui` completely.
+    r.feed(b"hello gpu fast path");
+    let ui_needed = r.gpu.render_terminal_only(
+        &r.wm, r.area, r.w as u32, r.h as u32, false, SplitUiState::default(),
+    );
+    assert!(!ui_needed, "plain terminal output should not dirty the UI layer");
+    let st = r
+        .dev
+        .frame_opt(r.gpu.gpu.as_deref_mut(), None, true, r.w as u32, r.h as u32, None, 0.0)
+        .expect("terminal-only gpu frame");
+    assert_eq!(st.ui_bytes, 0, "ui_dirty == false must upload 0 UI bytes");
+    assert_eq!(st.ui_rects, 0);
+    let g1 = r.dev.read_pixels().expect("readback");
+    let c1 = r.cpu_frame();
+    assert_eq!(diff(&g1, &c1, r.w, 1).bad, 0, "terminal-only frame diverged from CPU");
+
+    // Marking UI dirty forces full UI repaint on next check.
+    r.gpu.mark_ui_dirty();
+    assert!(r.gpu.render_terminal_only(
+        &r.wm, r.area, r.w as u32, r.h as u32, false, SplitUiState::default(),
+    ));
+}
+
+#[test]
+fn scroll_shift_reuses_slots_and_matches_cpu() {
+    let Some(mut r) = Rig::new(60, 20, &font_path(), false) else { return };
+    let mut init = String::new();
+    for i in 0..20 {
+        init.push_str(&format!("\x1b[3{}mline {i:03} content\x1b[0m\r\n", 1 + (i % 6)));
+    }
+    r.feed(init.as_bytes());
+    let (g0, _) = r.gpu_frame();
+    let c0 = r.cpu_frame();
+    assert_eq!(diff(&g0, &c0, r.w, 1).bad, 0, "pre-scroll mismatch");
+
+    // Scroll up by 3 lines: shifted rows should be reused without full rebuild.
+    let before_built = r.gpu.gpu.as_ref().unwrap().rows_built;
+    r.feed(b"new line A\r\nnew line B\r\nnew line C\r\n");
+    let (g1, _) = r.gpu_frame();
+    let c1 = r.cpu_frame();
+    let after_built = r.gpu.gpu.as_ref().unwrap().rows_built;
+    assert!(
+        after_built - before_built <= 6,
+        "expected <= 6 rebuilt rows on 3-line scroll, rebuilt {}",
+        after_built - before_built
+    );
+    assert_eq!(diff(&g1, &c1, r.w, 1).bad, 0, "post-scroll GPU frame diverged from CPU");
+}
+
+#[test]
+fn startup_splash_then_first_terminal_frame_renders_non_white() {
+    let Some(mut r) = Rig::new(60, 20, &font_path(), true) else { return };
+    let (w, h) = (r.w, r.h);
+    let (wu, hu) = (w as u32, h as u32);
+    assert!(!r.dev.ui_valid_for(wu, hu), "fresh GPU must not report UI layer valid");
+
+    // 1. Startup splash opaque frame (mirrors `FrameKind::Opaque` -> `render_frame`).
+    let mut splash_buf = vec![0u32; w * h];
+    {
+        let (cw, ch) = (r.gpu.cell_width(), r.gpu.cell_height());
+        let tk = crate::ui::kit::Tokens::new(&r.gpu.theme, cw, ch);
+        let secondary = r.gpu.theme.palette[6];
+        let mut cx = crate::ui::kit::Ctx::new(&mut splash_buf, w, h, &mut r.gpu.font, &tk);
+        crate::ui::splash::draw(&mut cx, 0.45, secondary, "v0.5.0 | test");
+    }
+    r.dev.frame(None, &splash_buf, false, wu, hu, None, 0.45).expect("splash frame");
+    // An opaque UI texture must NEVER be treated as a valid keyed UI layer for
+    // the terminal-only fast path (otherwise it would cover the terminal).
+    assert!(!r.dev.ui_valid_for(wu, hu), "opaque splash frame must not satisfy keyed ui_valid_for");
+    let splash_px = r.dev.read_pixels().expect("splash readback");
+    let white_count = splash_px.iter().filter(|&&px| px == 0x00ff_ffff).count();
+    assert!(white_count < splash_px.len() / 2, "startup splash rendered white screen");
+    let bg_px = crate::ui::pack(r.gpu.theme.bg.0, r.gpu.theme.bg.1, r.gpu.theme.bg.2);
+    assert!(splash_px.iter().any(|&px| px == bg_px), "splash missing theme background");
+    assert!(splash_px.iter().any(|&px| px != bg_px), "splash missing logo foreground");
+
+    // 2. Transition from splash to first normal terminal frame (keyed UI + GPU text).
+    r.feed(b"user@host:~$ echo hello rift\r\nhello rift\r\n");
+    let (g0, _) = r.gpu_frame();
+    let c0 = r.cpu_frame();
+    assert!(r.dev.ui_valid_for(wu, hu), "keyed normal frame must mark ui_valid_for");
+    assert_eq!(diff(&g0, &c0, w, 1).bad, 0, "first normal GPU frame diverged from CPU");
+    let term_white = g0.iter().filter(|&&px| px == 0x00ff_ffff).count();
+    assert!(term_white < g0.len() / 10, "first normal frame rendered white screen");
+    assert!(g0.iter().any(|&px| px != bg_px), "first normal frame has no visible glyphs/tabbar");
+
+    // 3. Subsequent terminal-only fast-path frame reuses keyed UI with zero UI upload.
+    r.feed(b"next prompt$ ");
+    let need_ui = r.gpu.render_terminal_only(&r.wm, r.area, wu, hu, false, SplitUiState::default());
+    assert!(!need_ui);
+    let st = r.dev.frame_opt(r.gpu.gpu.as_deref_mut(), None, true, wu, hu, None, 1.5).expect("fast path");
+    assert_eq!(st.ui_bytes, 0);
+    let g1 = r.dev.read_pixels().expect("fast path readback");
+    let c1 = r.cpu_frame();
+    assert_eq!(diff(&g1, &c1, w, 1).bad, 0, "post-splash terminal-only frame diverged from CPU");
 }

@@ -65,16 +65,16 @@ actions! {
     SplitRight,     "split_right",     "Split pane left/right",              Passthrough, ["cmd+d"], ["super+d"];
     SplitDown,      "split_down",      "Split pane top/bottom",              Passthrough, ["mod+shift+d", "mod+shift+-"], ["ctrl+shift+d"];
     Search,         "search",          "Search scrollback",                  Passthrough, ["cmd+f", "mod+shift+f"], ["ctrl+shift+f", "super+f"];
-    CommandPalette, "command_palette", "Command palette",                    Passthrough, ["cmd+p"], ["super+p"];
+    CommandPalette, "command_palette", "Command palette",                    Passthrough, ["cmd+shift+p", "cmd+p"], ["ctrl+shift+p", "super+p"];
     HistorySearch,  "history_search",  "Smart history search",               Passthrough, ["cmd+y"], ["ctrl+alt+r"];
     Autocomplete,   "autocomplete",    "Autocomplete suggestions",           Passthrough, ["cmd+."], ["ctrl+shift+space"];
-    NewTab,         "new_tab",         "New tab",                            Essential,   ["mod+shift+t"], ["ctrl+shift+t"];
+    NewTab,         "new_tab",         "New tab",                            Essential,   ["cmd+t", "mod+shift+t"], ["ctrl+shift+t"];
     CloseTab,       "close_tab",       "Close tab",                          Essential,   ["mod+shift+w"], ["ctrl+shift+w"];
     NewWindow,      "new_window",      "New window",                         Essential,   ["cmd+n"], ["super+n"];
     CloseWindow,    "close_window",    "Close window",                       Essential,   ["cmd+alt+w"], ["ctrl+alt+shift+w"];
     PrevTab,        "prev_tab",        "Previous tab",                       Essential,   ["mod+shift+[", "ctrl+shift+tab"], ["ctrl+shift+[", "ctrl+shift+tab"];
     NextTab,        "next_tab",        "Next tab",                           Essential,   ["mod+shift+]", "ctrl+tab"], ["ctrl+shift+]", "ctrl+tab"];
-    Preferences,    "preferences",     "Preferences",                        Passthrough, ["mod+shift+,"], ["ctrl+shift+,"];
+    Preferences,    "preferences",     "Preferences",                        Passthrough, ["cmd+,", "mod+shift+,"], ["ctrl+shift+,"];
     Welcome,        "welcome",         "Welcome guide / shortcut help",      Passthrough, ["mod+shift+/"], ["ctrl+shift+/"];
     Recording,      "recording",       "Toggle session recording",           Passthrough, ["mod+shift+r"], ["ctrl+shift+r"];
     TimeWarp,       "time_warp",       "Time warp (history replay)",         Passthrough, ["mod+shift+z"], ["ctrl+shift+z"];
@@ -92,7 +92,7 @@ actions! {
     Regex,          "regex",           "Regex playground",                   Passthrough, ["mod+shift+x"], ["ctrl+shift+x"];
     SecretMask,     "secret_mask",     "Secret masking",                     Passthrough, ["mod+shift+m"], ["ctrl+shift+m"];
     AuditLog,       "audit_log",       "Audit log",                          Passthrough, ["mod+shift+u"], ["ctrl+shift+u"];
-    Broadcast,      "broadcast",       "Broadcast input to all panes",       Passthrough, ["mod+shift+p"], ["ctrl+shift+p"];
+    Broadcast,      "broadcast",       "Broadcast input to all panes",       Passthrough, ["mod+alt+i"], ["ctrl+alt+i"];
     Observer,       "observer",        "Observer summary",                   Passthrough, ["mod+shift+n"], ["ctrl+shift+n"];
     ReviewChanges,  "review_changes",  "Review: changes since checkpoint",   Passthrough, ["mod+shift+j"], ["ctrl+shift+j"];
     ReviewMark,     "review_mark",     "Review: mark checkpoint",            Passthrough, [], [];
@@ -111,6 +111,74 @@ actions! {
     EffectIntensityUp,   "effect_intensity_up",   "Effect intensity +",      Passthrough, ["ctrl+shift+="], ["ctrl+shift+="];
     EffectIntensityDown, "effect_intensity_down", "Effect intensity -",      Passthrough, ["ctrl+shift+-"], ["ctrl+shift+-"];
 }
+
+/// Extended rebindable navigation & utility actions (kept in a separate enum
+/// from [`Action`] for zero-conflict Wave 1/Wave 2 integration).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ExtendedAction {
+    Tab1,
+    Tab2,
+    Tab3,
+    Tab4,
+    Tab5,
+    Tab6,
+    Tab7,
+    Tab8,
+    Tab9,
+    ClearBuffer,
+    BlockJumpPrev,
+    BlockJumpNext,
+}
+
+#[allow(dead_code)]
+impl ExtendedAction {
+    /// 0-based tab index for `Tab1`..`Tab9`.
+    pub fn tab_index(self) -> Option<usize> {
+        Some(match self {
+            Self::Tab1 => 0,
+            Self::Tab2 => 1,
+            Self::Tab3 => 2,
+            Self::Tab4 => 3,
+            Self::Tab5 => 4,
+            Self::Tab6 => 5,
+            Self::Tab7 => 6,
+            Self::Tab8 => 7,
+            Self::Tab9 => 8,
+            _ => return None,
+        })
+    }
+}
+
+#[allow(dead_code)]
+pub struct ExtendedActionDef {
+    pub action: ExtendedAction,
+    pub name: &'static str,
+    pub desc: &'static str,
+    pub guard: Guard,
+    pub mac: &'static [&'static str],
+    pub other: &'static [&'static str],
+}
+
+impl ExtendedActionDef {
+    pub fn defaults(&self) -> &'static [&'static str] {
+        if cfg!(target_os = "macos") { self.mac } else { self.other }
+    }
+}
+
+pub const EXTENDED_ACTIONS: &[ExtendedActionDef] = &[
+    ExtendedActionDef { action: ExtendedAction::Tab1, name: "tab_1", desc: "Jump to tab 1", guard: Guard::Essential, mac: &["cmd+1"], other: &["alt+1"] },
+    ExtendedActionDef { action: ExtendedAction::Tab2, name: "tab_2", desc: "Jump to tab 2", guard: Guard::Essential, mac: &["cmd+2"], other: &["alt+2"] },
+    ExtendedActionDef { action: ExtendedAction::Tab3, name: "tab_3", desc: "Jump to tab 3", guard: Guard::Essential, mac: &["cmd+3"], other: &["alt+3"] },
+    ExtendedActionDef { action: ExtendedAction::Tab4, name: "tab_4", desc: "Jump to tab 4", guard: Guard::Essential, mac: &["cmd+4"], other: &["alt+4"] },
+    ExtendedActionDef { action: ExtendedAction::Tab5, name: "tab_5", desc: "Jump to tab 5", guard: Guard::Essential, mac: &["cmd+5"], other: &["alt+5"] },
+    ExtendedActionDef { action: ExtendedAction::Tab6, name: "tab_6", desc: "Jump to tab 6", guard: Guard::Essential, mac: &["cmd+6"], other: &["alt+6"] },
+    ExtendedActionDef { action: ExtendedAction::Tab7, name: "tab_7", desc: "Jump to tab 7", guard: Guard::Essential, mac: &["cmd+7"], other: &["alt+7"] },
+    ExtendedActionDef { action: ExtendedAction::Tab8, name: "tab_8", desc: "Jump to tab 8", guard: Guard::Essential, mac: &["cmd+8"], other: &["alt+8"] },
+    ExtendedActionDef { action: ExtendedAction::Tab9, name: "tab_9", desc: "Jump to last / 9th tab", guard: Guard::Essential, mac: &["cmd+9"], other: &["alt+9"] },
+    ExtendedActionDef { action: ExtendedAction::ClearBuffer, name: "clear_buffer", desc: "Clear terminal scrollback", guard: Guard::Passthrough, mac: &["cmd+alt+k"], other: &["ctrl+shift+backspace"] },
+    ExtendedActionDef { action: ExtendedAction::BlockJumpPrev, name: "block_jump_prev", desc: "Jump to previous command block", guard: Guard::Passthrough, mac: &["cmd+shift+up"], other: &["ctrl+shift+up"] },
+    ExtendedActionDef { action: ExtendedAction::BlockJumpNext, name: "block_jump_next", desc: "Jump to next command block", guard: Guard::Passthrough, mac: &["cmd+shift+down"], other: &["ctrl+shift+down"] },
+];
 
 /// Chords owned by other modules; listed for documentation only (not rebindable).
 pub const FIXED: &[(&str, &str, &str)] = &[
@@ -280,6 +348,8 @@ pub struct Keymap {
     map: HashMap<Chord, Action>,
     /// Effective chord list per action (defaults or user override).
     chords: Vec<(Action, Vec<Chord>, bool)>,
+    ext_map: HashMap<Chord, ExtendedAction>,
+    ext_chords: Vec<(ExtendedAction, Vec<Chord>, bool)>,
 }
 
 impl Default for Keymap {
@@ -303,28 +373,50 @@ impl Keymap {
             }
             chords.push((def.action, list, false));
         }
-        for (name, specs) in overrides {
-            let Some(def) = ACTIONS.iter().find(|d| d.name == name.as_str()) else {
-                log::warn!("[keybindings] unknown action '{name}'");
-                continue;
-            };
+        let mut ext_chords: Vec<(ExtendedAction, Vec<Chord>, bool)> = Vec::new();
+        for def in EXTENDED_ACTIONS {
             let mut list = Vec::new();
-            for s in specs {
-                if s.is_empty() || s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("unbound") {
-                    continue;
-                }
+            for s in def.defaults() {
                 match Chord::parse(s) {
                     Ok(c) => list.push(c),
-                    Err(e) => log::warn!("[keybindings] {name} = \"{s}\": {e}"),
+                    Err(e) => log::error!("built-in keybinding {}={s}: {e}", def.name),
                 }
             }
-            if let Some(slot) = chords.iter_mut().find(|(a, _, _)| *a == def.action) {
-                slot.1 = list;
-                slot.2 = true;
+            ext_chords.push((def.action, list, false));
+        }
+        for (name, specs) in overrides {
+            let parse_specs = |specs: &[String], name: &str| {
+                let mut list = Vec::new();
+                for s in specs {
+                    if s.is_empty() || s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("unbound") {
+                        continue;
+                    }
+                    match Chord::parse(s) {
+                        Ok(c) => list.push(c),
+                        Err(e) => log::warn!("[keybindings] {name} = \"{s}\": {e}"),
+                    }
+                }
+                list
+            };
+            if let Some(def) = ACTIONS.iter().find(|d| d.name == name.as_str()) {
+                let list = parse_specs(specs, name);
+                if let Some(slot) = chords.iter_mut().find(|(a, _, _)| *a == def.action) {
+                    slot.1 = list;
+                    slot.2 = true;
+                }
+            } else if let Some(def) = EXTENDED_ACTIONS.iter().find(|d| d.name == name.as_str()) {
+                let list = parse_specs(specs, name);
+                if let Some(slot) = ext_chords.iter_mut().find(|(a, _, _)| *a == def.action) {
+                    slot.1 = list;
+                    slot.2 = true;
+                }
+            } else {
+                log::warn!("[keybindings] unknown action '{name}'");
             }
         }
         // User overrides win over built-in chords bound to other actions.
         let mut map = HashMap::new();
+        let mut ext_map = HashMap::new();
         for pass_user in [false, true] {
             for (a, list, user) in &chords {
                 if *user != pass_user {
@@ -332,10 +424,24 @@ impl Keymap {
                 }
                 for c in list {
                     map.insert(c.clone(), *a);
+                    if pass_user {
+                        ext_map.remove(c);
+                    }
+                }
+            }
+            for (a, list, user) in &ext_chords {
+                if *user != pass_user {
+                    continue;
+                }
+                for c in list {
+                    ext_map.insert(c.clone(), *a);
+                    if pass_user {
+                        map.remove(c);
+                    }
                 }
             }
         }
-        Keymap { map, chords }
+        Keymap { map, chords, ext_map, ext_chords }
     }
 
     pub fn lookup(&self, chord: &Chord) -> Option<Action> {
@@ -348,9 +454,47 @@ impl Keymap {
         Some((a, chord))
     }
 
+    #[allow(dead_code)]
+    pub fn lookup_extended_chord(&self, chord: &Chord) -> Option<ExtendedAction> {
+        self.ext_map.get(chord).copied()
+    }
+
+    #[allow(dead_code)]
+    pub fn lookup_extended(&self, event: &KeyEvent, m: ModifiersState) -> Option<(ExtendedAction, Chord)> {
+        let chord = chord_of(event, m)?;
+        let a = self.lookup_extended_chord(&chord)?;
+        Some((a, chord))
+    }
+
     /// Chords currently bound to `action`, formatted for display.
     pub fn display(&self, action: Action) -> String {
         self.chords
+            .iter()
+            .find(|(a, _, _)| *a == action)
+            .map(|(_, l, _)| l.iter().map(Chord::display).collect::<Vec<_>>().join(", "))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "(unbound)".into())
+    }
+
+    /// Primary display label for an action (empty string when unbound), suited
+    /// for menu items, context menus, command palette, and preferences.
+    pub fn label_for(&self, action: Action) -> String {
+        self.primary(action).unwrap_or_default()
+    }
+
+    /// Primary display label for an extended action (empty when unbound).
+    pub fn label_for_extended(&self, action: ExtendedAction) -> String {
+        self.ext_chords
+            .iter()
+            .find(|(a, _, _)| *a == action)
+            .and_then(|(_, l, _)| l.first())
+            .map(Chord::display)
+            .unwrap_or_default()
+    }
+
+    /// All chords bound to an extended action, formatted for `--list-keybindings`.
+    pub fn display_extended(&self, action: ExtendedAction) -> String {
+        self.ext_chords
             .iter()
             .find(|(a, _, _)| *a == action)
             .map(|(_, l, _)| l.iter().map(Chord::display).collect::<Vec<_>>().join(", "))
@@ -374,6 +518,16 @@ impl Keymap {
                 "{:<22} {:<34} {}{}\n",
                 def.name,
                 self.display(def.action),
+                def.desc,
+                if user { " [custom]" } else { "" }
+            ));
+        }
+        for def in EXTENDED_ACTIONS {
+            let user = self.ext_chords.iter().any(|(a, _, u)| *a == def.action && *u);
+            out.push_str(&format!(
+                "{:<22} {:<34} {}{}\n",
+                def.name,
+                self.display_extended(def.action),
                 def.desc,
                 if user { " [custom]" } else { "" }
             ));
@@ -500,5 +654,46 @@ mod tests {
             let def = ACTIONS.iter().find(|d| d.name == name).expect(name);
             assert_eq!(def.guard, Guard::Essential, "{name}");
         }
+    }
+
+    #[test]
+    fn commercial_defaults_and_extended_actions_have_no_duplicates() {
+        for mac in [true, false] {
+            let mut seen: HashMap<Chord, &str> = HashMap::new();
+            for d in ACTIONS {
+                for s in if mac { d.mac } else { d.other } {
+                    let c = Chord::parse(&s.replace("mod", if mac { "cmd" } else { "ctrl" })).unwrap();
+                    if let Some(prev) = seen.insert(c, d.name) {
+                        panic!("chord {s} bound to both {prev} and {} (mac={mac})", d.name);
+                    }
+                }
+            }
+            for d in EXTENDED_ACTIONS {
+                for s in if mac { d.mac } else { d.other } {
+                    let c = Chord::parse(&s.replace("mod", if mac { "cmd" } else { "ctrl" })).unwrap();
+                    if let Some(prev) = seen.insert(c, d.name) {
+                        panic!("extended chord {s} bound to both {prev} and {} (mac={mac})", d.name);
+                    }
+                }
+            }
+        }
+        let km = Keymap::default();
+        if cfg!(target_os = "macos") {
+            assert_eq!(km.lookup(&Chord::parse("cmd+t").unwrap()), Some(Action::NewTab));
+            assert_eq!(km.lookup(&Chord::parse("cmd+,").unwrap()), Some(Action::Preferences));
+            assert_eq!(km.lookup(&Chord::parse("cmd+shift+p").unwrap()), Some(Action::CommandPalette));
+            assert_eq!(km.lookup_extended_chord(&Chord::parse("cmd+1").unwrap()), Some(ExtendedAction::Tab1));
+            assert_eq!(km.lookup_extended_chord(&Chord::parse("cmd+9").unwrap()), Some(ExtendedAction::Tab9));
+            assert_eq!(km.lookup_extended_chord(&Chord::parse("cmd+alt+k").unwrap()), Some(ExtendedAction::ClearBuffer));
+            assert_eq!(km.lookup_extended_chord(&Chord::parse("cmd+shift+up").unwrap()), Some(ExtendedAction::BlockJumpPrev));
+            assert_eq!(km.label_for(Action::NewTab), "Cmd+T");
+            assert_eq!(km.label_for_extended(ExtendedAction::Tab1), "Cmd+1");
+        } else {
+            assert_eq!(km.lookup(&Chord::parse("ctrl+shift+p").unwrap()), Some(Action::CommandPalette));
+            assert_eq!(km.lookup_extended_chord(&Chord::parse("alt+1").unwrap()), Some(ExtendedAction::Tab1));
+            assert_eq!(km.lookup_extended_chord(&Chord::parse("ctrl+shift+up").unwrap()), Some(ExtendedAction::BlockJumpPrev));
+        }
+        assert!(km.table().contains("tab_1"));
+        assert!(km.table().contains("clear_buffer"));
     }
 }

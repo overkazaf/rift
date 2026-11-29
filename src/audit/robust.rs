@@ -1,5 +1,5 @@
 //! Item 10: resize extremes, tab churn, closing panes while output streams, PTY lifetime.
-use super::{pane, pane_id, Soft};
+use super::{pane, Soft};
 use crate::terminal::Terminal;
 use crate::window::tab::{MinSize, SplitDir};
 use crate::window::{PaneRect, WindowManager};

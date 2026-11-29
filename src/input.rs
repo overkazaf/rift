@@ -294,6 +294,185 @@ pub fn take_forwarded(key: PhysicalKey) -> bool {
     FORWARDED.with(|f| f.borrow_mut().remove(&key))
 }
 
+/// Clear transient keyboard state (Alt-side tracking and forwarded-press set)
+/// when a window loses OS focus so stale modifiers/releases never leak across
+/// focus transitions.
+#[allow(dead_code)]
+pub fn reset_focus_state() {
+    ALT_SIDES.store(0, Ordering::Relaxed);
+    FORWARDED.with(|f| f.borrow_mut().clear());
+}
+
+// ───────────────────────── mouse reporting ─────────────────────────
+
+use crate::terminal::{MouseEncoding, MouseMode};
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MouseBtn {
+    Left,
+    Middle,
+    Right,
+    WheelUp,
+    WheelDown,
+}
+
+impl MouseBtn {
+    fn base_code(self) -> u8 {
+        match self {
+            MouseBtn::Left => 0,
+            MouseBtn::Middle => 1,
+            MouseBtn::Right => 2,
+            MouseBtn::WheelUp => 64,
+            MouseBtn::WheelDown => 65,
+        }
+    }
+
+    fn is_wheel(self) -> bool {
+        matches!(self, MouseBtn::WheelUp | MouseBtn::WheelDown)
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MouseAction {
+    Press(MouseBtn),
+    Release(MouseBtn),
+    Move,
+}
+
+fn mouse_mod_bits(mods: Mods) -> u8 {
+    (if mods.shift { 4 } else { 0 })
+        | (if mods.alt { 8 } else { 0 })
+        | (if mods.ctrl { 16 } else { 0 })
+}
+
+fn format_mouse_packet(encoding: MouseEncoding, cb: u8, col: usize, row: usize, release: bool) -> Vec<u8> {
+    match encoding {
+        MouseEncoding::Sgr => {
+            let suffix = if release { 'm' } else { 'M' };
+            format!("\x1b[<{cb};{};{}{suffix}", col + 1, row + 1).into_bytes()
+        }
+        MouseEncoding::Default => {
+            let coord = |v: usize| (32usize.saturating_add(v).saturating_add(1)).min(255) as u8;
+            vec![0x1b, b'[', b'M', 32u8.saturating_add(cb), coord(col), coord(row)]
+        }
+    }
+}
+
+/// Stateless terminal mouse-protocol encoder covering Press, Release, Drag,
+/// Hover and Wheel across `MouseMode::{Press, ButtonTrack, AnyEvent}` and
+/// `MouseEncoding::{Default, Sgr}`.
+#[allow(dead_code)]
+pub fn encode_mouse_event(
+    action: MouseAction,
+    pressed: Option<MouseBtn>,
+    row: usize,
+    col: usize,
+    mods: Mods,
+    mode: MouseMode,
+    encoding: MouseEncoding,
+) -> Option<Vec<u8>> {
+    if mode == MouseMode::None {
+        return None;
+    }
+    let mb = mouse_mod_bits(mods);
+    match action {
+        MouseAction::Press(btn) => {
+            let cb = btn.base_code() | mb;
+            Some(format_mouse_packet(encoding, cb, col, row, false))
+        }
+        MouseAction::Release(btn) => {
+            if btn.is_wheel() {
+                return None;
+            }
+            let cb = match encoding {
+                MouseEncoding::Sgr => btn.base_code() | mb,
+                MouseEncoding::Default => 3 | mb,
+            };
+            Some(format_mouse_packet(encoding, cb, col, row, true))
+        }
+        MouseAction::Move => match mode {
+            MouseMode::None | MouseMode::Press => None,
+            MouseMode::ButtonTrack => {
+                let btn = pressed.filter(|b| !b.is_wheel())?;
+                let cb = 32 | btn.base_code() | mb;
+                Some(format_mouse_packet(encoding, cb, col, row, false))
+            }
+            MouseMode::AnyEvent => {
+                let code = pressed.filter(|b| !b.is_wheel()).map_or(3, MouseBtn::base_code);
+                let cb = 32 | code | mb;
+                Some(format_mouse_packet(encoding, cb, col, row, false))
+            }
+        },
+    }
+}
+
+/// Stateful per-window mouse tracker: remembers the currently held button and
+/// deduplicates repeated motion events within the same terminal cell.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MouseTracker {
+    pressed: Option<MouseBtn>,
+    last_cell: Option<(usize, usize)>,
+}
+
+#[allow(dead_code)]
+impl MouseTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn pressed(&self) -> Option<MouseBtn> {
+        self.pressed
+    }
+
+    pub fn reset(&mut self) {
+        self.pressed = None;
+        self.last_cell = None;
+    }
+
+    pub fn encode(
+        &mut self,
+        action: MouseAction,
+        row: usize,
+        col: usize,
+        mods: Mods,
+        mode: MouseMode,
+        encoding: MouseEncoding,
+    ) -> Option<Vec<u8>> {
+        if mode == MouseMode::None {
+            self.reset();
+            return None;
+        }
+        match action {
+            MouseAction::Press(btn) => {
+                if !btn.is_wheel() {
+                    self.pressed = Some(btn);
+                    self.last_cell = Some((row, col));
+                }
+                encode_mouse_event(action, self.pressed, row, col, mods, mode, encoding)
+            }
+            MouseAction::Release(btn) => {
+                if self.pressed == Some(btn) {
+                    self.pressed = None;
+                    self.last_cell = None;
+                }
+                encode_mouse_event(action, self.pressed, row, col, mods, mode, encoding)
+            }
+            MouseAction::Move => {
+                if self.last_cell == Some((row, col)) {
+                    return None;
+                }
+                let out = encode_mouse_event(action, self.pressed, row, col, mods, mode, encoding);
+                if out.is_some() {
+                    self.last_cell = Some((row, col));
+                }
+                out
+            }
+        }
+    }
+}
+
 // ───────────────────────── helpers ─────────────────────────
 
 /// US-layout shifted character for ASCII symbols/letters.
@@ -1118,5 +1297,95 @@ mod tests {
         assert_eq!(enc(&ctrl(c('a')), &kopts(0)), "\x01");
         // only flag 2/4/16 without 1 or 8 behaves like legacy
         assert_eq!(enc(&ctrl(c('a')), &kopts(2)), "\x01");
+    }
+
+    // ---- mouse reporting & focus reset ----
+
+    #[test]
+    fn mouse_sgr_press_drag_release_and_modifiers() {
+        let mut tr = MouseTracker::new();
+        let none = Mods::default();
+        // Press left at (row=4, col=9) -> 1-based (10, 5)
+        assert_eq!(
+            tr.encode(MouseAction::Press(MouseBtn::Left), 4, 9, none, MouseMode::ButtonTrack, MouseEncoding::Sgr),
+            Some(b"\x1b[<0;10;5M".to_vec())
+        );
+        // Same-cell motion is deduplicated.
+        assert_eq!(
+            tr.encode(MouseAction::Move, 4, 9, none, MouseMode::ButtonTrack, MouseEncoding::Sgr),
+            None
+        );
+        // Moving to (4, 10) emits button-0 drag (32).
+        assert_eq!(
+            tr.encode(MouseAction::Move, 4, 10, none, MouseMode::ButtonTrack, MouseEncoding::Sgr),
+            Some(b"\x1b[<32;11;5M".to_vec())
+        );
+        // Release emits lowercase 'm'.
+        assert_eq!(
+            tr.encode(MouseAction::Release(MouseBtn::Left), 4, 10, none, MouseMode::ButtonTrack, MouseEncoding::Sgr),
+            Some(b"\x1b[<0;11;5m".to_vec())
+        );
+        // Motion with no button held is silent in ButtonTrack.
+        assert_eq!(
+            tr.encode(MouseAction::Move, 5, 10, none, MouseMode::ButtonTrack, MouseEncoding::Sgr),
+            None
+        );
+        // Hover in AnyEvent emits 35 (32 + 3).
+        assert_eq!(
+            tr.encode(MouseAction::Move, 5, 10, none, MouseMode::AnyEvent, MouseEncoding::Sgr),
+            Some(b"\x1b[<35;11;6M".to_vec())
+        );
+        // Right click with Ctrl+Alt (+16+8 = 24, +2 = 26).
+        let ca = Mods { ctrl: true, alt: true, ..none };
+        assert_eq!(
+            tr.encode(MouseAction::Press(MouseBtn::Right), 0, 0, ca, MouseMode::Press, MouseEncoding::Sgr),
+            Some(b"\x1b[<26;1;1M".to_vec())
+        );
+        assert_eq!(
+            tr.encode(MouseAction::Release(MouseBtn::Right), 0, 0, ca, MouseMode::Press, MouseEncoding::Sgr),
+            Some(b"\x1b[<26;1;1m".to_vec())
+        );
+    }
+
+    #[test]
+    fn mouse_default_x10_encoding_and_clamping() {
+        let mut tr = MouseTracker::new();
+        let m = Mods { shift: true, ..Mods::default() };
+        // Middle press + Shift (1 | 4 = 5 -> 32+5 = 37)
+        assert_eq!(
+            tr.encode(MouseAction::Press(MouseBtn::Middle), 2, 3, m, MouseMode::ButtonTrack, MouseEncoding::Default),
+            Some(vec![0x1b, b'[', b'M', 37, 36, 35])
+        );
+        // Release in X10 uses button code 3 | shift (7 -> 39).
+        assert_eq!(
+            tr.encode(MouseAction::Release(MouseBtn::Middle), 2, 3, m, MouseMode::ButtonTrack, MouseEncoding::Default),
+            Some(vec![0x1b, b'[', b'M', 39, 36, 35])
+        );
+        // Huge coordinates saturate at 255.
+        let pkt = encode_mouse_event(
+            MouseAction::Press(MouseBtn::WheelUp),
+            None,
+            500,
+            600,
+            Mods::default(),
+            MouseMode::Press,
+            MouseEncoding::Default,
+        )
+        .unwrap();
+        assert_eq!(pkt, vec![0x1b, b'[', b'M', 32 + 64, 255, 255]);
+        // Wheel never emits release.
+        assert_eq!(
+            encode_mouse_event(MouseAction::Release(MouseBtn::WheelDown), None, 0, 0, Mods::default(), MouseMode::Press, MouseEncoding::Sgr),
+            None
+        );
+    }
+
+    #[test]
+    fn reset_focus_state_clears_alt_and_forwarded() {
+        ALT_SIDES.store(3, Ordering::Relaxed);
+        note_forwarded(PhysicalKey::Code(KeyCode::KeyA), true);
+        reset_focus_state();
+        assert_eq!(current_alt_side(), AltSide::Unknown);
+        assert!(!take_forwarded(PhysicalKey::Code(KeyCode::KeyA)));
     }
 }

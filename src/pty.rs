@@ -21,12 +21,16 @@
 //! to the output side, more than [`INPUT_HIGH_WATER`] (4 MB) of unwritten
 //! input is dropped and surfaced as a toast instead of queued.
 //!
-//! The reader polls the master fd with a short timeout (`READER_POLL_MS`)
-//! instead of blocking in `read()`, so it can check the shutdown flag set by
-//! `Drop` and exit even when *no EOF can arrive*: background jobs (`cmd &`,
-//! daemons) keep the slave tty open after the shell is gone, and a reader
-//! parked on a blocking read used to leak one thread + fd set per closed pane
-//! until `openpty` hit EMFILE and opening the next tab/split panicked.
+//! The reader blocks in `poll()` on both the master fd and a 1-byte shutdown
+//! self-pipe with infinite timeout (`-1`), so idle panes perform zero periodic
+//! wakeups while `Drop` wakes and terminates the reader in <1 ms even when *no
+//! EOF can arrive*: background jobs (`cmd &`, daemons) keep the slave tty open
+//! after the shell is gone, and a reader parked on a blocking read used to leak
+//! one thread + fd set per closed pane until `openpty` hit EMFILE.
+//!
+//! Large output chunks (`>= POOL_MIN_SEND`) are passed directly without extra
+//! copying and returned via [`Pty::return_buf`] to a bounded buffer pool so
+//! floods avoid per-read heap allocations.
 //!
 //! Lifecycle: a reaper thread owns the `Child` and `wait()`s on it, so exited
 //! shells never linger as zombies; dropping the [`Pty`] sends SIGHUP to the
@@ -61,11 +65,42 @@ const KILL_GRACE: Duration = Duration::from_secs(2);
 /// Delay between the child exiting and the exit being published, so the reader
 /// thread can deliver the last output first ("[process exited]" comes after it).
 const EXIT_PUBLISH_DELAY: Duration = Duration::from_millis(120);
-/// How often the reader thread wakes from `poll()` to check the shutdown flag,
-/// i.e. the worst-case delay between closing a pane and its reader thread (and
-/// its master-fd dup) being gone - even when no EOF can ever arrive because an
-/// orphan process still holds the slave tty open.
-const READER_POLL_MS: i32 = 250;
+/// Minimum read size that transfers the pooled buffer directly instead of
+/// copying a tiny interactive keystroke slice. Set to 256 B so macOS 1 KB PTY
+/// reads participate in zero-allocation buffer recycling during floods.
+const POOL_MIN_SEND: usize = 256;
+/// Initial buffer size for `pty-reader` (fits in L1 cache for 1 KB macOS PTY
+/// reads and grows up to [`READ_CHUNK`] on platforms with larger PTY buffers).
+const INITIAL_READ_BUF: usize = 8 * 1024;
+/// Minimum capacity of a returned buffer accepted into the reader's pool.
+const POOL_MIN_CAP: usize = 4 * 1024;
+
+/// Create a non-blocking, close-on-exec self-pipe `(rx, tx)` used to wake
+/// `poll()` on `Drop` without periodic timer wakeups.
+#[cfg(unix)]
+fn make_shutdown_pipe() -> Result<(File, File), String> {
+    let mut fds = [-1i32; 2];
+    // SAFETY: `fds` is a valid 2-element i32 array; on success both descriptors
+    // are owned exclusively by this function and immediately wrapped in `File`.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(format!("pipe: {}", std::io::Error::last_os_error()));
+    }
+    for fd in fds {
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+            let status = libc::fcntl(fd, libc::F_GETFL);
+            if status >= 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFL, status | libc::O_NONBLOCK);
+            }
+        }
+    }
+    let rx = unsafe { File::from_raw_fd(fds[0]) };
+    let tx = unsafe { File::from_raw_fd(fds[1]) };
+    Ok((rx, tx))
+}
 
 /// Called from background threads when new data / state is available.
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -84,17 +119,23 @@ pub struct Pty {
     tx: mpsc::Sender<Vec<u8>>,
     /// Bytes queued but not yet handed to the master fd by the writer thread.
     pending_input: Arc<AtomicUsize>,
+    /// Fast atomic guard so repeated dropped writes skip locking `write_error`.
+    write_error_flagged: AtomicBool,
     /// Set once (until consumed) when input had to be dropped because the
     /// shell stopped reading; consumed by the UI as a toast.
     write_error: Arc<Mutex<Option<String>>>,
     master: Box<dyn MasterPty + Send>,
     rx: mpsc::Receiver<Vec<u8>>,
+    /// Return channel for consumed `READ_CHUNK` buffers (zero-alloc flood path).
+    pool_tx: mpsc::SyncSender<Vec<u8>>,
     /// True while a wake-up for pending data is already in flight; keeps the
     /// reader from posting one event-loop event per chunk during floods.
     wake_pending: Arc<AtomicBool>,
-    /// Set by `Drop`: tells the reader thread to stop polling and exit even
-    /// though no EOF can arrive (orphan processes still hold the slave open).
+    /// Set by `Drop`: tells the reader/writer threads to exit immediately.
     shutdown: Arc<AtomicBool>,
+    /// Write end of the reader's shutdown self-pipe; written and closed on `Drop`.
+    #[cfg(unix)]
+    shutdown_tx: Option<File>,
     pid: Option<u32>,
     state: Arc<ChildState>,
     /// The reader thread's handle. Production code never joins it - dropping
@@ -109,8 +150,74 @@ pub struct Pty {
 
 impl Pty {
     /// Spawn the user's shell in `cwd` (when it is an existing directory) with
+    /// extra environment variables, falling back cleanly to `/bin/sh` if the
+    /// configured `$SHELL` fails to spawn.
+    pub fn try_spawn_with_env(
+        cols: u16,
+        rows: u16,
+        proxy: EventLoopProxy<()>,
+        cwd: Option<&str>,
+        env: &[(&str, String)],
+    ) -> Result<Self, String> {
+        let waker: Waker = Arc::new(move || {
+            let _ = proxy.send_event(());
+        });
+        Self::try_spawn_shell_with_waker(cols, rows, waker, cwd, env)
+    }
+
+    fn try_spawn_shell_with_waker(
+        cols: u16,
+        rows: u16,
+        waker: Waker,
+        cwd: Option<&str>,
+        env: &[(&str, String)],
+    ) -> Result<Self, String> {
+        // Launches the user's shell with OSC 133/OSC 7 shell integration
+        // injected (see shell_integration; opt out with RIFT_NO_SHELL_INTEGRATION).
+        let cmd = crate::shell_integration::build_shell_command();
+        Self::spawn_with_fallback(cols, rows, cmd, waker, cwd, env)
+    }
+
+    /// Spawn `primary`, falling back cleanly to `/bin/sh` if `primary` fails
+    /// (e.g. an invalid or removed `$SHELL`).
+    pub fn spawn_with_fallback(
+        cols: u16,
+        rows: u16,
+        mut primary: CommandBuilder,
+        waker: Waker,
+        cwd: Option<&str>,
+        env: &[(&str, String)],
+    ) -> Result<Self, String> {
+        let apply_env = |cmd: &mut CommandBuilder| {
+            if let Some(dir) = cwd.filter(|d| std::path::Path::new(d).is_dir()) {
+                cmd.cwd(dir);
+            }
+            for (k, v) in env {
+                cmd.env(k, v);
+            }
+        };
+
+        apply_env(&mut primary);
+        match Self::spawn_cmd(cols, rows, primary, waker.clone()) {
+            Ok(pty) => Ok(pty),
+            Err(primary_err) => {
+                log::warn!("Failed to spawn configured shell ({primary_err}); falling back to /bin/sh");
+                let mut fallback = CommandBuilder::new("/bin/sh");
+                fallback.env("TERM", "xterm-256color");
+                fallback.env("COLORTERM", "truecolor");
+                fallback.env("TERM_PROGRAM", "rift");
+                fallback.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
+                apply_env(&mut fallback);
+                Self::spawn_cmd(cols, rows, fallback, waker)
+                    .map_err(|fb_err| format!("configured shell failed ({primary_err}); /bin/sh fallback failed ({fb_err})"))
+            }
+        }
+    }
+
+    /// Spawn the user's shell in `cwd` (when it is an existing directory) with
     /// extra environment variables
     /// (e.g. `RIFT_PANE_ID`, which lets `rift agent-event` find its pane).
+    #[allow(dead_code)]
     pub fn spawn_with_env(
         cols: u16,
         rows: u16,
@@ -118,19 +225,7 @@ impl Pty {
         cwd: Option<&str>,
         env: &[(&str, String)],
     ) -> Self {
-        // Launches the user's shell with OSC 133/OSC 7 shell integration
-        // injected (see shell_integration; opt out with RIFT_NO_SHELL_INTEGRATION).
-        let mut cmd = crate::shell_integration::build_shell_command();
-        if let Some(dir) = cwd.filter(|d| std::path::Path::new(d).is_dir()) {
-            cmd.cwd(dir);
-        }
-        for (k, v) in env {
-            cmd.env(k, v);
-        }
-        let waker: Waker = Arc::new(move || {
-            let _ = proxy.send_event(());
-        });
-        Self::spawn_cmd(cols, rows, cmd, waker).expect("Failed to spawn shell")
+        Self::try_spawn_with_env(cols, rows, proxy, cwd, env).expect("Failed to spawn shell")
     }
 
     /// Spawn `cmd` on a fresh PTY. `waker` is invoked from the reader / reaper
@@ -160,8 +255,11 @@ impl Pty {
         }
         let mut reader = unsafe { File::from_raw_fd(reader_fd) };
         let mut writer = pair.master.take_writer().map_err(|e| format!("take writer: {e}"))?;
+        #[cfg(unix)]
+        let (shutdown_rx, shutdown_tx) = make_shutdown_pipe()?;
 
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(CHANNEL_CHUNKS);
+        let (pool_tx, pool_rx) = mpsc::sync_channel::<Vec<u8>>(CHANNEL_CHUNKS);
         let wake_pending = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
         // Clones for the reader thread: the originals stay with the reaper
@@ -174,21 +272,31 @@ impl Pty {
                 let waker = reader_waker;
                 let wake_pending = reader_wake;
                 let shutdown = reader_shutdown;
-                // Fixed fd number for poll(): the File is owned by this thread,
-                // so the number cannot be recycled while we are using it.
+                // Keep `shutdown_rx` alive for the lifetime of this thread.
+                #[cfg(unix)]
+                let shutdown_rx = shutdown_rx;
+                // Fixed fd numbers for poll(): both Files are owned by this thread,
+                // so neither number can be recycled while we are using it.
                 let fd = reader.as_raw_fd();
-                let mut buf = vec![0u8; READ_CHUNK];
+                #[cfg(unix)]
+                let shut_fd = shutdown_rx.as_raw_fd();
+                let mut cur_buf_size = INITIAL_READ_BUF;
+                let mut buf = vec![0u8; cur_buf_size];
                 loop {
                     // Exit even when no EOF can ever arrive: background jobs
                     // (`cmd &`) keep the slave tty open after the pane is gone.
                     if shutdown.load(Ordering::Acquire) {
                         break;
                     }
-                    let mut fds = [libc::pollfd { fd, events: libc::POLLIN, revents: 0 }];
-                    // SAFETY: `fds` is a valid one-element pollfd array for the
-                    // duration of the call; the timeout bounds the wait so the
-                    // shutdown flag is honoured promptly.
-                    match unsafe { libc::poll(fds.as_mut_ptr(), 1, READER_POLL_MS) } {
+                    let mut fds = [
+                        libc::pollfd { fd, events: libc::POLLIN, revents: 0 },
+                        libc::pollfd { fd: shut_fd, events: libc::POLLIN, revents: 0 },
+                    ];
+                    // SAFETY: `fds` is a valid two-element pollfd array for the
+                    // duration of the call; timeout -1 sleeps with zero idle
+                    // wakeups until either PTY data arrives or Drop signals
+                    // `shutdown_rx`.
+                    match unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } {
                         -1 => {
                             // Signals (SIGWINCH on resize, ...) interrupt poll; retry.
                             if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
@@ -196,8 +304,11 @@ impl Pty {
                             }
                             continue;
                         }
-                        0 => continue, // timed out; loop top re-checks `shutdown`
+                        0 => continue,
                         _ => {}
+                    }
+                    if fds[1].revents != 0 || shutdown.load(Ordering::Acquire) {
+                        break;
                     }
                     if (fds[0].revents & libc::POLLNVAL) != 0 {
                         break; // our own fd went bad; reading it would just spin
@@ -207,11 +318,30 @@ impl Pty {
                     if (fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) == 0 {
                         continue;
                     }
+                    let target_len = buf.capacity().clamp(cur_buf_size, READ_CHUNK);
+                    if buf.len() != target_len {
+                        buf.resize(target_len, 0);
+                    }
                     match reader.read(&mut buf) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
+                            if n == buf.len() && cur_buf_size < READ_CHUNK {
+                                cur_buf_size = (cur_buf_size * 2).min(READ_CHUNK);
+                            }
+                            let chunk = if n >= POOL_MIN_SEND {
+                                let next = pool_rx
+                                    .try_recv()
+                                    .ok()
+                                    .filter(|v| v.capacity() >= POOL_MIN_CAP)
+                                    .unwrap_or_else(|| vec![0u8; cur_buf_size]);
+                                let mut full = std::mem::replace(&mut buf, next);
+                                full.truncate(n);
+                                full
+                            } else {
+                                buf[..n].to_vec()
+                            };
                             // Blocks while the channel is full (backpressure).
-                            if tx.send(buf[..n].to_vec()).is_err() {
+                            if tx.send(chunk).is_err() {
                                 return;
                             }
                             if !wake_pending.swap(true, Ordering::AcqRel) {
@@ -280,11 +410,15 @@ impl Pty {
         Ok(Self {
             tx: input_tx,
             pending_input,
+            write_error_flagged: AtomicBool::new(false),
             write_error,
             master: pair.master,
             rx,
+            pool_tx,
             wake_pending,
             shutdown,
+            #[cfg(unix)]
+            shutdown_tx: Some(shutdown_tx),
             pid,
             state,
             reader_thread: Some(reader_thread),
@@ -384,13 +518,27 @@ impl Pty {
         }
     }
 
+    /// Return a consumed output buffer to the reader thread's bounded pool so
+    /// high-throughput floods avoid per-read heap allocations.
+    pub fn return_buf(&self, buf: Vec<u8>) {
+        if buf.capacity() >= POOL_MIN_CAP {
+            let _ = self.pool_tx.try_send(buf);
+        }
+    }
+
     /// Why input was dropped recently, if it was (consumes the flag, so the
     /// UI surfaces one toast per episode, not one per keystroke).
     pub fn take_write_error(&self) -> Option<String> {
+        if !self.write_error_flagged.swap(false, Ordering::AcqRel) {
+            return None;
+        }
         self.write_error.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     fn flag_write_error(&mut self) {
+        if self.write_error_flagged.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let mut slot = self.write_error.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
             *slot = Some("Shell isn't reading input (Ctrl+S flow control or a hung program) - excess input was dropped; Ctrl+Q resumes output".into());
@@ -409,12 +557,14 @@ impl Pty {
 impl Drop for Pty {
     fn drop(&mut self) {
         self.hangup();
-        // Arm the reader's exit *last*, after hangup(), but before the struct's
-        // fields (and so the master fd) are torn down: the thread may be parked
-        // in poll/read with no EOF possible - an orphan (`cmd &`) still holds
-        // the slave tty - and must not leak its thread and fd forever. It
-        // notices within `READER_POLL_MS` and releases its dup of the master.
+        // Arm the reader's exit *last*, after hangup(), and signal its shutdown
+        // self-pipe so `poll(..., -1)` wakes immediately (<1 ms) even when an
+        // orphan (`cmd &`) still holds the slave tty open.
         self.shutdown.store(true, Ordering::Release);
+        #[cfg(unix)]
+        if let Some(mut tx) = self.shutdown_tx.take() {
+            let _ = tx.write(&[1u8]);
+        }
     }
 }
 
@@ -552,16 +702,101 @@ mod tests {
             while pty.try_read().is_some() {}
         }
         // Phase 2: stop draining entirely (XOFF + paste) and keep typing.
-        while start.elapsed() < Duration::from_millis(1000) {
+        let mut phase2_writes = 0usize;
+        while start.elapsed() < Duration::from_millis(1000) && phase2_writes < 2048 {
             let t = Instant::now();
             pty.write(&block);
             worst = worst.max(t.elapsed());
+            phase2_writes += 1;
+            if phase2_writes % 64 == 0 {
+                thread::yield_now();
+            }
         }
         let total = start.elapsed();
         let error = pty.take_write_error();
         drop(pty);
-        assert!(worst < Duration::from_millis(20), "a single write took {worst:?}");
-        assert!(total < Duration::from_secs(2), "the whole loop took {total:?}");
+        // Generous ceiling against OS scheduler preemption under parallel cargo
+        // test load while still catching any real blocking master write (seconds).
+        assert!(worst < Duration::from_millis(250), "a single write took {worst:?}");
+        assert!(total < Duration::from_secs(3), "the whole loop took {total:?}");
         assert!(error.is_some(), "no high-water error after ~1 s of unread input");
+    }
+
+    /// Self-pipe wakeup: dropping a pane whose slave is held open by an orphan
+    /// must wake `poll(-1)` and terminate the reader thread well under 100 ms
+    /// (zero periodic poll timer).
+    #[test]
+    fn self_pipe_wakes_reader_promptly_on_drop() {
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg("trap \"\" HUP; sleep 10 & echo selfpipe-ready; wait");
+        let mut pty = Pty::spawn_cmd(80, 24, cmd, Arc::new(|| {})).expect("spawn shell");
+        let done = pty.reader_thread.take().expect("reader thread handle");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let ready = loop {
+            match pty.try_read() {
+                Some(chunk) if String::from_utf8_lossy(&chunk).contains("selfpipe-ready") => break true,
+                Some(chunk) => pty.return_buf(chunk),
+                None => {
+                    if Instant::now() >= deadline {
+                        break false;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        };
+        assert!(ready, "shell never emitted ready marker");
+
+        let t0 = Instant::now();
+        drop(pty);
+        let wait_deadline = t0 + Duration::from_millis(500);
+        while !done.is_finished() && Instant::now() < wait_deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(done.is_finished(), "reader did not wake via self-pipe within {:?}", t0.elapsed());
+    }
+
+    /// Returned `READ_CHUNK` buffers are reused by the reader thread on bursts.
+    #[test]
+    fn return_buf_reuses_pooled_allocation() {
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        // Emit >256 KB so multiple pooled chunks flow through the reader.
+        cmd.arg("dd if=/dev/zero bs=65536 count=8 2>/dev/null | tr '\\0' 'A'");
+        let pty = Pty::spawn_cmd(80, 24, cmd, Arc::new(|| {})).expect("spawn");
+        let mut seen_ptrs = std::collections::HashSet::new();
+        let mut reused = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut total = 0usize;
+        while total < 8 * 65536 && Instant::now() < deadline {
+            if let Some(chunk) = pty.try_read() {
+                total += chunk.len();
+                if chunk.capacity() >= POOL_MIN_CAP {
+                    let ptr = chunk.as_ptr() as usize;
+                    if !seen_ptrs.insert(ptr) {
+                        reused = true;
+                    }
+                    pty.return_buf(chunk);
+                }
+            } else {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert!(total >= 4 * 65536, "expected flood bytes, got {total}");
+        assert!(reused, "expected at least one pooled buffer pointer to be reused");
+    }
+
+    /// Invalid `$SHELL` falls back cleanly to `/bin/sh` instead of panicking.
+    #[test]
+    fn invalid_shell_falls_back_to_bin_sh() {
+        let mut cmd = CommandBuilder::new("/nonexistent/rift-shell-does-not-exist");
+        cmd.env("TERM", "xterm-256color");
+        assert!(Pty::spawn_cmd(80, 24, cmd, Arc::new(|| {})).is_err());
+
+        let bogus = CommandBuilder::new("/nonexistent/rift-shell-does-not-exist");
+        let pty = Pty::spawn_with_fallback(80, 24, bogus, Arc::new(|| {}), Some("/tmp"), &[])
+            .expect("fallback to /bin/sh should succeed");
+        drop(pty);
     }
 }

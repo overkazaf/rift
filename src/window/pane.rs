@@ -76,6 +76,36 @@ fn is_printable_ascii(b: u8) -> bool {
     (0x20..0x7f).contains(&b)
 }
 
+/// SWAR `u64` scan for the length of the leading run of printable ASCII bytes
+/// (`0x20..=0x7e`). Checks 8 bytes per loop iteration with zero branches inside
+/// the word test.
+#[inline]
+pub(crate) fn scan_printable_ascii(bytes: &[u8]) -> usize {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const ADD_LO: u64 = 0x6060_6060_6060_6060;
+    const ADD_DEL: u64 = 0x0101_0101_0101_0101;
+    let mut i = 0;
+    let len = bytes.len();
+    while i + 8 <= len {
+        let w = u64::from_ne_bytes([
+            bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3],
+            bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7],
+        ]);
+        // Every byte b is in 0x20..=0x7e iff:
+        //   1. (w & HI) == 0                        -> every b <= 0x7f (no carry below)
+        //   2. ((w + 0x60..) ^ HI) & HI == 0        -> every b >= 0x20
+        //   3. (w + 0x01..) & HI == 0               -> no b == 0x7f (so b <= 0x7e)
+        if ((w & HI) | ((w.wrapping_add(ADD_LO) ^ HI) & HI) | (w.wrapping_add(ADD_DEL) & HI)) != 0 {
+            break;
+        }
+        i += 8;
+    }
+    while i < len && is_printable_ascii(bytes[i]) {
+        i += 1;
+    }
+    i
+}
+
 /// Run `data` through the VT parser (+ kitty APC scanner) into `terminal`.
 fn feed_into(terminal: &mut Terminal, parser: &mut vte::Parser, data: &[u8]) {
     // One handler per chunk (not per byte).
@@ -92,12 +122,9 @@ fn feed_into(terminal: &mut Terminal, parser: &mut vte::Parser, data: &[u8]) {
             if is_printable_ascii(b) {
                 // Bulk-print a run of printable ASCII straight into the row.
                 if h.inner.terminal.ascii_fast_ok() {
-                    let mut j = i + 1;
-                    while j < n && is_printable_ascii(data[j]) {
-                        j += 1;
-                    }
-                    h.inner.terminal.print_ascii_run(&data[i..j]);
-                    i = j;
+                    let run_len = 1 + scan_printable_ascii(&data[i + 1..]);
+                    h.inner.terminal.print_ascii_run(&data[i..i + run_len]);
+                    i += run_len;
                     continue;
                 }
             } else if (0x07..=0x0d).contains(&b) {
@@ -144,6 +171,12 @@ impl PtyKind {
             PtyKind::Local(p) => p.try_read(),
             PtyKind::Ssh(s) => s.try_read(),
             PtyKind::Inert => None,
+        }
+    }
+
+    pub fn return_buf(&self, buf: Vec<u8>) {
+        if let PtyKind::Local(p) = self {
+            p.return_buf(buf);
         }
     }
 
@@ -242,19 +275,33 @@ const ECHO_MAX_BYTES: usize = 8192;
 
 impl Pane {
     /// Local pane whose shell starts in `cwd` (when it is an existing directory).
+    /// Falls back cleanly to `/bin/sh` on invalid `$SHELL`, and if spawning
+    /// still fails (e.g. EMFILE), opens an inert pane with an error banner
+    /// instead of panicking and taking down existing tabs.
     pub fn new_in(id: usize, cols: usize, rows: usize, proxy: EventLoopProxy<()>, cwd: Option<&str>) -> Self {
-        Self {
-            id,
-            terminal: Terminal::new(cols, rows),
-            pty: PtyKind::Local(Pty::spawn_with_env(cols as u16, rows as u16, proxy, cwd, &[("RIFT_PANE_ID", id.to_string())])),
-            vt_parser: vte::Parser::new(),
-            recorder: None,
-            label: None,
-            backlog: false,
-            carry: Vec::new(),
-            carry_pos: 0,
-            exited: None,
-            act: PaneActivity::default(),
+        let env = [("RIFT_PANE_ID", id.to_string())];
+        match Pty::try_spawn_with_env(cols as u16, rows as u16, proxy, cwd, &env) {
+            Ok(pty) => Self {
+                id,
+                terminal: Terminal::new(cols, rows),
+                pty: PtyKind::Local(pty),
+                vt_parser: vte::Parser::new(),
+                recorder: None,
+                label: None,
+                backlog: false,
+                carry: Vec::new(),
+                carry_pos: 0,
+                exited: None,
+                act: PaneActivity::default(),
+            },
+            Err(err) => {
+                log::error!("Pane {id}: failed to spawn shell: {err}");
+                let mut pane = Self::scripted(id, cols, rows);
+                pane.exited = Some(1);
+                let msg = format!("\x1b[31m[failed to spawn shell: {err}]\x1b[0m\r\n");
+                pane.feed(msg.as_bytes());
+                pane
+            }
         }
     }
 
@@ -336,6 +383,8 @@ impl Pane {
                 more = true;
                 break;
             }
+            // Chunk fully consumed: return pooled READ_CHUNK buffers to the reader.
+            self.pty.return_buf(data);
             if bytes >= MAX_BYTES_PER_CALL || Instant::now() >= deadline {
                 more = true;
                 break;
@@ -595,5 +644,24 @@ mod tests {
         assert!(joined.contains("line-3999"), "last numbered line lost");
         assert!(joined.contains("END-MARK"));
         assert!(passes > 1);
+    }
+
+    #[test]
+    fn swar_scan_printable_ascii_exhaustive_bytes_and_lanes() {
+        // Every non-printable byte (0x00..0x20, 0x7f..=0xff) must terminate the
+        // run at the exact lane index across all 8 byte positions in a u64 word.
+        for b in 0u8..=255 {
+            let printable = (0x20..=0x7e).contains(&b);
+            for lane in 0..16 {
+                let mut buf = vec![b'A'; 24];
+                buf[lane] = b;
+                let got = scan_printable_ascii(&buf);
+                let expected = if printable { buf.len() } else { lane };
+                assert_eq!(got, expected, "byte 0x{b:02x} at lane {lane}");
+            }
+        }
+        assert_eq!(scan_printable_ascii(b""), 0);
+        assert_eq!(scan_printable_ascii(b" ~"), 2);
+        assert_eq!(scan_printable_ascii(b"0123456789abcdef\x1b[0m"), 16);
     }
 }

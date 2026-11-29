@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
-use crate::agents::AgentKind;
+use crate::agents::{AgentKind, DeliveryHint};
 
 /// How a prompt reaches an agent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,34 +26,82 @@ pub enum Delivery {
 /// on a shell command line.
 pub const MAX_ARG_CHARS: usize = 1500;
 
+/// Collect the usage synopsis lines (including multi-line `Usage:\n  pi [options] [messages...]`).
+fn usage_block(help_lower: &str) -> String {
+    let lines: Vec<&str> = help_lower.lines().collect();
+    let Some(idx) = lines.iter().position(|l| l.trim_start().starts_with("usage:")) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for line in lines.iter().skip(idx).take(4) {
+        let t = line.trim();
+        if !out.is_empty() && t.is_empty() {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(t);
+    }
+    out
+}
+
+fn has_positional_prompt(help_lower: &str, binary: &str) -> bool {
+    let usage = usage_block(help_lower);
+    let needles = ["[prompt]", "[prompt...]", "[messages...]", "[message...]", "[message]", "[query]"];
+    if needles.iter().any(|n| usage.contains(n)) {
+        return true;
+    }
+    help_lower.contains("[prompt]") && usage.contains(binary)
+}
+
 /// Read `--help` output: is there an interactive initial-prompt argument?
 pub fn parse_help(kind: AgentKind, help: &str) -> Delivery {
     let h = help.to_lowercase();
-    match kind {
-        AgentKind::Gemini => {
-            if h.contains("--prompt-interactive") {
-                Delivery::Flag("-i")
+    let hint = kind.delivery();
+    match hint {
+        DeliveryHint::Typed => Delivery::Typed,
+        DeliveryHint::Flag(flag) => {
+            if matches!(kind, AgentKind::Custom(_)) {
+                return Delivery::Flag(flag);
+            }
+            if h.contains("--prompt-interactive") || (flag != "-i" && h.contains(&flag.to_ascii_lowercase())) {
+                Delivery::Flag(flag)
             } else {
                 Delivery::Typed
             }
         }
-        AgentKind::ClaudeCode | AgentKind::Codex | AgentKind::OpenCode | AgentKind::CursorAgent => {
-            // `claude [options] [command] [prompt]`, `codex [OPTIONS] [PROMPT]`
-            let usage = h.lines().find(|l| l.trim_start().starts_with("usage:")).unwrap_or("");
-            if usage.contains("[prompt]") || h.contains("[prompt]") && usage.contains(kind.binary()) {
+        DeliveryHint::Positional => {
+            if matches!(kind, AgentKind::Custom(_)) {
+                return Delivery::Positional;
+            }
+            if has_positional_prompt(&h, kind.binary()) {
                 Delivery::Positional
             } else {
                 Delivery::Typed
             }
         }
-        // Aider takes --message (which exits afterwards) rather than an interactive start prompt.
-        AgentKind::Aider => Delivery::Typed,
+        DeliveryHint::Auto => {
+            if h.contains("--prompt-interactive") {
+                Delivery::Flag("-i")
+            } else if has_positional_prompt(&h, kind.binary()) {
+                Delivery::Positional
+            } else {
+                Delivery::Typed
+            }
+        }
     }
 }
 
 /// Run `<bin> --help` (blocking, at most `timeout`) and decide. Unknown or
 /// failing CLIs fall back to typing.
 pub fn probe(kind: AgentKind, timeout: Duration) -> Delivery {
+    match kind.delivery() {
+        DeliveryHint::Typed => return Delivery::Typed,
+        DeliveryHint::Positional if matches!(kind, AgentKind::Custom(_)) => return Delivery::Positional,
+        DeliveryHint::Flag(f) if matches!(kind, AgentKind::Custom(_)) => return Delivery::Flag(f),
+        _ => {}
+    }
     let Some(bin) = crate::agents::launch::find_binary(kind.binary()) else { return Delivery::Typed };
     let mut command = Command::new(bin);
     command.arg("--help").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -81,9 +129,9 @@ pub fn probe(kind: AgentKind, timeout: Duration) -> Delivery {
         s
     });
     let start = Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(st)) => break st,
             Ok(None) if start.elapsed() > timeout => {
                 crate::platform::spawn::kill_group(&mut child, Duration::from_secs(2));
                 return Delivery::Typed;
@@ -91,8 +139,12 @@ pub fn probe(kind: AgentKind, timeout: Duration) -> Delivery {
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             Err(_) => return Delivery::Typed,
         }
+    };
+    let text = reader.join().unwrap_or_default();
+    if !status.success() {
+        return Delivery::Typed;
     }
-    parse_help(kind, &reader.join().unwrap_or_default())
+    parse_help(kind, &text)
 }
 
 /// Single-quote for a POSIX-style shell (bash, zsh, and fish all read `'\''` the same way).
@@ -177,12 +229,17 @@ mod tests {
     const CODEX_HELP: &str = "Codex CLI\n\nUsage: codex [OPTIONS] [PROMPT]\n       codex [OPTIONS] <COMMAND> [ARGS]\n";
     const GEMINI_HELP: &str = "Usage: gemini [options] [command]\n\nPositionals:\n  query  Positional prompt. Defaults to one-shot; use -i/--prompt-interactive for interactive.\n\nOptions:\n  -p, --prompt  Prompt.\n  -i, --prompt-interactive  Execute the provided prompt and continue in interactive mode  [string]\n";
     const GEMINI_OLD: &str = "Usage: gemini [options]\n\nOptions:\n  -p, --prompt  Prompt\n";
+    const AGY_HELP: &str = "Usage of agy:\n  -i                              Short alias for --prompt-interactive\n  -p                              Short alias for --print\n  --prompt-interactive            Run an initial prompt interactively and continue the session\n";
+    const PI_HELP: &str = "pi - AI coding assistant with read, bash, edit, write tools\n\nUsage:\n  pi [options] [@files...] [messages...]\n\nOptions:\n  --print, -p                    Non-interactive mode\n";
 
     #[test]
     fn help_output_decides_the_delivery() {
         assert_eq!(parse_help(AgentKind::ClaudeCode, CLAUDE_HELP), Delivery::Positional);
         assert_eq!(parse_help(AgentKind::Codex, CODEX_HELP), Delivery::Positional);
         assert_eq!(parse_help(AgentKind::Gemini, GEMINI_HELP), Delivery::Flag("-i"));
+        assert_eq!(parse_help(AgentKind::Agy, AGY_HELP), Delivery::Flag("-i"));
+        assert_eq!(parse_help(AgentKind::Pi, PI_HELP), Delivery::Positional);
+        assert_eq!(parse_help(AgentKind::QwenCode, GEMINI_HELP), Delivery::Flag("-i"));
         // An older Gemini without -i: type it (a positional prompt would run one-shot and exit).
         assert_eq!(parse_help(AgentKind::Gemini, GEMINI_OLD), Delivery::Typed);
         assert_eq!(parse_help(AgentKind::ClaudeCode, "Usage: claude [options]\n"), Delivery::Typed);

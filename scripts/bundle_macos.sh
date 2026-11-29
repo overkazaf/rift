@@ -1,5 +1,7 @@
 #!/bin/bash
-# Create a macOS .app bundle for Rift
+# Create a macOS .app bundle for Rift.
+# Usage: scripts/bundle_macos.sh [--install]
+#   --install  replace /Applications/Rift.app with the fresh bundle afterwards
 set -e
 
 APP_NAME="Rift"
@@ -7,6 +9,13 @@ BUNDLE_ID="com.overkazaf.rift"
 # Version from Cargo.toml so the bundle never drifts from the crate.
 VERSION="${RIFT_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}"
 ICON_PNG="assets/icon.png"
+INSTALL=0
+for arg in "$@"; do
+    case "$arg" in
+        --install) INSTALL=1 ;;
+        *) echo "Unknown option: $arg" >&2; exit 2 ;;
+    esac
+done
 
 # Build release (CI sets SKIP_BUILD=1 after producing target/release/rift itself,
 # e.g. a lipo'd universal binary)
@@ -69,6 +78,31 @@ cat > "$BUNDLE/Contents/Info.plist" << PLIST
 </dict>
 </plist>
 PLIST
+
+# Sanity checks: catch the two drifts that have bitten before — a binary built
+# without the optional features (cargo's default features are empty, so a
+# plain `cargo build --release` ships no browser) and a version mismatch.
+BIN="$BUNDLE/Contents/MacOS/rift"
+BUILT_VERSION="$("$BIN" --version | awk '{print $2}')"
+if [ "$BUILT_VERSION" != "$VERSION" ]; then
+    echo "ERROR: binary reports $BUILT_VERSION but Cargo.toml says $VERSION" >&2
+    exit 1
+fi
+if command -v otool &>/dev/null && ! otool -L "$BIN" | grep -q WebKit; then
+    echo "ERROR: binary has no webview feature — built-in browser will be missing." >&2
+    echo "       Rebuild with: cargo build --release --features gpu,webview" >&2
+    exit 1
+fi
+
+if [ "$INSTALL" = 1 ]; then
+    DEST="/Applications/${APP_NAME}.app"
+    if pgrep -xq "$APP_NAME"; then
+        echo "Note: Rift is running; quit and relaunch it to pick up the new build."
+    fi
+    rm -rf "$DEST"
+    cp -R "$BUNDLE" "$DEST"
+    echo "Installed: $DEST"
+fi
 
 echo ""
 echo "Bundle created: $BUNDLE"

@@ -26,7 +26,8 @@
 //! Frames without terminal instances (startup splash, time warp) use the
 //! legacy path: the whole CPU buffer is the (opaque) UI layer.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use winit::window::Window;
@@ -116,56 +117,45 @@ const TEX_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const TERM_RENDER_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const INST_SIZE: usize = std::mem::size_of::<Inst>();
 
-// ── Shared device resources ──
+// ── Process-wide shared GPU device & pipelines ──
 
-/// Everything that does not depend on a surface: device, pipelines, atlas,
-/// instance buffer and the two layer textures.
-struct GpuCore {
+/// Process-wide wgpu context shared across every OS window and offscreen test
+/// device: creating a new window reuses the existing `Instance`, `Adapter`,
+/// `Device`, `Queue`, shader modules and compiled pipelines instead of
+/// re-initializing the GPU or recompiling WGSL shaders.
+struct SharedGpuDevice {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    adapter_name: String,
 
-    // Terminal pass
     text_pipeline: wgpu::RenderPipeline,
     text_bgl: wgpu::BindGroupLayout,
-    text_bg: Option<wgpu::BindGroup>,
-    globals: wgpu::Buffer,
-    atlas_tex: Option<wgpu::Texture>,
-    color_tex: Option<wgpu::Texture>,
-    inst_buf: Option<wgpu::Buffer>,
-    inst_cap: usize,
-    /// Staging buffer for dirty rows: one `write_buffer`, then one GPU-side
-    /// copy per row (many small `write_buffer` calls cost far more).
-    stage_buf: Option<wgpu::Buffer>,
-    stage_cap: usize,
-    copies: Vec<(u64, u64, u64)>, // src offset, dst offset, bytes
-    layout_seen: u64,
-    tail_prev: Vec<Inst>,
-
-    // Composite pass
-    blit_pipeline: wgpu::RenderPipeline,
-    fx_pipeline: wgpu::RenderPipeline,
     comp_bgl: wgpu::BindGroupLayout,
+    comp_layout: wgpu::PipelineLayout,
+    blit_shader: wgpu::ShaderModule,
+    fx_shader: wgpu::ShaderModule,
     sampler: wgpu::Sampler,
-    uniforms: wgpu::Buffer,
-
-    // Size dependent
-    size: (u32, u32),
-    term_tex: Option<wgpu::Texture>,
-    term_render_view: Option<wgpu::TextureView>,
-    ui_tex: Option<wgpu::Texture>,
-    comp_bg: Option<wgpu::BindGroup>,
-    term_stale: bool,
-
-    // UI layer mirror: what the GPU texture currently holds
-    ui_prev: Vec<u32>,
-    ui_valid: bool,
-    ui_keyed: bool,
-    rgba: Vec<u8>,
-    staging: Vec<u8>,
+    /// Cached `(blit_pipeline, fx_pipeline)` per surface texture format.
+    comp_pipelines: Mutex<HashMap<wgpu::TextureFormat, (wgpu::RenderPipeline, wgpu::RenderPipeline)>>,
 }
 
-impl GpuCore {
-    fn new(device: wgpu::Device, queue: wgpu::Queue, target_format: wgpu::TextureFormat) -> Self {
+static SHARED_GPU: OnceLock<Mutex<Option<Arc<SharedGpuDevice>>>> = OnceLock::new();
+
+impl SharedGpuDevice {
+    fn slot() -> &'static Mutex<Option<Arc<SharedGpuDevice>>> {
+        SHARED_GPU.get_or_init(|| Mutex::new(None))
+    }
+
+    fn build(instance: wgpu::Instance, adapter: wgpu::Adapter) -> Result<Arc<Self>, String> {
+        let adapter_name = adapter.get_info().name;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("rift"),
+            ..Default::default()
+        }))
+        .map_err(|e| format!("request_device: {e}"))?;
+
         // wgpu's default uncaptured-error handler panics, which would take the
         // whole app down on a mid-session device error (GPU memory pressure,
         // display reconfiguration, driver reset). Log instead: the surface
@@ -174,25 +164,14 @@ impl GpuCore {
         device.on_uncaptured_error(Arc::new(|err| {
             log::error!("wgpu uncaptured error: {err}");
         }));
+
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("fx_uniforms"),
-            size: std::mem::size_of::<FxUniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let globals = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("text_globals"),
-            size: std::mem::size_of::<Globals>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
 
-        // ── Composite pipelines ──
+        // ── Composite shader modules & layout ──
         let comp_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("comp_bgl"),
             entries: &[tex_entry(0), sampler_entry(1), uniform_entry(2), tex_entry(3)],
@@ -210,10 +189,8 @@ impl GpuCore {
             label: Some("fx_shader"),
             source: wgpu::ShaderSource::Wgsl(FX_WGSL.into()),
         });
-        let blit_pipeline = create_pipeline(&device, &comp_layout, &blit_shader, target_format, "blit");
-        let fx_pipeline = create_pipeline(&device, &comp_layout, &fx_shader, target_format, "fx");
 
-        // ── Terminal (instanced) pipeline ──
+        // ── Terminal (instanced) pipeline (always renders into TERM_RENDER_FORMAT) ──
         let text_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("text_bgl"),
             entries: &[
@@ -306,11 +283,150 @@ impl GpuCore {
             cache: None,
         });
 
+        Ok(Arc::new(Self {
+            instance,
+            adapter,
+            device,
+            queue,
+            adapter_name,
+            text_pipeline,
+            text_bgl,
+            comp_bgl,
+            comp_layout,
+            blit_shader,
+            fx_shader,
+            sampler,
+            comp_pipelines: Mutex::new(HashMap::new()),
+        }))
+    }
+
+    fn comp_pipelines(&self, format: wgpu::TextureFormat) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
+        let mut cache = self.comp_pipelines.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pair) = cache.get(&format) {
+            return pair.clone();
+        }
+        let blit = create_pipeline(&self.device, &self.comp_layout, &self.blit_shader, format, "blit");
+        let fx = create_pipeline(&self.device, &self.comp_layout, &self.fx_shader, format, "fx");
+        cache.insert(format, (blit.clone(), fx.clone()));
+        (blit, fx)
+    }
+
+    fn acquire_for_window(
+        window: Arc<Window>,
+        width: u32,
+        height: u32,
+    ) -> Result<(Arc<Self>, wgpu::Surface<'static>, wgpu::SurfaceConfiguration), String> {
+        let existing = Self::slot().lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(shared) = existing {
+            if let Ok(surface) = shared.instance.create_surface(window.clone()) {
+                if let Some(cfg) = surface.get_default_config(&shared.adapter, width, height) {
+                    return Ok((shared, surface, cfg));
+                }
+            }
+        }
+        let instance = new_instance();
+        let surface = instance.create_surface(window).map_err(|e| format!("create_surface: {e}"))?;
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            compatible_surface: Some(&surface),
+            ..Default::default()
+        }))
+        .map_err(|e| format!("No compatible GPU adapter: {e}"))?;
+        let cfg = surface
+            .get_default_config(&adapter, width, height)
+            .ok_or_else(|| "Surface not supported by adapter".to_string())?;
+        let shared = Self::build(instance, adapter)?;
+        let mut slot = Self::slot().lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(shared.clone());
+        }
+        Ok((shared, surface, cfg))
+    }
+
+    fn acquire_offscreen() -> Result<Arc<Self>, String> {
+        let mut slot = Self::slot().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(shared) = slot.as_ref() {
+            return Ok(shared.clone());
+        }
+        let instance = new_instance();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .map_err(|e| format!("No GPU adapter: {e}"))?;
+        let shared = Self::build(instance, adapter)?;
+        *slot = Some(shared.clone());
+        Ok(shared)
+    }
+}
+
+// ── Per-window / per-target GPU resources ──
+
+/// Everything that does not depend on a surface: shared device/pipelines plus
+/// per-window atlas, instance buffer and the two layer textures.
+struct GpuCore {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+
+    // Terminal pass
+    text_pipeline: wgpu::RenderPipeline,
+    text_bgl: wgpu::BindGroupLayout,
+    text_bg: Option<wgpu::BindGroup>,
+    globals: wgpu::Buffer,
+    atlas_tex: Option<wgpu::Texture>,
+    color_tex: Option<wgpu::Texture>,
+    inst_buf: Option<wgpu::Buffer>,
+    inst_cap: usize,
+    /// Staging buffer for dirty rows: one `write_buffer`, then one GPU-side
+    /// copy per row (many small `write_buffer` calls cost far more).
+    stage_buf: Option<wgpu::Buffer>,
+    stage_cap: usize,
+    copies: Vec<(u64, u64, u64)>, // src offset, dst offset, bytes
+    layout_seen: u64,
+    tail_prev: Vec<Inst>,
+
+    // Composite pass
+    blit_pipeline: wgpu::RenderPipeline,
+    fx_pipeline: wgpu::RenderPipeline,
+    comp_bgl: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    uniforms: wgpu::Buffer,
+
+    // Size dependent
+    size: (u32, u32),
+    term_tex: Option<wgpu::Texture>,
+    term_render_view: Option<wgpu::TextureView>,
+    ui_tex: Option<wgpu::Texture>,
+    comp_bg: Option<wgpu::BindGroup>,
+    term_stale: bool,
+
+    // UI layer mirror: what the GPU texture currently holds
+    ui_prev: Vec<u32>,
+    ui_valid: bool,
+    ui_keyed: bool,
+    rgba: Vec<u8>,
+    staging: Vec<u8>,
+}
+
+impl GpuCore {
+    fn new(shared: &SharedGpuDevice, target_format: wgpu::TextureFormat) -> Self {
+        let device = shared.device.clone();
+        let queue = shared.queue.clone();
+        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fx_uniforms"),
+            size: std::mem::size_of::<FxUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let globals = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("text_globals"),
+            size: std::mem::size_of::<Globals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let (blit_pipeline, fx_pipeline) = shared.comp_pipelines(target_format);
+
         Self {
             device,
             queue,
-            text_pipeline,
-            text_bgl,
+            text_pipeline: shared.text_pipeline.clone(),
+            text_bgl: shared.text_bgl.clone(),
             text_bg: None,
             globals,
             atlas_tex: None,
@@ -324,8 +440,8 @@ impl GpuCore {
             tail_prev: Vec::new(),
             blit_pipeline,
             fx_pipeline,
-            comp_bgl,
-            sampler,
+            comp_bgl: shared.comp_bgl.clone(),
+            sampler: shared.sampler.clone(),
             uniforms,
             size: (0, 0),
             term_tex: None,
@@ -613,12 +729,13 @@ impl GpuCore {
         self.ui_keyed = keyed;
     }
 
-    /// Encode and submit one frame into `target`.
+    /// Encode and submit one frame into `target`. When `ui` is `None`, the
+    /// UI texture already on the GPU is reused as-is (zero CPU scan / upload).
     #[allow(clippy::too_many_arguments)]
     fn render(
         &mut self,
         mut text: Option<&mut GpuText>,
-        ui: &[u32],
+        ui: Option<&[u32]>,
         keyed: bool,
         width: u32,
         height: u32,
@@ -645,7 +762,9 @@ impl GpuCore {
         stats.t_inst = t0.elapsed();
 
         let t1 = Instant::now();
-        self.sync_ui(ui, keyed, &mut stats);
+        if let Some(pixels) = ui {
+            self.sync_ui(pixels, keyed, &mut stats);
+        }
         stats.t_ui = t1.elapsed();
 
         let t2 = Instant::now();
@@ -731,41 +850,17 @@ fn convert_row(src: &[u32], dst: &mut [u32], keyed: bool) {
     }
 }
 
-/// Frames at least this many pixels are scanned / copied on several threads
-/// (both are memory-bandwidth bound; one core cannot saturate the bus).
-pub(super) const PAR_MIN_PIXELS: usize = 1 << 21;
-
-fn worker_count() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4))
-}
-
 /// Rows of `a` that differ from `b` (`w * h` pixels each): `(row, first, last + 1)`.
+/// Zero-spawn single-pass scan (whole-slice SIMD `memcmp` fast-path skips
+/// identical frames without touching per-row bounds).
 fn diff_rows(a: &[u32], b: &[u32], w: usize, h: usize) -> Vec<(usize, usize, usize)> {
-    let scan = |y0: usize, y1: usize| -> Vec<(usize, usize, usize)> {
-        (y0..y1)
-            .filter_map(|y| row_diff(&a[y * w..(y + 1) * w], &b[y * w..(y + 1) * w]).map(|(x0, x1)| (y, x0, x1)))
-            .collect()
-    };
-    let n = worker_count();
-    if w * h < PAR_MIN_PIXELS || n < 2 {
-        return scan(0, h);
+    let n = w * h;
+    if a.len() >= n && b.len() >= n && a[..n] == b[..n] {
+        return Vec::new();
     }
-    let per = h.div_ceil(n);
-    std::thread::scope(|sc| {
-        let handles: Vec<_> = (1..n)
-            .filter(|i| i * per < h)
-            .map(|i| {
-                let scan = &scan;
-                sc.spawn(move || scan(i * per, ((i + 1) * per).min(h)))
-            })
-            .collect();
-        let mut out = scan(0, per.min(h));
-        for hd in handles {
-            out.extend(hd.join().unwrap_or_default());
-        }
-        out
-    })
+    (0..h)
+        .filter_map(|y| row_diff(&a[y * w..(y + 1) * w], &b[y * w..(y + 1) * w]).map(|(x0, x1)| (y, x0, x1)))
+        .collect()
 }
 
 #[cfg(test)]
@@ -823,38 +918,32 @@ impl GpuPipeline {
         let size = window.inner_size();
         let (width, height) = (size.width.max(1), size.height.max(1));
 
-        let instance = new_instance();
-        let surface = instance.create_surface(window).map_err(|e| format!("create_surface: {e}"))?;
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            compatible_surface: Some(&surface),
-            ..Default::default()
-        }))
-        .map_err(|e| format!("No compatible GPU adapter: {e}"))?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("rift"),
-            ..Default::default()
-        }))
-        .map_err(|e| format!("request_device: {e}"))?;
-
-        let mut surface_config = surface
-            .get_default_config(&adapter, width, height)
-            .ok_or_else(|| "Surface not supported by adapter".to_string())?;
+        let (shared, surface, mut surface_config) = SharedGpuDevice::acquire_for_window(window, width, height)?;
         surface_config.present_mode = wgpu::PresentMode::Fifo;
-        surface.configure(&device, &surface_config);
+        surface.configure(&shared.device, &surface_config);
         let format = surface_config.format;
 
-        Ok(Self { core: GpuCore::new(device, queue, format), surface, surface_config, last: FrameStats::default() })
+        Ok(Self { core: GpuCore::new(&shared, format), surface, surface_config, last: FrameStats::default() })
+    }
+
+    /// True when the GPU already holds a valid *keyed* UI layer texture for
+    /// `(width, height)`, allowing terminal-only frames to pass `ui = None` to
+    /// [`Self::render_scene_opt`]. Requiring `ui_keyed` guarantees a prior
+    /// opaque frame (splash / tutorial / time warp) can never be reused over
+    /// the live terminal layer.
+    pub fn ui_valid_for(&self, width: u32, height: u32) -> bool {
+        self.core.ui_valid && self.core.ui_keyed && self.core.size == (width, height)
     }
 
     /// Legacy frame: the whole CPU buffer is the (opaque) UI layer. Used for
-    /// the startup splash and time warp.
-    pub fn render_frame(&mut self, pixels: &[u32], width: u32, height: u32, effect: Option<ActiveEffect>, time: f32) {
-        self.render_scene(None, pixels, false, width, height, effect, time, 1.0);
+    /// the startup splash and time warp. Returns `true` when presented.
+    pub fn render_frame(&mut self, pixels: &[u32], width: u32, height: u32, effect: Option<ActiveEffect>, time: f32) -> bool {
+        self.render_scene_opt(None, Some(pixels), false, width, height, effect, time, 1.0)
     }
 
     /// Render a frame: terminal layer from `text` (if any) under the UI layer
     /// in `ui` (`keyed`: top byte 0xFF = transparent), with the optional effect.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn render_scene(
         &mut self,
         text: Option<&mut GpuText>,
@@ -866,8 +955,30 @@ impl GpuPipeline {
         time: f32,
         opacity: f32,
     ) {
+        let _ = self.render_scene_opt(text, Some(ui), keyed, width, height, effect, time, opacity);
+    }
+
+    /// Like [`Self::render_scene`], except `ui: None` skips UI diff/upload
+    /// completely and composites the previously uploaded UI texture over the
+    /// updated terminal layer (zero CPU scan/copy on terminal-only frames).
+    ///
+    /// Returns `true` when the frame was rendered and presented, or `false` if
+    /// skipped (e.g. `Outdated`/`Lost`/`Timeout`/`Occluded` surface) so callers
+    /// know whether `ui` was actually uploaded to the GPU texture.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_scene_opt(
+        &mut self,
+        text: Option<&mut GpuText>,
+        ui: Option<&[u32]>,
+        keyed: bool,
+        width: u32,
+        height: u32,
+        effect: Option<ActiveEffect>,
+        time: f32,
+        opacity: f32,
+    ) -> bool {
         if width == 0 || height == 0 {
-            return;
+            return false;
         }
         if width != self.surface_config.width || height != self.surface_config.height {
             self.surface_config.width = width;
@@ -878,12 +989,12 @@ impl GpuPipeline {
             wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&self.core.device, &self.surface_config);
-                return;
+                return false;
             }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return,
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return false,
             _ => {
                 log::error!("wgpu surface: unexpected status");
-                return;
+                return false;
             }
         };
         let view = output.texture.create_view(&Default::default());
@@ -894,6 +1005,7 @@ impl GpuPipeline {
         if frame_ms > 16.0 {
             log::debug!("GPU frame slow: {:.1}ms", frame_ms);
         }
+        true
     }
 }
 
@@ -922,16 +1034,9 @@ pub struct OffscreenGpu {
 impl OffscreenGpu {
     /// `Err` when there is no usable adapter (CI without a GPU).
     pub fn new() -> Result<Self, String> {
-        let instance = new_instance();
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-            .map_err(|e| format!("No GPU adapter: {e}"))?;
-        let adapter_name = adapter.get_info().name;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("rift-offscreen"),
-            ..Default::default()
-        }))
-        .map_err(|e| format!("request_device: {e}"))?;
-        Ok(Self { core: GpuCore::new(device, queue, TEX_FORMAT), target: None, adapter_name })
+        let shared = SharedGpuDevice::acquire_offscreen()?;
+        let adapter_name = shared.adapter_name.clone();
+        Ok(Self { core: GpuCore::new(&shared, TEX_FORMAT), target: None, adapter_name })
     }
 
     fn ensure_target(&mut self, w: u32, h: u32) {
@@ -973,7 +1078,22 @@ impl OffscreenGpu {
         effect: Option<ActiveEffect>,
         time: f32,
     ) -> Result<FrameStats, String> {
-        if width == 0 || height == 0 || ui.len() < (width * height) as usize {
+        self.frame_opt(text, Some(ui), keyed, width, height, effect, time)
+    }
+
+    /// Like [`Self::frame`], with `ui: None` skipping UI diff/upload completely.
+    #[allow(clippy::too_many_arguments)]
+    pub fn frame_opt(
+        &mut self,
+        text: Option<&mut GpuText>,
+        ui: Option<&[u32]>,
+        keyed: bool,
+        width: u32,
+        height: u32,
+        effect: Option<ActiveEffect>,
+        time: f32,
+    ) -> Result<FrameStats, String> {
+        if width == 0 || height == 0 || ui.is_some_and(|u| u.len() < (width * height) as usize) {
             return Err("bad frame size".into());
         }
         self.ensure_target(width, height);
@@ -993,6 +1113,12 @@ impl OffscreenGpu {
     #[allow(dead_code)]
     pub fn invalidate_ui(&mut self) {
         self.core.ui_valid = false;
+    }
+
+    /// Mirrors [`GpuPipeline::ui_valid_for`] for offscreen tests.
+    #[cfg(test)]
+    pub fn ui_valid_for(&self, width: u32, height: u32) -> bool {
+        self.core.ui_valid && self.core.ui_keyed && self.core.size == (width, height)
     }
 
     /// Copy the last rendered frame back as `0x00RRGGBB` pixels.

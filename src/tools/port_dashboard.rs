@@ -1,3 +1,10 @@
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use crate::tools::bg_cmd::{run_spec_cancel, BgTask, CmdSpec};
+
+const PORT_TIMEOUT: Duration = Duration::from_secs(8);
+
 /// Port/Service Dashboard — lists every listening TCP/UDP port on the
 /// machine together with its owning process, and lets the user kill it.
 pub struct PortDashboard {
@@ -5,6 +12,7 @@ pub struct PortDashboard {
     entries: Vec<PortEntry>,
     selected: usize,
     sort_by: SortField,
+    task: BgTask<Vec<PortEntry>>,
 }
 
 struct PortEntry {
@@ -25,24 +33,57 @@ enum SortField {
     State,
 }
 
+impl Default for PortDashboard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl PortDashboard {
     pub fn new() -> Self {
-        Self { visible: false, entries: Vec::new(), selected: 0, sort_by: SortField::Port }
+        Self {
+            visible: false,
+            entries: Vec::new(),
+            selected: 0,
+            sort_by: SortField::Port,
+            task: BgTask::new(),
+        }
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.task.is_loading()
     }
 
     pub fn toggle(&mut self) {
         self.visible = !self.visible;
-        if self.visible { self.refresh(); }
+        if self.visible {
+            self.refresh();
+        } else {
+            self.task.cancel();
+        }
     }
 
-    /// Re-run the platform port-listing command and re-sort.
+    /// Re-run the platform port-listing command asynchronously. Never blocks
+    /// the UI thread; call [`poll_async`] to adopt finished results.
     pub fn refresh(&mut self) {
-        self.entries.clear();
-        fetch_ports(&mut self.entries);
+        self.task.spawn("port-dashboard", true, |cancel| {
+            let mut entries = Vec::new();
+            fetch_ports(&mut entries, cancel);
+            entries
+        });
+    }
+
+    /// Adopt completed background results. Returns `true` when state changed.
+    pub fn poll_async(&mut self) -> bool {
+        let Some(entries) = self.task.poll() else {
+            return false;
+        };
+        self.entries = entries;
         self.sort_entries();
         if self.selected >= self.entries.len() {
             self.selected = self.entries.len().saturating_sub(1);
         }
+        true
     }
 
     fn sort_entries(&mut self) {
@@ -57,15 +98,27 @@ impl PortDashboard {
 
     pub fn handle_key(&mut self, key: PortDashboardKey) -> Option<PortAction> {
         match key {
-            PortDashboardKey::Escape => { self.visible = false; None }
-            PortDashboardKey::Up => { self.selected = self.selected.saturating_sub(1); None }
+            PortDashboardKey::Escape => {
+                self.visible = false;
+                self.task.cancel();
+                None
+            }
+            PortDashboardKey::Up => {
+                self.selected = self.selected.saturating_sub(1);
+                None
+            }
             PortDashboardKey::Down => {
-                if self.selected + 1 < self.entries.len() { self.selected += 1; }
+                if self.selected + 1 < self.entries.len() {
+                    self.selected += 1;
+                }
                 None
             }
             PortDashboardKey::Enter => self.kill_selected(),
             PortDashboardKey::Char('k') => self.kill_selected(),
-            PortDashboardKey::Char('r') => { self.refresh(); None }
+            PortDashboardKey::Char('r') => {
+                self.refresh();
+                None
+            }
             PortDashboardKey::Char('s') => {
                 self.sort_by = match self.sort_by {
                     SortField::Port => SortField::Process,
@@ -84,11 +137,17 @@ impl PortDashboard {
     }
 
     pub fn render(
-        &self, buffer: &mut [u32], width: usize, height: usize,
-        font: &mut crate::renderer::font::FontManager, theme: &crate::config::Theme,
+        &self,
+        buffer: &mut [u32],
+        width: usize,
+        height: usize,
+        font: &mut crate::renderer::font::FontManager,
+        theme: &crate::config::Theme,
     ) {
         use crate::ui::kit::{center_scroll, Column, Ctx, PanelSpec, TableRow, Tokens, Tone, Width};
-        if !self.visible { return; }
+        if !self.visible {
+            return;
+        }
         let tk = Tokens::new(theme, font.cell_width, font.cell_height);
         let mut cx = Ctx::new(buffer, width, height, font, &tk);
         cx.backdrop(tk.backdrop);
@@ -101,7 +160,11 @@ impl PortDashboard {
             SortField::Process => "sort: process",
             SortField::State => "sort: state",
         };
-        let count = format!("{} entries", self.entries.len());
+        let count = if self.is_loading() {
+            "loading...".to_string()
+        } else {
+            format!("{} entries", self.entries.len())
+        };
         let spec = PanelSpec::new("Ports")
             .sub(&count)
             .badge(sort_label, Tone::Accent)
@@ -109,60 +172,105 @@ impl PortDashboard {
         let body = cx.panel(rect, &spec);
 
         if self.entries.is_empty() {
-            cx.empty_state(body, "No listening ports found", "Press r to refresh");
+            if self.is_loading() {
+                cx.empty_state(body, "Loading listening ports...", "Scanning sockets in background");
+            } else {
+                cx.empty_state(body, "No listening ports found", "Press r to refresh");
+            }
             return;
         }
-        let rows: Vec<TableRow> = self.entries.iter().map(|e| {
-            let tone = match e.state.as_str() {
-                "LISTEN" => Tone::Success,
-                "ESTABLISHED" => Tone::Accent,
-                "CLOSE_WAIT" => Tone::Warning,
-                _ => Tone::Neutral,
-            };
-            TableRow::new(vec![
-                e.port.to_string(), e.proto.clone(), e.pid.to_string(), e.process_name.clone(),
-                if e.state.is_empty() { "-".to_string() } else { e.state.clone() },
-                e.local_addr.clone(), e.remote_addr.clone(),
-            ]).cell_tone(4, tone)
-        }).collect();
+        let rows: Vec<TableRow> = self
+            .entries
+            .iter()
+            .map(|e| {
+                let tone = match e.state.as_str() {
+                    "LISTEN" => Tone::Success,
+                    "ESTABLISHED" => Tone::Accent,
+                    "CLOSE_WAIT" => Tone::Warning,
+                    _ => Tone::Neutral,
+                };
+                TableRow::new(vec![
+                    e.port.to_string(),
+                    e.proto.clone(),
+                    e.pid.to_string(),
+                    e.process_name.clone(),
+                    if e.state.is_empty() { "-".to_string() } else { e.state.clone() },
+                    e.local_addr.clone(),
+                    e.remote_addr.clone(),
+                ])
+                .cell_tone(4, tone)
+            })
+            .collect();
         let vis = cx.rows_fit(body.h.saturating_sub(tk.row_h));
         let scroll = center_scroll(self.selected, rows.len(), vis);
-        cx.table(body, &[
-            Column::new("Port", Width::Cols(6)).right(), Column::new("Proto", Width::Cols(5)),
-            Column::new("PID", Width::Cols(7)).right(), Column::new("Process", Width::Flex(2)),
-            Column::new("State", Width::Cols(11)), Column::new("Local", Width::Flex(2)),
-            Column::new("Remote", Width::Flex(2)),
-        ], &rows, Some(self.selected), scroll);
+        cx.table(
+            body,
+            &[
+                Column::new("Port", Width::Cols(6)).right(),
+                Column::new("Proto", Width::Cols(5)),
+                Column::new("PID", Width::Cols(7)).right(),
+                Column::new("Process", Width::Flex(2)),
+                Column::new("State", Width::Cols(11)),
+                Column::new("Local", Width::Flex(2)),
+                Column::new("Remote", Width::Flex(2)),
+            ],
+            &rows,
+            Some(self.selected),
+            scroll,
+        );
     }
 }
 
-pub enum PortDashboardKey { Escape, Up, Down, Enter, Char(char) }
-pub enum PortAction { Kill(u32) }
+pub enum PortDashboardKey {
+    Escape,
+    Up,
+    Down,
+    Enter,
+    Char(char),
+}
 
-/// Kill a process by PID with SIGTERM (`kill -15 <pid>`).
+pub enum PortAction {
+    Kill(u32),
+}
+
+/// Send SIGTERM to `pid` without blocking the UI thread.
 pub fn kill_pid(pid: u32) {
-    match std::process::Command::new("kill").args(["-15", &pid.to_string()]).output() {
-        Ok(out) if !out.status.success() => {
-            log::warn!(
-                "kill -15 {pid} exited with {:?}: {}",
-                out.status.code(),
-                String::from_utf8_lossy(&out.stderr).trim(),
-            );
+    if pid == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+            return;
+        };
+        if raw_pid <= 0 {
+            return;
         }
-        Err(e) => log::warn!("failed to run `kill -15 {pid}`: {e}"),
-        _ => {}
+        // SAFETY: sending SIGTERM to a single positive PID.
+        let rc = unsafe { libc::kill(raw_pid, libc::SIGTERM) };
+        if rc != 0 {
+            log::warn!("kill(SIGTERM, {pid}) failed: {}", std::io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let Err(e) = crate::platform::spawn::spawn_reaped(
+            std::process::Command::new("kill").args(["-15", &pid.to_string()]),
+        ) {
+            log::warn!("failed to run `kill -15 {pid}`: {e}");
+        }
     }
 }
 
 // ── Port listing (platform-specific) ──
 
 #[cfg(target_os = "macos")]
-fn fetch_ports(entries: &mut Vec<PortEntry>) {
-    if let Ok(out) = std::process::Command::new("lsof")
+fn fetch_ports(entries: &mut Vec<PortEntry>, cancel: &AtomicBool) {
+    let spec = CmdSpec::new("lsof")
         .args(["-iTCP", "-iUDP", "-sTCP:LISTEN", "-P", "-n"])
-        .output()
-    {
-        let text = String::from_utf8_lossy(&out.stdout);
+        .timeout(PORT_TIMEOUT);
+    if let Ok(out) = run_spec_cancel(&spec, Some(cancel)) {
+        let text = out.stdout_str();
         for line in text.lines() {
             if let Some(e) = parse_lsof_line(line) {
                 entries.push(e);
@@ -172,9 +280,12 @@ fn fetch_ports(entries: &mut Vec<PortEntry>) {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn fetch_ports(entries: &mut Vec<PortEntry>) {
-    if let Ok(out) = std::process::Command::new("ss").args(["-tulnp"]).output() {
-        let text = String::from_utf8_lossy(&out.stdout);
+fn fetch_ports(entries: &mut Vec<PortEntry>, cancel: &AtomicBool) {
+    let spec = CmdSpec::new("ss")
+        .args(["-tulnp"])
+        .timeout(PORT_TIMEOUT);
+    if let Ok(out) = run_spec_cancel(&spec, Some(cancel)) {
+        let text = out.stdout_str();
         for line in text.lines().skip(1) {
             if let Some(e) = parse_ss_line(line) {
                 entries.push(e);
@@ -188,7 +299,7 @@ fn fetch_ports(entries: &mut Vec<PortEntry>) {
 ///   `identitys   585 user   10u  IPv4 0xe69503d374e6ddd3      0t0  UDP *:*`
 /// Walked from the right so a COMMAND containing spaces can't shift the
 /// fixed-position columns (USER/FD/TYPE/DEVICE/SIZE-OFF/NODE/NAME/[STATE]).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn parse_lsof_line(line: &str) -> Option<PortEntry> {
     let mut toks: Vec<&str> = line.split_whitespace().collect();
     if toks.len() < 8 || toks[0] == "COMMAND" {
@@ -234,7 +345,7 @@ fn parse_lsof_line(line: &str) -> Option<PortEntry> {
 
 /// Parse one data line of `ss -tulnp` on Linux, e.g.:
 ///   `tcp   LISTEN 0  128  0.0.0.0:22   0.0.0.0:*  users:(("sshd",pid=1234,fd=3))`
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(not(target_os = "macos"), test))]
 fn parse_ss_line(line: &str) -> Option<PortEntry> {
     let cols: Vec<&str> = line.split_whitespace().collect();
     if cols.len() < 5 {
@@ -283,7 +394,6 @@ fn parse_ss_line(line: &str) -> Option<PortEntry> {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn parses_tcp_listen_line() {
         let line = "redis-ser   855 user    7u  IPv6 0xf15c4caae39323a4      0t0  TCP [::1]:6379 (LISTEN)";
@@ -296,7 +406,6 @@ mod tests {
         assert_eq!(e.process_name, "redis-ser");
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn parses_udp_line_with_no_state() {
         let line = "identitys   585 user   10u  IPv4 0xe69503d374e6ddd3      0t0  UDP *:*";
@@ -307,7 +416,6 @@ mod tests {
         assert_eq!(e.process_name, "identitys");
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn parses_established_with_remote_addr() {
         let line = "Google    1234 user   10u  IPv4 0xabc      0t0  TCP 192.168.1.5:54321->17.248.128.1:443 (ESTABLISHED)";
@@ -318,18 +426,14 @@ mod tests {
         assert_eq!(e.port, 54321);
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn skips_header_line() {
         let line = "COMMAND     PID   USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME";
         assert!(parse_lsof_line(line).is_none());
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn handles_multi_word_command_name() {
-        // Some processes (e.g. "Google Chrome H") report COMMAND fields with
-        // embedded spaces; parsing from the right must still find the PID.
         let line = "Google Chrome H 4242 user   10u  IPv4 0xabc      0t0  TCP *:8080 (LISTEN)";
         let e = parse_lsof_line(line).expect("should parse");
         assert_eq!(e.pid, 4242);
@@ -337,7 +441,6 @@ mod tests {
         assert_eq!(e.port, 8080);
     }
 
-    #[cfg(not(target_os = "macos"))]
     #[test]
     fn parses_ss_listen_line() {
         let line = r#"tcp   LISTEN 0      128    0.0.0.0:22       0.0.0.0:*     users:(("sshd",pid=1234,fd=3))"#;
@@ -346,6 +449,7 @@ mod tests {
         assert_eq!(e.process_name, "sshd");
         assert_eq!(e.port, 22);
         assert_eq!(e.state, "LISTEN");
+        assert_eq!(e.remote_addr, "");
     }
 
     #[test]

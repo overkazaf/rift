@@ -9,7 +9,6 @@ use crate::network::{SshDialogKey, WvDialogKey};
 use crate::tools::command_palette::PaletteKey;
 use crate::tools::history::{HistoryAction, HistoryKey};
 use crate::tools::regex_playground::RegexKey;
-use crate::tools::search::{SearchAction, SearchKey};
 use crate::renderer::Renderer;
 use crate::window::{PaneRect, WindowManager};
 use winit::window::Window;
@@ -19,19 +18,23 @@ use super::App;
 pub fn handle_ime(app: &mut App, ime: Ime) {
     match ime {
         Ime::Enabled | Ime::Disabled => {
-            if !app.win.ime_preedit.is_empty() {
-                app.win.ime_preedit.clear();
+            let had = !app.win.ime_preedit.is_empty() || app.win.ime_preedit_cursor.is_some();
+            app.win.ime_preedit.clear();
+            app.win.ime_preedit_cursor = None;
+            if had {
                 app.request_redraw();
             }
         }
-        Ime::Preedit(text, _cursor) => {
-            if app.win.ime_preedit != text {
+        Ime::Preedit(text, cursor) => {
+            if app.win.ime_preedit != text || app.win.ime_preedit_cursor != cursor {
                 app.win.ime_preedit = text;
+                app.win.ime_preedit_cursor = cursor;
                 app.request_redraw();
             }
         }
         Ime::Commit(text) => {
             app.win.ime_preedit.clear();
+            app.win.ime_preedit_cursor = None;
             if text.is_empty() {
                 app.request_redraw();
                 return;
@@ -43,9 +46,9 @@ pub fn handle_ime(app: &mut App, ime: Ime) {
 
 /// Route committed IME text to the topmost text-accepting overlay, or the PTY.
 fn commit_text(app: &mut App, text: &str) {
-    // A pending confirmation (consent / paste / host key) swallows all text;
-    // so does a tutorial (nothing reaches the shell while it is open).
-    if app.win.confirm.visible() || app.win.tutorial.visible() {
+    // Blocking modals (ConfirmModal, ExecPreview) and tutorials strictly block
+    // all IME commits before transient popovers or docks can see them.
+    if app.win.confirm.visible() || app.win.exec_preview.visible || app.win.tutorial.visible() {
         return;
     }
     // The inline tab-rename field takes IME commits first.
@@ -62,9 +65,8 @@ fn commit_text(app: &mut App, text: &str) {
         app.request_redraw();
         return;
     }
-    // Modal overlays that sit above everything and take no free text: drop input.
-    if app.win.exec_preview.visible
-        || app.win.timewarp_browser.active
+    // Modal overlays that take no free text: drop input.
+    if app.win.timewarp_browser.active
         || app.win.welcome.visible
         || app.win.prefs.visible
         || app.win.compare_view.visible
@@ -88,16 +90,8 @@ fn commit_text(app: &mut App, text: &str) {
             let _ = app.win.command_palette.handle_key(PaletteKey::Char(c));
         }
     } else if app.win.search.visible {
-        let mut update = false;
-        for c in text.chars() {
-            if let Some(SearchAction::UpdateSearch) = app.win.search.handle_key(SearchKey::Char(c)) {
-                update = true;
-            }
-        }
-        if update {
-            let pane = app.win.wm.active_pane();
-            app.win.search.search(&pane.terminal.scrollback, &pane.terminal.grid);
-        }
+        let _ = app.win.search.insert_str(text);
+        super::overlays::run_search_update(app);
     } else if app.win.regex_playground.visible {
         for c in text.chars() {
             app.win.regex_playground.handle_key(RegexKey::Char(c));
@@ -109,9 +103,11 @@ fn commit_text(app: &mut App, text: &str) {
             if let Some(action) = app.win.history.handle_key(HistoryKey::Char(c)) {
                 match action {
                     HistoryAction::Execute(cmd) => {
+                        let cmd = crate::window::selection::sanitize_paste(&cmd, false);
                         app.win.wm.active_pane_mut().write(format!("{cmd}\n").as_bytes());
                     }
                     HistoryAction::Insert(cmd) => {
+                        let cmd = crate::window::selection::sanitize_paste(&cmd, false);
                         app.win.wm.active_pane_mut().write(cmd.as_bytes());
                     }
                 }
@@ -129,6 +125,12 @@ fn commit_text(app: &mut App, text: &str) {
         }
         if app.win.selection.active {
             app.win.selection.clear();
+        }
+        if app.config.scroll_on_input {
+            let p = app.win.wm.active_pane_mut();
+            if !p.terminal.is_alt_screen() {
+                p.terminal.scroll_to_bottom();
+            }
         }
         if app.win.broadcast {
             for pane in app.win.wm.active_tab_mut().panes_mut() {
@@ -215,11 +217,13 @@ pub fn set_cursor_area(
     );
 }
 
-/// Draw the in-progress composition inline at the terminal cursor.
+/// Draw the in-progress composition inline at the terminal cursor, with wide
+/// CJK glyph support and active clause underline / caret highlighting.
 pub fn render_preedit(
     wm: &WindowManager,
     renderer: &mut Renderer,
     preedit: &str,
+    cursor: Option<(usize, usize)>,
     buffer: &mut [u32],
     buf_w: usize,
     content_area: PaneRect,
@@ -229,27 +233,67 @@ pub fn render_preedit(
     }
     let (cx, cy, cw, ch) = cursor_cell_rect(wm, renderer, content_area);
     let cells: usize = preedit.chars().map(|c| c.width().unwrap_or(1).max(1)).sum();
-    let box_w = cells * cw;
-    if box_w > buf_w {
-        return;
-    }
+    let max_cells = (buf_w / cw.max(1)).max(1);
+    let draw_cells = cells.min(max_cells);
+    let box_w = (draw_cells * cw).min(buf_w);
     // Keep the box inside the window horizontally.
-    let x0 = cx.min(buf_w - box_w);
+    let x0 = cx.min(buf_w.saturating_sub(box_w));
     let theme = &renderer.theme;
     let bg = crate::ui::pack_rgb(crate::ui::lighten(theme.bg, 24));
+    let clause_bg = crate::ui::pack_rgb(crate::ui::lighten(theme.bg, 44));
     let fg = theme.fg;
     let ul = crate::ui::pack_rgb(theme.cursor);
+    let ul_dim = crate::ui::pack_rgb(crate::ui::dim(theme.cursor, 0.55));
 
     crate::ui::fill_rect(buffer, buf_w, x0, cy, box_w, ch, bg);
+
+    // Map byte range `cursor` -> cell range for active clause highlight/caret.
+    let byte_to_col = |byte_idx: usize| -> usize {
+        let clamped = byte_idx.min(preedit.len());
+        let mut col = 0usize;
+        for (bi, c) in preedit.char_indices() {
+            if bi >= clamped {
+                break;
+            }
+            col += c.width().unwrap_or(1).max(1);
+        }
+        col.min(draw_cells)
+    };
+    let clause = cursor.map(|(s, e)| (byte_to_col(s), byte_to_col(e)));
+    if let Some((cs, ce)) = clause {
+        if ce > cs {
+            crate::ui::fill_rect(buffer, buf_w, x0 + cs * cw, cy, (ce - cs) * cw, ch, clause_bg);
+        }
+    }
+
     let mut col = 0usize;
     for c in preedit.chars() {
         let w = c.width().unwrap_or(1).max(1);
+        if col + w > draw_cells {
+            break;
+        }
         let mut tmp = [0u8; 4];
         let s: &str = c.encode_utf8(&mut tmp);
         crate::ui::render_text(buffer, buf_w, &mut renderer.font, s, x0 + col * cw, cy, fg);
         col += w;
     }
-    // 2px underline beneath the preedit text.
-    let uy = (cy + ch).saturating_sub(2);
-    crate::ui::fill_rect(buffer, buf_w, x0, uy, box_w, 2, ul);
+
+    // 1px baseline underline across the whole preedit, plus thicker 2px
+    // accent underline under the active clause (or 2px caret bar if collapsed).
+    let uy_base = (cy + ch).saturating_sub(1);
+    crate::ui::fill_rect(buffer, buf_w, x0, uy_base, box_w, 1, ul_dim);
+    match clause {
+        Some((cs, ce)) if ce > cs => {
+            let uy = (cy + ch).saturating_sub(2);
+            crate::ui::fill_rect(buffer, buf_w, x0 + cs * cw, uy, (ce - cs) * cw, 2, ul);
+        }
+        Some((cs, _)) => {
+            let caret_x = (x0 + cs * cw).min(x0 + box_w.saturating_sub(2));
+            crate::ui::fill_rect(buffer, buf_w, caret_x, cy, 2, ch, ul);
+        }
+        None => {
+            let uy = (cy + ch).saturating_sub(2);
+            crate::ui::fill_rect(buffer, buf_w, x0, uy, box_w, 2, ul);
+        }
+    }
 }

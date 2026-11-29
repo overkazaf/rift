@@ -88,6 +88,13 @@ pub struct ImageStore {
     /// LRU clock + per-image last-use stamp (interior mutability: `get_image` is `&self`).
     tick: Cell<u64>,
     used: HashMap<u32, Cell<u64>>,
+    /// Bitmask of grid rows covered by at least one placed image (`word = row >> 6`,
+    /// `bit = 1u64 << (row & 63)`). Lets `get_cell` reject non-image rows in O(1).
+    row_mask: Vec<u64>,
+    /// Ids of images that currently have `placement.is_some()`.
+    placed_ids: Vec<u32>,
+    /// Monotonic counter bumped whenever any image or placement changes.
+    gen: u64,
 }
 
 impl ImageStore {
@@ -100,7 +107,45 @@ impl ImageStore {
             total_bytes: 0,
             tick: Cell::new(0),
             used: HashMap::new(),
+            row_mask: Vec::new(),
+            placed_ids: Vec::new(),
+            gen: 0,
         }
+    }
+
+    /// Monotonic generation bumped whenever placements or image data change.
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.gen
+    }
+
+    /// Rebuild `row_mask` and `placed_ids` after any placement mutation.
+    fn rebuild_placement_index(&mut self) {
+        self.row_mask.clear();
+        self.placed_ids.clear();
+        for (&id, img) in &self.images {
+            let Some(p) = &img.placement else { continue };
+            self.placed_ids.push(id);
+            let end_row = p.row.saturating_add(p.cell_rows);
+            if end_row == 0 {
+                continue;
+            }
+            let need_words = (end_row - 1) / 64 + 1;
+            if self.row_mask.len() < need_words {
+                self.row_mask.resize(need_words, 0);
+            }
+            for r in p.row..end_row {
+                self.row_mask[r >> 6] |= 1u64 << (r & 63);
+            }
+        }
+        self.gen = self.gen.wrapping_add(1);
+    }
+
+    /// True if any placed image overlaps `row` (O(1) bit test).
+    #[inline]
+    pub fn row_has_image(&self, row: usize) -> bool {
+        let word = row >> 6;
+        word < self.row_mask.len() && (self.row_mask[word] & (1u64 << (row & 63))) != 0
     }
 
     /// Store a decoded image, assigning an id automatically if `id == 0`
@@ -114,13 +159,21 @@ impl ImageStore {
         } else {
             id
         };
-        if let Some(old) = self.images.remove(&id) {
+        let had_placement = if let Some(old) = self.images.remove(&id) {
             self.total_bytes = self.total_bytes.saturating_sub(old.data.len());
-        }
+            old.placement.is_some()
+        } else {
+            false
+        };
         self.total_bytes += data.len();
         self.images.insert(id, TermImage { id, width, height, data, placement: None });
         self.touch(id);
         self.evict_to_budget(id);
+        if had_placement {
+            self.rebuild_placement_index();
+        } else {
+            self.gen = self.gen.wrapping_add(1);
+        }
         id
     }
 
@@ -163,30 +216,39 @@ impl ImageStore {
                 cell_cols: cell_cols.max(1),
             });
             self.touch(id);
+            self.rebuild_placement_index();
         }
     }
 
     /// Look up whether `(row, col)` falls inside any placed image, and if
-    /// so, which image and which cell-sized slice of it.
+    /// so, which image and which cell-sized slice of it. O(1) fast-reject when
+    /// no image covers `row`.
+    #[inline]
     pub fn get_cell(&self, row: usize, col: usize) -> Option<ImageCell> {
-        for img in self.images.values() {
-            if let Some(p) = &img.placement {
-                if row >= p.row && row < p.row + p.cell_rows && col >= p.col && col < p.col + p.cell_cols {
-                    return Some(ImageCell {
-                        image_id: img.id,
-                        offset_x: (col - p.col) as u32,
-                        offset_y: (row - p.row) as u32,
-                    });
+        if !self.row_has_image(row) {
+            return None;
+        }
+        for &id in &self.placed_ids {
+            if let Some(img) = self.images.get(&id) {
+                if let Some(p) = &img.placement {
+                    if row >= p.row && row < p.row + p.cell_rows && col >= p.col && col < p.col + p.cell_cols {
+                        return Some(ImageCell {
+                            image_id: img.id,
+                            offset_x: (col - p.col) as u32,
+                            offset_y: (row - p.row) as u32,
+                        });
+                    }
                 }
             }
         }
         None
     }
 
-    /// True when at least one image currently has a placement. Lets the
+    /// True when at least one image currently has a placement (O(1)). Lets the
     /// renderer skip per-cell `get_cell` probing for the (usual) no-image case.
+    #[inline]
     pub fn has_placements(&self) -> bool {
-        self.images.values().any(|i| i.placement.is_some())
+        !self.placed_ids.is_empty()
     }
 
     pub fn get_image(&self, id: u32) -> Option<&TermImage> {
@@ -200,10 +262,16 @@ impl ImageStore {
     }
 
     pub fn delete_image(&mut self, id: u32) {
-        if let Some(old) = self.images.remove(&id) {
+        let had_placement = if let Some(old) = self.images.remove(&id) {
             self.total_bytes = self.total_bytes.saturating_sub(old.data.len());
-        }
+            old.placement.is_some()
+        } else {
+            false
+        };
         self.used.remove(&id);
+        if had_placement {
+            self.rebuild_placement_index();
+        }
     }
 
     /// Drop every stored image and any in-flight chunked transmission.
@@ -213,6 +281,9 @@ impl ImageStore {
         self.total_bytes = 0;
         self.pending = None;
         self.discarding = false;
+        self.row_mask.clear();
+        self.placed_ids.clear();
+        self.gen = self.gen.wrapping_add(1);
     }
 
     /// Entry point for a decoded Kitty graphics APC command — everything
@@ -865,5 +936,37 @@ mod tests {
         assert!(store.pending.is_none() && store.discarding);
         store.handle_kitty_command(0, 0, b"m=0;AAAA"); // tail of the oversized transmission is swallowed
         assert!(!store.discarding && store.get_image(1).is_none());
+    }
+
+    #[test]
+    fn row_occupancy_bitmask_tracks_placements_and_deletions() {
+        let mut store = ImageStore::new();
+        assert!(!store.has_placements());
+        assert!(!store.row_has_image(0));
+        let g0 = store.generation();
+
+        let id = store.add_image(1, 16, 16, vec![255u8; 16 * 16 * 4]);
+        // Stored but unplaced: still no placements or row bits set.
+        assert!(!store.has_placements());
+        assert!(!store.row_has_image(70));
+
+        // Place across a 64-row word boundary (rows 62..67).
+        store.place_image(id, 62, 5, 5, 4);
+        assert!(store.has_placements());
+        assert!(store.generation() > g0);
+        assert!(!store.row_has_image(61));
+        for r in 62..67 {
+            assert!(store.row_has_image(r), "row {r} should be marked");
+            assert!(store.get_cell(r, 5).is_some());
+            assert!(store.get_cell(r, 4).is_none());
+        }
+        assert!(!store.row_has_image(67));
+        assert!(store.get_cell(67, 5).is_none());
+
+        // Deleting the image clears the bitmask and placement flag.
+        store.delete_image(id);
+        assert!(!store.has_placements());
+        assert!(!store.row_has_image(64));
+        assert!(store.get_cell(64, 5).is_none());
     }
 }

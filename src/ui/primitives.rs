@@ -1,5 +1,7 @@
+use unicode_width::UnicodeWidthChar;
+
 use crate::config::Rgb;
-use crate::renderer::font::FontManager;
+use crate::renderer::font::{self, FontManager};
 
 pub fn render_text(
     buffer: &mut [u32],
@@ -12,29 +14,34 @@ pub fn render_text(
 ) {
     let cw = font.cell_width;
     let ch = font.cell_height;
-    for (i, c) in text.chars().enumerate() {
-        let gx = x + i * cw;
-        if gx + cw > buf_width { break; }
-        if c == ' ' { continue; }
-        let bitmap = font.rasterize(c);
-        for cy in 0..ch {
-            for cx in 0..cw {
-                let coverage = bitmap[cy * cw + cx] as u32;
-                if coverage == 0 { continue; }
-                let idx = (y + cy) * buf_width + gx + cx;
-                if idx < buffer.len() {
-                    let inv = 255 - coverage;
-                    let base = buffer[idx];
-                    let br = (base >> 16) & 0xff;
-                    let bg = (base >> 8) & 0xff;
-                    let bb = base & 0xff;
-                    let r = (color.0 as u32 * coverage + br * inv) / 255;
-                    let g = (color.1 as u32 * coverage + bg * inv) / 255;
-                    let b = (color.2 as u32 * coverage + bb * inv) / 255;
-                    buffer[idx] = (r << 16) | (g << 8) | b;
+    let mut gx = x;
+    for c in text.chars() {
+        let cells = c.width().unwrap_or(0);
+        if cells == 0 {
+            continue;
+        }
+        let gw = cw * cells;
+        if gx + gw > buf_width {
+            break;
+        }
+        if c != ' ' {
+            let wide = cells >= 2 && font::is_wide(c);
+            let bitmap = if wide { font.rasterize_wide(c) } else { font.rasterize(c) };
+            let stride = if wide { cw * 2 } else { cw };
+            for cy in 0..ch {
+                for cx in 0..stride {
+                    let coverage = bitmap[cy * stride + cx] as u32;
+                    if coverage == 0 {
+                        continue;
+                    }
+                    let idx = (y + cy) * buf_width + gx + cx;
+                    if idx < buffer.len() {
+                        buffer[idx] = blend_ui(buffer[idx], color, coverage);
+                    }
                 }
             }
         }
+        gx += gw;
     }
 }
 
@@ -186,18 +193,31 @@ pub fn render_dots(
 }
 
 pub fn trunc(s: &str, max: usize) -> &str {
-    if s.chars().count() <= max { return s; }
-    let mut end = 0;
-    for (i, (byte_pos, _)) in s.char_indices().enumerate() {
-        if i >= max { break; }
-        end = byte_pos;
+    if max == 0 {
+        return "";
     }
-    if end == 0 && !s.is_empty() { &s[..1.min(s.len())] } else { &s[..end] }
+    match s.char_indices().nth(max) {
+        Some((byte_pos, _)) => &s[..byte_pos],
+        None => s,
+    }
 }
 
 #[cfg(test)]
 mod ui_blend_tests {
     use super::*;
+
+    #[test]
+    fn trunc_is_utf8_safe_for_multibyte_and_small_limits() {
+        assert_eq!(trunc("hello", 0), "");
+        assert_eq!(trunc("hello", 1), "h");
+        assert_eq!(trunc("hello", 3), "hel");
+        assert_eq!(trunc("hello", 10), "hello");
+        assert_eq!(trunc("中文终端", 0), "");
+        assert_eq!(trunc("中文终端", 1), "中");
+        assert_eq!(trunc("中文终端", 2), "中文");
+        assert_eq!(trunc("🚀🔥✨", 1), "🚀");
+        assert_eq!(trunc("", 1), "");
+    }
 
     #[test]
     fn opaque_destination_blends_as_before() {

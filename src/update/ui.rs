@@ -30,12 +30,43 @@ enum Msg {
     Installed(Result<Outcome, String>),
 }
 
+struct FetchState {
+    in_flight: bool,
+    waiting: Vec<Purpose>,
+}
+
+impl FetchState {
+    const fn new() -> Self {
+        Self { in_flight: false, waiting: Vec::new() }
+    }
+
+    /// Record `purpose` and return `true` iff the caller must spawn a fetch.
+    fn enqueue(&mut self, purpose: Purpose) -> bool {
+        if !self.waiting.contains(&purpose) {
+            self.waiting.push(purpose);
+        }
+        if self.in_flight {
+            false
+        } else {
+            self.in_flight = true;
+            true
+        }
+    }
+
+    /// Finish the in-flight fetch atomically under the same lock, returning
+    /// all coalesced waiters.
+    fn finish(&mut self) -> Vec<Purpose> {
+        self.in_flight = false;
+        std::mem::take(&mut self.waiting)
+    }
+}
+
 static INBOX: Mutex<Vec<Msg>> = Mutex::new(Vec::new());
 /// Last fetched release list (feeds the palette's "Upgrade to X" entries).
 static CACHE: Mutex<Vec<Release>> = Mutex::new(Vec::new());
-static FETCHING: AtomicBool = AtomicBool::new(false);
-/// Purposes waiting for the fetch in flight.
-static WAITING: Mutex<Vec<Purpose>> = Mutex::new(Vec::new());
+/// Single lock guarding both the in-flight flag and waiting callers so
+/// spawn failure or completion can never race or permanently wedge updates.
+static FETCH: Mutex<FetchState> = Mutex::new(FetchState::new());
 static INSTALLING: AtomicBool = AtomicBool::new(false);
 /// `unix_now()` when the install started; lets [`poll`] release the gate if
 /// the worker never posts its result.
@@ -71,25 +102,35 @@ fn post(msg: Msg) {
 }
 
 fn fetch(purpose: Purpose) {
-    if let Ok(mut w) = WAITING.lock() {
-        if !w.contains(&purpose) {
-            w.push(purpose);
-        }
-    }
-    if FETCHING.swap(true, Ordering::SeqCst) {
+    let should_spawn = match FETCH.lock() {
+        Ok(mut st) => st.enqueue(purpose),
+        Err(e) => e.into_inner().enqueue(purpose),
+    };
+    if !should_spawn {
         return; // the request in flight answers this purpose too
     }
-    std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("rift-update-check".into())
         .spawn(move || {
             let r = release::fetch_releases().map_err(|e| e.to_string());
-            FETCHING.store(false, Ordering::SeqCst);
-            let waiting = WAITING.lock().map(|mut w| std::mem::take(&mut *w)).unwrap_or_default();
+            let waiting = match FETCH.lock() {
+                Ok(mut st) => st.finish(),
+                Err(e) => e.into_inner().finish(),
+            };
             for p in waiting {
                 post(Msg::Fetched(p, r.clone()));
             }
-        })
-        .ok();
+        });
+    if let Err(e) = spawned {
+        let waiting = match FETCH.lock() {
+            Ok(mut st) => st.finish(),
+            Err(pe) => pe.into_inner().finish(),
+        };
+        let err = format!("could not start update thread: {e}");
+        for p in waiting {
+            post(Msg::Fetched(p, Err(err.clone())));
+        }
+    }
 }
 
 /// Help > Check for Updates...
@@ -325,7 +366,7 @@ fn start_install(app: &mut App, tag: &str) {
     }
     INSTALL_STARTED.store(unix_now(), Ordering::SeqCst);
     let ver = r.version_str();
-    std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("rift-upgrade".into())
         .spawn(move || {
             let res = install::upgrade(&r, &target, &Options { no_verify: false }, &mut |p| {
@@ -334,8 +375,13 @@ fn start_install(app: &mut App, tag: &str) {
                 }
             });
             post(Msg::Installed(res));
-        })
-        .ok();
+        });
+    if let Err(e) = spawned {
+        INSTALLING.store(false, Ordering::SeqCst);
+        INSTALL_STARTED.store(0, Ordering::SeqCst);
+        notice(app, "Upgrade failed", &[format!("Couldn't start upgrade worker: {e}")], Tone::Danger);
+        return;
+    }
     notice(
         app,
         &format!("Upgrading to Rift {ver}\u{2026}"),
@@ -422,5 +468,18 @@ mod tests {
         assert!(rows[2].1.contains("current"));
         assert!(rows[3].1.contains("downgrade"));
         assert_eq!(rows[1].2, "v0.4.1");
+    }
+
+    #[test]
+    fn fetch_state_coalesces_waiters_and_recovers_on_finish() {
+        let mut st = FetchState::new();
+        assert!(st.enqueue(Purpose::Check { interactive: true }));
+        // Second enqueue while in flight coalesces without spawning again.
+        assert!(!st.enqueue(Purpose::Pick));
+        assert!(!st.enqueue(Purpose::Pick)); // deduplicated
+        let waiting = st.finish();
+        assert_eq!(waiting, vec![Purpose::Check { interactive: true }, Purpose::Pick]);
+        // Ready for a fresh fetch immediately after finish (or spawn-error recovery).
+        assert!(st.enqueue(Purpose::Check { interactive: false }));
     }
 }

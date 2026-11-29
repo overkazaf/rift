@@ -20,9 +20,10 @@
 //! editing or selecting.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::font::ShapeFace;
+use super::FxBuild;
 
 /// A shaped glyph that is not the plain mapping of its cell's character.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,8 +67,11 @@ pub struct Shaper {
     alnum_inert: HashMap<usize, bool>,
     /// Whether a face has any ligature / contextual substitution features.
     supports: HashMap<usize, bool>,
-    cache: HashMap<u64, Vec<Entry>>,
+    cache: HashMap<u64, Vec<Entry>, FxBuild>,
     entries: usize,
+    /// Reusable HarfBuzz buffer (recycled via `GlyphBuffer::clear`) to avoid
+    /// allocating a fresh buffer on every shaping cache miss.
+    buf: Option<rustybuzz::UnicodeBuffer>,
     /// Shaper invocations (cache misses), for tests and profiling.
     pub shapes: u64,
 }
@@ -150,75 +154,87 @@ impl Shaper {
 
     fn shape_uncached(&mut self, face: &ShapeFace, size: f32, cell_w: usize, run: &[char]) -> Option<ShapedRun> {
         self.shapes += 1;
-        let bf = self.face(face)?;
-        let upem = bf.units_per_em().max(1) as f32;
-        let unit_px = size / upem;
-        // Grid-snapped pen scale: advance of 'M' maps to exactly one cell.
-        let m_adv = bf
-            .glyph_index('M')
-            .and_then(|g| bf.glyph_hor_advance(g))
-            .map(|a| a as f32)
-            .filter(|a| *a > 0.0)
-            .unwrap_or(upem * 0.6);
-        let pen_px = cell_w as f32 / m_adv;
-
-        let mut buf = rustybuzz::UnicodeBuffer::new();
+        let mut buf = self.buf.take().unwrap_or_default();
         for (i, &c) in run.iter().enumerate() {
             buf.add(c, i as u32);
         }
         buf.set_direction(rustybuzz::Direction::LeftToRight);
         buf.guess_segment_properties();
-        let out = rustybuzz::shape(bf, &[], buf);
-        let infos = out.glyph_infos();
-        let pos = out.glyph_positions();
-        if infos.is_empty() {
-            return None;
-        }
 
-        let cmap: Vec<u16> = run.iter().map(|&c| bf.glyph_index(c).map_or(0, |g| g.0)).collect();
-        let n = run.len();
-        let mut glyphs = Vec::new();
-        let mut covered = vec![false; n];
+        let (result, recycled) = {
+            let Some(bf) = self.face(face) else {
+                buf.clear();
+                self.buf = Some(buf);
+                return None;
+            };
+            let upem = bf.units_per_em().max(1) as f32;
+            let unit_px = size / upem;
+            // Grid-snapped pen scale: advance of 'M' maps to exactly one cell.
+            let m_adv = bf
+                .glyph_index('M')
+                .and_then(|g| bf.glyph_hor_advance(g))
+                .map(|a| a as f32)
+                .filter(|a| *a > 0.0)
+                .unwrap_or(upem * 0.6);
+            let pen_px = cell_w as f32 / m_adv;
 
-        // Group glyphs by cluster (clusters are monotone for LTR text).
-        let mut i = 0;
-        while i < infos.len() {
-            let cluster = infos[i].cluster as usize;
-            let mut j = i;
-            while j < infos.len() && infos[j].cluster as usize == cluster {
-                j += 1;
-            }
-            let end = if j < infos.len() { (infos[j].cluster as usize).min(n) } else { n };
-            let span = end.saturating_sub(cluster).max(1);
-            let plain = j - i == 1
-                && span == 1
-                && cluster < n
-                && infos[i].glyph_id as u16 == cmap[cluster]
-                && pos[i].x_offset == 0
-                && pos[i].y_offset == 0;
-            if !plain && cluster < n {
-                let mut pen = 0f32;
-                for k in i..j {
-                    glyphs.push(ShGlyph {
-                        cell: cluster as u16,
-                        span: span as u16,
-                        gid: infos[k].glyph_id as u16,
-                        x_off: (pen * pen_px + pos[k].x_offset as f32 * unit_px).round() as i16,
-                        y_off: (-(pos[k].y_offset as f32) * unit_px).round() as i16,
-                    });
-                    pen += pos[k].x_advance as f32;
+            let out = rustybuzz::shape(bf, &[], buf);
+            let res = {
+                let infos = out.glyph_infos();
+                let pos = out.glyph_positions();
+                if infos.is_empty() {
+                    None
+                } else {
+                    let cmap: Vec<u16> = run.iter().map(|&c| bf.glyph_index(c).map_or(0, |g| g.0)).collect();
+                    let n = run.len();
+                    let mut glyphs = Vec::new();
+                    let mut covered = vec![false; n];
+
+                    // Group glyphs by cluster (clusters are monotone for LTR text).
+                    let mut i = 0;
+                    while i < infos.len() {
+                        let cluster = infos[i].cluster as usize;
+                        let mut j = i;
+                        while j < infos.len() && infos[j].cluster as usize == cluster {
+                            j += 1;
+                        }
+                        let end = if j < infos.len() { (infos[j].cluster as usize).min(n) } else { n };
+                        let span = end.saturating_sub(cluster).max(1);
+                        let plain = j - i == 1
+                            && span == 1
+                            && cluster < n
+                            && infos[i].glyph_id as u16 == cmap[cluster]
+                            && pos[i].x_offset == 0
+                            && pos[i].y_offset == 0;
+                        if !plain && cluster < n {
+                            let mut pen = 0f32;
+                            for k in i..j {
+                                glyphs.push(ShGlyph {
+                                    cell: cluster as u16,
+                                    span: span as u16,
+                                    gid: infos[k].glyph_id as u16,
+                                    x_off: (pen * pen_px + pos[k].x_offset as f32 * unit_px).round() as i16,
+                                    y_off: (-(pos[k].y_offset as f32) * unit_px).round() as i16,
+                                });
+                                pen += pos[k].x_advance as f32;
+                            }
+                            for c in covered.iter_mut().skip(cluster).take(span) {
+                                *c = true;
+                            }
+                        }
+                        i = j;
+                    }
+                    if glyphs.is_empty() {
+                        None
+                    } else {
+                        Some(ShapedRun { glyphs, covered })
+                    }
                 }
-                for c in covered.iter_mut().skip(cluster).take(span) {
-                    *c = true;
-                }
-            }
-            i = j;
-        }
-        if glyphs.is_empty() {
-            None
-        } else {
-            Some(ShapedRun { glyphs, covered })
-        }
+            };
+            (res, out.clear())
+        };
+        self.buf = Some(recycled);
+        result
     }
 
     /// True if no pair of ASCII letters / digits changes shape in this face
@@ -228,44 +244,184 @@ impl Shaper {
         if let Some(&v) = self.alnum_inert.get(&face.slot) {
             return v;
         }
+        // Process-wide cache by (font data pointer, collection index):
+        // static font bytes never change, so every face is probed at most once.
+        static CACHE: OnceLock<Mutex<HashMap<(usize, u32), bool>>> = OnceLock::new();
+        let key = (face.data.as_ptr() as usize, face.index);
+        if let Ok(guard) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+            if let Some(&v) = guard.get(&key) {
+                self.alnum_inert.insert(face.slot, v);
+                return v;
+            }
+        }
         let v = self.probe_alnum(face);
+        if let Ok(mut guard) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+            guard.insert(key, v);
+        }
         self.alnum_inert.insert(face.slot, v);
         v
     }
 
+    /// Fast alphanumeric inertness check: inspects GSUB/GPOS lookup input
+    /// coverages first so glyphs untouched by any substitution/positioning rule
+    /// require zero shaping calls, then probes only covered pairs/triples with
+    /// a recycled `UnicodeBuffer`.
     fn probe_alnum(&mut self, face: &ShapeFace) -> bool {
-        let Some(bf) = self.face(face) else { return true };
-        let chars: Vec<char> = ('a'..='z').chain('A'..='Z').chain('0'..='9').collect();
-        let cmap: HashMap<char, u16> = chars.iter().map(|&c| (c, bf.glyph_index(c).map_or(0, |g| g.0))).collect();
-        let plain = |run: &[char], bf: &rustybuzz::Face<'static>| {
-            let mut buf = rustybuzz::UnicodeBuffer::new();
-            for (i, &c) in run.iter().enumerate() {
-                buf.add(c, i as u32);
-            }
-            buf.set_direction(rustybuzz::Direction::LeftToRight);
-            buf.guess_segment_properties();
-            let out = rustybuzz::shape(bf, &[], buf);
-            let (infos, pos) = (out.glyph_infos(), out.glyph_positions());
-            infos.len() == run.len()
-                && infos.iter().zip(run).enumerate().all(|(k, (g, c))| {
-                    g.cluster as usize == k && g.glyph_id as u16 == cmap[c] && pos[k].x_offset == 0 && pos[k].y_offset == 0
-                })
-        };
-        for &a in &chars {
-            for &b in &chars {
-                if !plain(&[a, b], bf) {
-                    log::debug!("alnum pair {a}{b} is not inert");
-                    return false;
+        let mut buf = self.buf.take().unwrap_or_default();
+        let (res, recycled) = {
+            let Some(bf) = self.face(face) else {
+                self.buf = Some(buf);
+                return true;
+            };
+            let chars: [char; 62] = {
+                let mut arr = ['a'; 62];
+                let mut idx = 0;
+                for c in ('a'..='z').chain('A'..='Z').chain('0'..='9') {
+                    arr[idx] = c;
+                    idx += 1;
                 }
+                arr
+            };
+            let gids: [u16; 62] = std::array::from_fn(|i| bf.glyph_index(chars[i]).map_or(0, |g| g.0));
+
+            // Collect bitmask of alnum glyphs that appear in any default GSUB
+            // or GPOS subtable input coverage. A glyph outside every input
+            // coverage can never be substituted or repositioned.
+            let covered_mask = alnum_layout_coverage_mask(bf, &gids);
+            if covered_mask == 0 {
+                (true, buf)
+            } else {
+                let mut plain = |run: &[usize]| -> bool {
+                    buf.clear();
+                    for (i, &ci) in run.iter().enumerate() {
+                        buf.add(chars[ci], i as u32);
+                    }
+                    buf.set_direction(rustybuzz::Direction::LeftToRight);
+                    buf.guess_segment_properties();
+                    let out = rustybuzz::shape(bf, &[], std::mem::take(&mut buf));
+                    let ok = {
+                        let (infos, pos) = (out.glyph_infos(), out.glyph_positions());
+                        infos.len() == run.len()
+                            && infos.iter().zip(run).enumerate().all(|(k, (g, &ci))| {
+                                g.cluster as usize == k
+                                    && g.glyph_id as u16 == gids[ci]
+                                    && pos[k].x_offset == 0
+                                    && pos[k].y_offset == 0
+                            })
+                    };
+                    buf = out.clear();
+                    ok
+                };
+
+                let mut inert = true;
+                // Check triples of covered glyphs first (catches `www` immediately).
+                for i in 0..62 {
+                    if (covered_mask >> i) & 1 != 0 && !plain(&[i, i, i]) {
+                        log::debug!("alnum triple {}{}{} is not inert", chars[i], chars[i], chars[i]);
+                        inert = false;
+                        break;
+                    }
+                }
+                // Check pairs where at least one glyph is covered by GSUB/GPOS.
+                if inert {
+                    'outer: for i in 0..62 {
+                        let ci_cov = (covered_mask >> i) & 1 != 0;
+                        for j in 0..62 {
+                            if !ci_cov && ((covered_mask >> j) & 1 == 0) {
+                                continue;
+                            }
+                            if !plain(&[i, j]) {
+                                log::debug!("alnum pair {}{} is not inert", chars[i], chars[j]);
+                                inert = false;
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+                (inert, buf)
             }
-            // Repeated letters catch `www`-style ligatures.
-            if !plain(&[a, a, a], bf) {
-                log::debug!("alnum triple {a}{a}{a} is not inert");
-                return false;
+        };
+        self.buf = Some(recycled);
+        res
+    }
+}
+
+/// Bitmask (bits 0..62) of `gids` present in the input coverage of any default
+/// GSUB substitution or GPOS positioning subtable.
+fn alnum_layout_coverage_mask(bf: &rustybuzz::Face<'static>, gids: &[u16; 62]) -> u64 {
+    use ttf_parser::opentype_layout::Coverage;
+    use ttf_parser::GlyphId;
+
+    let mut mask = 0u64;
+    let mark_cov = |mask: &mut u64, cov: Coverage<'_>| {
+        for (idx, &gid) in gids.iter().enumerate() {
+            if gid != 0 && (*mask >> idx) & 1 == 0 && cov.get(GlyphId(gid)).is_some() {
+                *mask |= 1u64 << idx;
             }
         }
-        true
+    };
+
+    const GSUB_TAGS: [&[u8; 4]; 7] = [b"liga", b"clig", b"calt", b"rlig", b"rclt", b"ccmp", b"locl"];
+    if let Some(gsub) = bf.tables().gsub {
+        let mut seen = Vec::new();
+        for feat in gsub.features {
+            if !GSUB_TAGS.iter().any(|t| feat.tag == ttf_parser::Tag::from_bytes(t)) {
+                continue;
+            }
+            for li in feat.lookup_indices {
+                if seen.contains(&li) {
+                    continue;
+                }
+                seen.push(li);
+                let Some(lookup) = gsub.lookups.get(li) else { continue };
+                for sub in lookup.subtables.into_iter::<ttf_parser::gsub::SubstitutionSubtable<'_>>() {
+                    if let Some(cov) = sub_coverage(&sub) {
+                        mark_cov(&mut mask, cov);
+                    }
+                }
+            }
+        }
     }
+    if mask == (1u64 << 62) - 1 {
+        return mask;
+    }
+    if let Some(gpos) = bf.tables().gpos {
+        for lookup in gpos.lookups {
+            for sub in lookup.subtables.into_iter::<ttf_parser::gpos::PositioningSubtable<'_>>() {
+                if let Some(cov) = pos_coverage(&sub) {
+                    mark_cov(&mut mask, cov);
+                }
+            }
+        }
+    }
+    mask
+}
+
+fn sub_coverage<'a>(sub: &ttf_parser::gsub::SubstitutionSubtable<'a>) -> Option<ttf_parser::opentype_layout::Coverage<'a>> {
+    use ttf_parser::gsub::SubstitutionSubtable as S;
+    Some(match *sub {
+        S::Single(s) => s.coverage(),
+        S::Multiple(s) => s.coverage,
+        S::Alternate(s) => s.coverage,
+        S::Ligature(s) => s.coverage,
+        S::Context(s) => s.coverage(),
+        S::ChainContext(s) => s.coverage(),
+        S::ReverseChainSingle(s) => s.coverage,
+    })
+}
+
+fn pos_coverage<'a>(sub: &ttf_parser::gpos::PositioningSubtable<'a>) -> Option<ttf_parser::opentype_layout::Coverage<'a>> {
+    use ttf_parser::gpos::PositioningSubtable as P;
+    Some(match *sub {
+        P::Single(p) => p.coverage(),
+        P::Pair(p) => p.coverage(),
+        P::Cursive(p) => p.coverage,
+        P::MarkToBase(p) => p.mark_coverage,
+        P::MarkToLigature(p) => p.mark_coverage,
+        P::MarkToMark(p) => p.mark1_coverage,
+        P::Context(p) => p.coverage(),
+        P::ChainContext(p) => p.coverage(),
+    })
 }
 
 #[cfg(test)]
@@ -352,5 +508,27 @@ mod tests {
         let (size, cw) = (fm.font_size(), fm.cell_width);
         assert!(sh.shape(&face, size, cw, &chars("identifier1")).is_none());
         assert_eq!(sh.shapes, 0, "pure alphanumeric runs bypass the shaper");
+    }
+
+    #[test]
+    fn fast_probe_alnum_and_buffer_reuse() {
+        let path = ligature_font()
+            .or_else(|| {
+                ["/System/Library/Fonts/Menlo.ttc", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"]
+                    .into_iter()
+                    .find(|p| std::path::Path::new(p).exists())
+                    .map(String::from)
+            });
+        let Some(path) = path else { return };
+        let mut fm = FontManager::new(&path, 15.0);
+        let face = fm.shaping_face(0).unwrap();
+        let mut sh = Shaper::new();
+        let t0 = std::time::Instant::now();
+        let v1 = sh.probe_alnum(&face);
+        let dt = t0.elapsed();
+        assert!(dt.as_millis() < 250, "probe_alnum took {dt:?} on {path}");
+        // Cached lookup returns identical result and keeps reusable buffer intact.
+        assert_eq!(sh.alnum_is_inert(&face), v1);
+        assert!(sh.buf.is_some());
     }
 }

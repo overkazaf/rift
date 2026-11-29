@@ -2,6 +2,7 @@
 //! panes, routing hooks / notifications, notifications + dock badge, the
 //! dock's keyboard / mouse handling, and the "New Agent" workflows.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -21,12 +22,93 @@ use crate::window::pane::PtyKind;
 use crate::window::tab::SplitDir;
 use crate::window::{Pane, PaneRect};
 
-/// Minimum spacing of full observation passes.
+/// Minimum spacing of full observation passes when agents or PTYs are active.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Backed-off poll spacing when zero live agents are running and no PTY output arrived.
+const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(1000);
+/// Re-check non-agent foreground processes at most this often when PGID is unchanged.
+const NON_AGENT_PROC_TTL: Duration = Duration::from_secs(5);
 /// How long "New Agent" waits for the new shell's first prompt before typing.
 const PROMPT_WAIT: Duration = Duration::from_millis(2500);
 const PROMPT_GIVE_UP: Duration = Duration::from_secs(10);
 const INSTALLED_TTL: Duration = Duration::from_secs(30);
+
+/// Caches `proc_info(fg_pgid)` per pane so unchanged foreground processes do not
+/// re-run `sysctl(KERN_PROCARGS2)` / `/proc` reads on the UI thread every second.
+#[derive(Default)]
+pub(crate) struct ProcCache {
+    entries: HashMap<usize, (u32, Instant, bool, detect::ProcInfo)>,
+}
+
+impl ProcCache {
+    pub(crate) fn probe_with(
+        &mut self,
+        pane_uid: usize,
+        fg: Option<(u32, u32)>,
+        now: Instant,
+        lookup: &mut dyn FnMut(u32) -> Option<detect::ProcInfo>,
+    ) -> Probe {
+        match fg {
+            Some((shell, fg_pgid)) if shell == fg_pgid => {
+                self.entries.remove(&pane_uid);
+                Probe::AtPrompt
+            }
+            Some((_, fg_pgid)) => {
+                if let Some((cached_pgid, at, is_agent, info)) = self.entries.get(&pane_uid) {
+                    if *cached_pgid == fg_pgid && (*is_agent || now.saturating_duration_since(*at) < NON_AGENT_PROC_TTL) {
+                        return Probe::Foreground(info.clone());
+                    }
+                }
+                match lookup(fg_pgid) {
+                    Some(info) => {
+                        let is_agent = detect::detect_from_process(&info).is_some();
+                        self.entries.insert(pane_uid, (fg_pgid, now, is_agent, info.clone()));
+                        Probe::Foreground(info)
+                    }
+                    None => {
+                        self.entries.remove(&pane_uid);
+                        Probe::Unknown
+                    }
+                }
+            }
+            None => {
+                self.entries.remove(&pane_uid);
+                Probe::Unknown
+            }
+        }
+    }
+
+    pub(crate) fn retain(&mut self, alive: &[usize]) {
+        self.entries.retain(|uid, _| alive.contains(uid));
+    }
+}
+
+/// Compute the next poll delay: fast (100ms) while agents/jobs/pending work or
+/// PTY activity is happening, backed off (1000ms) when completely idle.
+pub(crate) fn poll_interval(live_agents: usize, has_pending_or_jobs: bool, pty_active: bool) -> Duration {
+    if live_agents > 0 || has_pending_or_jobs || pty_active {
+        POLL_INTERVAL
+    } else {
+        IDLE_POLL_INTERVAL
+    }
+}
+
+/// Whether a supervision poll pass needs to request an immediate redraw.
+///
+/// Continuous animation frames (`animating == true`) are paced by `window_tick`
+/// at `SPINNER_ANIM_INTERVAL` so PTY bursts never bypass `PTY_FRAME_INTERVAL`
+/// coalescing; `poll` only triggers an immediate redraw when agent state
+/// actually transitioned in this pass.
+pub(crate) fn poll_needs_redraw(
+    events_fired: bool,
+    hooks_fired: bool,
+    was_animating: bool,
+    now_animating: bool,
+    prev_sessions: usize,
+    now_sessions: usize,
+) -> bool {
+    events_fired || hooks_fired || (was_animating != now_animating) || (prev_sessions != now_sessions)
+}
 
 struct PendingCmd {
     uid: usize,
@@ -44,7 +126,9 @@ pub struct Runtime {
     badge: usize,
     jobs: Vec<launch::Job>,
     pending: Vec<PendingCmd>,
-    installed: Option<(Instant, Vec<AgentKind>)>,
+    installed: Option<(Instant, u64, Vec<AgentKind>)>,
+    proc_cache: ProcCache,
+    last_pane_bytes: HashMap<usize, u64>,
     /// Control-console bookkeeping (command risk checks, launch commands).
     pub console: console::Console,
     /// Autopilot policy files, trust and audit log.
@@ -55,6 +139,17 @@ impl Runtime {
     /// Label for the progress toast while worktrees are being created.
     pub fn progress_label(&self) -> Option<&str> {
         self.jobs.first().map(|j| j.label.as_str())
+    }
+
+    /// Wake the next agent supervision poll immediately (e.g. on PTY output or
+    /// hook arrival) instead of waiting for the idle backoff timer.
+    pub fn wake_poll(&mut self) {
+        self.next_poll = None;
+    }
+
+    /// Drop the cached list of installed agent CLIs (called on config reload).
+    pub fn invalidate_installed(&mut self) {
+        self.installed = None;
     }
 }
 
@@ -124,12 +219,8 @@ fn pane_obs(ti: usize, pane: &Pane) -> PaneObs {
     }
 }
 
-fn probe_pane(pane: &Pane) -> Probe {
-    match pane.pty.shell_and_foreground() {
-        Some((shell, fg)) if shell == fg => Probe::AtPrompt,
-        Some((_, fg)) => detect::proc_info(fg).map_or(Probe::Unknown, Probe::Foreground),
-        None => Probe::Unknown,
-    }
+fn probe_pane(pane: &Pane, cache: &mut ProcCache, now: Instant) -> Probe {
+    cache.probe_with(pane.id, pane.pty.shell_and_foreground(), now, &mut detect::proc_info)
 }
 
 pub(crate) fn screen_lines(t: &Terminal) -> Vec<String> {
@@ -165,13 +256,22 @@ pub fn poll(app: &mut App, wake_at: &mut Instant) {
     flush_pending(app, now);
     finish_jobs(app);
     let hooks = inbox::drain();
-    if app.agents_rt.next_poll.is_some_and(|t| now < t) && hooks.is_empty() {
+    let has_pending_or_jobs = !app.agents_rt.pending.is_empty() || !app.agents_rt.jobs.is_empty();
+    let pty_active = std::iter::once(&app.win)
+        .chain(app.parked.values())
+        .flat_map(|ws| ws.wm.tabs.iter())
+        .flat_map(|tab| tab.panes())
+        .any(|pane| app.agents_rt.last_pane_bytes.get(&pane.id).copied() != Some(pane.act.bytes));
+
+    if app.agents_rt.next_poll.is_some_and(|t| now < t) && hooks.is_empty() && !pty_active {
         if let Some(t) = app.agents_rt.next_poll {
             *wake_at = (*wake_at).min(t);
         }
         return;
     }
-    app.agents_rt.next_poll = Some(now + POLL_INTERVAL);
+
+    let was_animating = animating(app);
+    let prev_sessions = app.agents.sessions().len();
 
     let mut alive = Vec::new();
     let mut scan_soon = false;
@@ -180,8 +280,10 @@ pub fn poll(app: &mut App, wake_at: &mut Instant) {
         for (ti, tab) in ws.wm.tabs.iter().enumerate() {
             for pane in tab.panes() {
                 alive.push(pane.id);
+                app.agents_rt.last_pane_bytes.insert(pane.id, pane.act.bytes);
                 let obs = pane_obs(ti, pane);
-                app.agents.observe_pane(&obs, &mut || probe_pane(pane), now);
+                let proc_cache = &mut app.agents_rt.proc_cache;
+                app.agents.observe_pane(&obs, &mut || probe_pane(pane, proc_cache, now), now);
                 // Remember how the agent was started: "restart" re-runs it.
                 if let Some(c) = obs.running_cmd.as_deref().filter(|c| detect::detect_from_command(c).is_some()) {
                     app.agents_rt.console.note_launch(pane.id, c);
@@ -195,6 +297,8 @@ pub fn poll(app: &mut App, wake_at: &mut Instant) {
             }
         }
     }
+    app.agents_rt.proc_cache.retain(&alive);
+    app.agents_rt.last_pane_bytes.retain(|uid, _| alive.contains(uid));
     {
         let (active, parked) = (&app.win, &app.parked);
         for ev in &hooks {
@@ -213,8 +317,13 @@ pub fn poll(app: &mut App, wake_at: &mut Instant) {
     app.agents.retain_panes(&alive, now);
     app.agents.tick(now);
 
+    let interval = poll_interval(app.agents.live_count(), has_pending_or_jobs, pty_active || !hooks.is_empty());
+    app.agents_rt.next_poll = Some(now + interval);
+
     // Public events: one drain, dispatched to the change-review module.
-    for ev in app.agents.drain_events() {
+    let drained_events = app.agents.drain_events();
+    let events_fired = !drained_events.is_empty();
+    for ev in drained_events {
         crate::review::on_agent_event(app, &ev);
         crate::workflow::on_agent_event(app, &ev);
     }
@@ -238,7 +347,14 @@ pub fn poll(app: &mut App, wake_at: &mut Instant) {
     if app.agents.live_count() > 0 {
         *wake_at = (*wake_at).min(now + Duration::from_millis(500));
     }
-    if animating(app) {
+    if poll_needs_redraw(
+        events_fired,
+        !hooks.is_empty(),
+        was_animating,
+        animating(app),
+        prev_sessions,
+        app.agents.sessions().len(),
+    ) {
         app.request_redraw();
     }
 }
@@ -417,16 +533,17 @@ pub fn on_wheel(app: &mut App, delta: MouseScrollDelta) -> bool {
 
 // ───────────────────────────── New Agent ─────────────────────────────
 
-/// Agent CLIs on this machine (cached briefly).
+/// Agent CLIs on this machine (cached briefly; auto-invalidates when custom agents change).
 pub fn installed(app: &mut App) -> Vec<AgentKind> {
     let now = Instant::now();
-    if let Some((at, v)) = &app.agents_rt.installed {
-        if now.duration_since(*at) < INSTALLED_TTL {
+    let gen = super::custom::generation();
+    if let Some((at, cached_gen, v)) = &app.agents_rt.installed {
+        if *cached_gen == gen && now.duration_since(*at) < INSTALLED_TTL {
             return v.clone();
         }
     }
     let v = launch::installed_agents();
-    app.agents_rt.installed = Some((now, v.clone()));
+    app.agents_rt.installed = Some((now, gen, v.clone()));
     v
 }
 
@@ -711,5 +828,48 @@ mod tests {
     fn dir_labels() {
         let d = std::env::temp_dir();
         assert!(!dir_label(&d).is_empty());
+    }
+
+    #[test]
+    fn adaptive_poll_interval_backs_off_when_idle() {
+        assert_eq!(poll_interval(0, false, false), IDLE_POLL_INTERVAL);
+        assert_eq!(poll_interval(1, false, false), POLL_INTERVAL);
+        assert_eq!(poll_interval(0, true, false), POLL_INTERVAL);
+        assert_eq!(poll_interval(0, false, true), POLL_INTERVAL);
+    }
+
+    #[test]
+    fn poll_redraw_only_fires_on_state_transitions() {
+        // Steady-state animation does NOT trigger unthrottled redraws on every PTY burst.
+        assert!(!poll_needs_redraw(false, false, true, true, 1, 1));
+        assert!(!poll_needs_redraw(false, false, false, false, 0, 0));
+        // Real transitions DO request an immediate redraw.
+        assert!(poll_needs_redraw(true, false, true, true, 1, 1));
+        assert!(poll_needs_redraw(false, true, true, true, 1, 1));
+        assert!(poll_needs_redraw(false, false, false, true, 1, 1));
+        assert!(poll_needs_redraw(false, false, true, false, 1, 1));
+        assert!(poll_needs_redraw(false, false, false, false, 0, 1));
+    }
+
+    #[test]
+    fn proc_cache_avoids_repeated_lookups_for_same_pgid() {
+        let t0 = Instant::now();
+        let mut cache = ProcCache::default();
+        let calls = std::cell::Cell::new(0usize);
+        let mut lookup = |pid: u32| {
+            calls.set(calls.get() + 1);
+            Some(detect::ProcInfo { pid, path: "/usr/local/bin/agy".into(), args: vec!["agy".into()] })
+        };
+        // First foreground check invokes lookup; subsequent ones for same PGID hit cache.
+        assert!(matches!(cache.probe_with(1, Some((100, 200)), t0, &mut lookup), Probe::Foreground(_)));
+        assert!(matches!(cache.probe_with(1, Some((100, 200)), t0 + Duration::from_secs(30), &mut lookup), Probe::Foreground(_)));
+        assert_eq!(calls.get(), 1);
+        // PGID change triggers a fresh lookup.
+        assert!(matches!(cache.probe_with(1, Some((100, 201)), t0 + Duration::from_secs(31), &mut lookup), Probe::Foreground(_)));
+        assert_eq!(calls.get(), 2);
+        // Returning to shell prompt clears cache entry.
+        assert_eq!(cache.probe_with(1, Some((100, 100)), t0 + Duration::from_secs(32), &mut lookup), Probe::AtPrompt);
+        assert!(matches!(cache.probe_with(1, Some((100, 201)), t0 + Duration::from_secs(33), &mut lookup), Probe::Foreground(_)));
+        assert_eq!(calls.get(), 3);
     }
 }

@@ -87,15 +87,23 @@ pub enum Progress<'a> {
     Bytes(u64, u64),
 }
 
-/// Fresh private working directory under the system temp dir.
+/// Maximum size of a GNU tar `L` (LongLink) filename payload (64 KiB) so a
+/// corrupt or malicious archive header cannot trigger an OOM allocation.
+const MAX_TAR_LONG_NAME: u64 = 64 * 1024;
+
+/// Fresh private working directory under the system temp dir (created `0700`
+/// atomically on Unix so there is no permissive window).
 pub fn work_dir() -> std::io::Result<PathBuf> {
     let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let dir = std::env::temp_dir().join(format!("rift-upgrade-{}-{ts}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(&dir)?;
     }
     Ok(dir)
 }
@@ -207,6 +215,9 @@ pub fn extract_from_tar_gz(archive: &Path, want: &str, dest: &Path) -> Result<()
         match kind {
             b'L' => {
                 // GNU long name: the data block holds the next entry's name.
+                if size > MAX_TAR_LONG_NAME {
+                    return Err(format!("corrupt archive: GNU long name too large ({size} bytes)"));
+                }
                 let mut data = vec![0u8; padded as usize];
                 read_full(&mut gz, &mut data)?;
                 let end = data[..size as usize].iter().position(|c| *c == 0).unwrap_or(size as usize);
@@ -607,5 +618,34 @@ mod tests {
         assert_eq!(fmt_bytes(512), "512 B");
         assert_eq!(fmt_bytes(2048), "2 KB");
         assert_eq!(fmt_bytes(31_457_280), "30.0 MB");
+    }
+
+    #[test]
+    fn rejects_oversized_gnu_long_name_without_oom() {
+        use std::io::Write as _;
+        let dir = scratch("longname");
+        let mut header = [0u8; 512];
+        header[..10].copy_from_slice(b"./LongLink");
+        // Octal size = 0o1000000 = 262144 (> MAX_TAR_LONG_NAME = 65536).
+        header[124..135].copy_from_slice(b"00001000000");
+        header[156] = b'L';
+        let gz_path = dir.join("bomb.tar.gz");
+        let mut enc = flate2::write::GzEncoder::new(std::fs::File::create(&gz_path).unwrap(), flate2::Compression::fast());
+        enc.write_all(&header).unwrap();
+        enc.finish().unwrap();
+
+        let err = extract_from_tar_gz(&gz_path, "rift", &dir.join("out")).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn work_dir_is_created_with_private_0700_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = work_dir().unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

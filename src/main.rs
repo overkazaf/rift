@@ -1,5 +1,4 @@
 #[cfg(target_os = "macos")]
-#[macro_use]
 extern crate objc;
 
 #[allow(dead_code)]
@@ -117,6 +116,9 @@ fn main() {
 
     let config = config::toml::load_config();
     config::set_osc52_policy(config.osc52);
+    // Warm up system fallback font discovery off the main thread while the
+    // primary font & event loop initialize.
+    renderer::font::prewarm_fallbacks();
     log::info!("Theme: {}", config.theme_name);
     log::info!(
         "LLM: provider={}, model={}, enabled={}",

@@ -4,15 +4,18 @@
 //! size of the tree or the state of the repository.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
+
+use crate::tools::bg_cmd::{run_spec, CmdSpec};
 
 /// Total wall-clock budget for all analyses of one preview.
 pub const BUDGET_MS: u64 = 300;
 /// The directory walker gives up after this many entries.
 const MAX_ENTRIES: usize = 500_000;
+/// Cap on git stdout read during impact preview.
+const MAX_GIT_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Copy)]
 pub struct Budget {
@@ -88,25 +91,29 @@ pub fn scan_path(path: &Path, budget: &Budget) -> Scan {
 }
 
 /// Run `git <args>` in `cwd`; `None` on failure, non-zero exit or timeout.
+///
+/// Executes in its own Unix process group (`bg_cmd::run_spec`) and tears down
+/// the entire process group via `kill_group` if the budget expires, so slow or
+/// hanging git hooks/filters are never leaked.
 pub fn git(cwd: Option<&Path>, args: &[&str], budget: &Budget) -> Option<String> {
-    if !budget.enabled || budget.remaining().is_zero() {
+    let remaining = budget.remaining();
+    if !budget.enabled || remaining.is_zero() {
         return None;
     }
-    let mut cmd = Command::new("git");
-    cmd.arg("--no-optional-locks").args(args).stdin(Stdio::null()).stderr(Stdio::null());
-    // git prompts for credentials on /dev/tty (not stdin), so the null stdin
-    // above is not enough: without this a private-repo query would hang the
-    // worker thread forever instead of failing fast (same as review::git).
-    cmd.env("GIT_TERMINAL_PROMPT", "0");
-    if let Some(d) = cwd {
-        cmd.current_dir(d);
+    let mut spec = CmdSpec::new("git")
+        .arg("--no-optional-locks")
+        .args(args.iter().copied())
+        // git prompts for credentials on /dev/tty (not stdin), so null stdin
+        // alone is not enough: fail fast instead of hanging on private repos.
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .timeout(remaining)
+        .max_output(MAX_GIT_BYTES);
+    if let Some(dir) = cwd {
+        spec = spec.cwd(dir);
     }
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(cmd.output());
-    });
-    match rx.recv_timeout(budget.remaining()) {
-        Ok(Ok(o)) if o.status.success() => Some(String::from_utf8_lossy(&o.stdout).into_owned()),
+    match run_spec(&spec) {
+        Ok(out) if out.success => Some(out.stdout_str()),
         _ => None,
     }
 }
@@ -138,5 +145,17 @@ mod tests {
         assert_eq!(scan_path(&d.join("nope"), &b), Scan::Missing);
         assert_eq!(scan_path(&d, &Budget::new(false)), Scan::Skipped);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn git_respects_disabled_and_expired_budget() {
+        assert!(git(None, &["--version"], &Budget::new(false)).is_none());
+        let expired = Budget {
+            deadline: Instant::now() - Duration::from_secs(1),
+            enabled: true,
+        };
+        assert!(git(None, &["--version"], &expired).is_none());
+        let ver = git(None, &["--version"], &Budget::new(true));
+        assert!(ver.as_deref().is_some_and(|s| s.contains("git version")), "ver={ver:?}");
     }
 }

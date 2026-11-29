@@ -824,6 +824,11 @@ pub fn ctrl_c_bytes(opts: &EncodeOpts) -> Vec<u8> {
     input::encode(&character('c', Mods { ctrl: true, ..Mods::default() }), opts).unwrap_or_else(|| vec![0x03])
 }
 
+/// Ctrl+D (EOF / quit for CLIs such as Antigravity `agy`).
+pub fn ctrl_d_bytes(opts: &EncodeOpts) -> Vec<u8> {
+    input::encode(&character('d', Mods { ctrl: true, ..Mods::default() }), opts).unwrap_or_else(|| vec![0x04])
+}
+
 /// Bytes that type `text` and submit it. Line breaks use the configured
 /// Shift+Enter encoding (what multi-line prompts need), the submit is Enter.
 pub fn reply_bytes(text: &str, opts: &EncodeOpts) -> Vec<u8> {
@@ -1159,6 +1164,8 @@ mod tests {
         assert_eq!(encode_keys(&[Keystroke::Enter], &kitty), b"\r", "disambiguate mode keeps a bare Enter");
         assert_eq!(ctrl_c_bytes(&opts()), vec![0x03]);
         assert_eq!(ctrl_c_bytes(&kitty), b"\x1b[99;5u");
+        assert_eq!(ctrl_d_bytes(&opts()), vec![0x04]);
+        assert_eq!(ctrl_d_bytes(&kitty), b"\x1b[100;5u");
     }
 
     #[test]

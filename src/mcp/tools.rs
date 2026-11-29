@@ -353,9 +353,14 @@ impl<'a> WinView<'a> {
 }
 
 /// The window manager holding `pane_id`; the first window when none does
-/// (so "no such pane" errors come out of the normal lookup).
-fn wm_of<'a>(wins: &[WinView<'a>], pane_id: usize) -> &'a WindowManager {
-    wins.iter().find(|w| locate(w.wm, pane_id).is_some()).or_else(|| wins.first()).map(|w| w.wm).expect("at least one window")
+/// (so "no such pane" errors come out of the normal lookup), or `None` when
+/// zero windows are open (e.g. macOS app alive in Dock with all windows closed).
+fn wm_of<'a>(wins: &[WinView<'a>], pane_id: usize) -> Option<&'a WindowManager> {
+    wins.iter().find(|w| locate(w.wm, pane_id).is_some()).or_else(|| wins.first()).map(|w| w.wm)
+}
+
+fn no_windows() -> Reply {
+    Reply::err("no open windows")
 }
 
 #[cfg(test)]
@@ -612,14 +617,27 @@ pub fn read_resource(wm: &WindowManager, pane_id: usize, kind: ResourceKind) -> 
 pub fn answer_read(wins: &[WinView], req: &AppRequest) -> Option<Reply> {
     Some(match req {
         AppRequest::ListPanes => list_panes_all(wins),
-        AppRequest::ReadPane { pane_id, lines, include_scrollback } => read_pane(wm_of(wins, *pane_id), *pane_id, *lines, *include_scrollback),
-        AppRequest::ListBlocks { pane_id, limit } => list_blocks(wm_of(wins, *pane_id), *pane_id, *limit),
-        AppRequest::ReadBlock { pane_id, block_index } => read_block(wm_of(wins, *pane_id), *pane_id, *block_index),
-        AppRequest::SearchScrollback { pane_id, query, limit, context } => {
-            search_scrollback(wm_of(wins, *pane_id), *pane_id, query, *limit, *context)
-        }
+        AppRequest::ReadPane { pane_id, lines, include_scrollback } => match wm_of(wins, *pane_id) {
+            Some(wm) => read_pane(wm, *pane_id, *lines, *include_scrollback),
+            None => no_windows(),
+        },
+        AppRequest::ListBlocks { pane_id, limit } => match wm_of(wins, *pane_id) {
+            Some(wm) => list_blocks(wm, *pane_id, *limit),
+            None => no_windows(),
+        },
+        AppRequest::ReadBlock { pane_id, block_index } => match wm_of(wins, *pane_id) {
+            Some(wm) => read_block(wm, *pane_id, *block_index),
+            None => no_windows(),
+        },
+        AppRequest::SearchScrollback { pane_id, query, limit, context } => match wm_of(wins, *pane_id) {
+            Some(wm) => search_scrollback(wm, *pane_id, query, *limit, *context),
+            None => no_windows(),
+        },
         AppRequest::ListResources => list_resources_all(wins),
-        AppRequest::ReadResource { pane_id, kind } => read_resource(wm_of(wins, *pane_id), *pane_id, *kind),
+        AppRequest::ReadResource { pane_id, kind } => match wm_of(wins, *pane_id) {
+            Some(wm) => read_resource(wm, *pane_id, *kind),
+            None => no_windows(),
+        },
         AppRequest::RunCommand { .. } => return None,
     })
 }
@@ -847,5 +865,26 @@ mod tests {
         let wm = wm_with(b"hi");
         assert!(Json::parse(&list_resources(&wm).text).is_some());
         assert_eq!(read_resource(&wm, 0, ResourceKind::Screen).text, "hi");
+    }
+
+    #[test]
+    fn answer_read_with_zero_windows_returns_error_instead_of_panicking() {
+        let empty: &[WinView] = &[];
+        let list = answer_read(empty, &AppRequest::ListPanes).unwrap();
+        assert!(!list.is_error);
+        let res_list = answer_read(empty, &AppRequest::ListResources).unwrap();
+        assert!(!res_list.is_error);
+
+        for req in [
+            AppRequest::ReadPane { pane_id: 0, lines: 10, include_scrollback: false },
+            AppRequest::ListBlocks { pane_id: 0, limit: 10 },
+            AppRequest::ReadBlock { pane_id: 0, block_index: 0 },
+            AppRequest::SearchScrollback { pane_id: 0, query: "err".into(), limit: 5, context: 1 },
+            AppRequest::ReadResource { pane_id: 0, kind: ResourceKind::Screen },
+        ] {
+            let reply = answer_read(empty, &req).expect("read request answered");
+            assert!(reply.is_error, "expected error reply for {req:?}");
+            assert!(reply.text.contains("no open windows"), "{}", reply.text);
+        }
     }
 }

@@ -34,11 +34,8 @@ use crate::terminal::Terminal;
 use crate::tools::blocks::CommandBlock;
 use view::{Button, Span, ViewRow};
 
-/// How long a toast stays on screen.
-const TOAST_TTL: Duration = Duration::from_millis(1800);
 /// Redraw cadence while a block is running (pulsing bar, live duration).
 const ANIM_INTERVAL: Duration = Duration::from_millis(125);
-/// Lines of output sent to the AI.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hover {
@@ -52,24 +49,31 @@ pub struct BlocksUi {
     pub hover: Option<Hover>,
     /// Selected block: (tab, pane, block index).
     pub selected: Option<(usize, usize, usize)>,
-    toast: Option<(String, Instant)>,
+    pub toasts: crate::ui::toast::ToastManager,
     last_anim: Instant,
 }
 
 impl BlocksUi {
     pub fn new() -> Self {
-        Self { hover: None, selected: None, toast: None, last_anim: Instant::now() }
+        Self {
+            hover: None,
+            selected: None,
+            toasts: crate::ui::toast::ToastManager::new(),
+            last_anim: Instant::now(),
+        }
     }
 
     pub fn show_toast(&mut self, msg: impl Into<String>) {
-        self.toast = Some((msg.into(), Instant::now()));
+        self.toasts.info(msg);
     }
 
+    pub fn show_toast_severity(&mut self, msg: impl Into<String>, severity: crate::ui::toast::ToastSeverity) {
+        self.toasts.show(msg, severity);
+    }
+
+    #[allow(dead_code)]
     pub fn active_toast(&self) -> Option<&str> {
-        match &self.toast {
-            Some((m, t)) if t.elapsed() < TOAST_TTL => Some(m),
-            _ => None,
-        }
+        self.toasts.active().map(|t| t.message.as_str())
     }
 }
 
@@ -92,26 +96,7 @@ pub fn pane_geom(t: &Terminal) -> Option<PaneGeom> {
 }
 
 fn modal_open(app: &App) -> bool {
-    app.win.prefs.visible
-        || app.win.welcome.visible
-        || app.win.ssh_dialog.visible
-        || app.win.compare_view.visible
-        || app.win.command_palette.visible
-        || app.win.search.visible
-        || app.win.file_manager.visible
-        || app.win.git_panel.visible
-        || app.win.cicd.visible
-        || app.win.heatmap.visible
-        || app.win.docker.visible
-        || app.win.network_monitor.visible
-        || app.win.process_tree.visible
-        || app.mcp.overlay.visible
-        || app.win.agents_ui.policy_log.visible
-        || app.win.system_info.visible
-        || app.win.port_dashboard.visible
-        || app.win.regex_playground.visible
-        || app.win.history.visible
-        || app.win.timewarp_browser.active
+    crate::app::overlays::any_modal_open(app)
 }
 
 /// What is under the mouse.
@@ -172,9 +157,7 @@ pub fn on_mouse_move(app: &mut App) -> bool {
     }
     let interactive = hit.as_ref().map_or(false, |h| h.button.is_some() || h.in_gutter || h.in_view_folded);
     if interactive {
-        if let Some(w) = &app.win.window {
-            w.set_cursor(winit::window::CursorIcon::Pointer);
-        }
+        app.set_cursor(winit::window::CursorIcon::Pointer);
     }
     interactive
 }
@@ -213,8 +196,61 @@ pub fn on_click(app: &mut App) -> bool {
 
 /// Keyboard shortcuts. Call before the generic Cmd+C handling.
 pub fn on_key(app: &mut App, event: &KeyEvent) -> bool {
+    if modal_open(app) {
+        return false;
+    }
     let m = app.win.modifiers;
-    if !m.super_key() || m.control_key() || m.alt_key() || modal_open(app) {
+    let no_mod = !m.super_key() && !m.control_key() && !m.alt_key() && !m.shift_key();
+
+    // Esc deselects a selected block; while a block is explicitly selected via
+    // its gutter bar, single-key block actions (fold / rerun / copy-cmd / copy-out)
+    // operate on it directly.
+    if let Some((tab, pane, block)) = app.win.blocks_ui.selected {
+        if no_mod && matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
+            app.win.blocks_ui.selected = None;
+            app.request_redraw();
+            return true;
+        }
+        if tab == app.win.wm.active_tab && !app.win.selection.active && no_mod {
+            match &event.logical_key {
+                Key::Named(NamedKey::Space) => {
+                    run_button(app, pane, block, Button::Collapse);
+                    app.request_redraw();
+                    return true;
+                }
+                Key::Named(NamedKey::Enter) => {
+                    run_button(app, pane, block, Button::Rerun);
+                    app.request_redraw();
+                    return true;
+                }
+                Key::Character(s) => match s.to_ascii_lowercase().as_str() {
+                    "f" => {
+                        run_button(app, pane, block, Button::Collapse);
+                        app.request_redraw();
+                        return true;
+                    }
+                    "r" => {
+                        run_button(app, pane, block, Button::Rerun);
+                        app.request_redraw();
+                        return true;
+                    }
+                    "c" => {
+                        run_button(app, pane, block, Button::CopyCmd);
+                        app.request_redraw();
+                        return true;
+                    }
+                    "y" => {
+                        copy_output(app, pane, block);
+                        return true;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+
+    if !m.super_key() || m.control_key() || m.alt_key() {
         return false;
     }
     match &event.logical_key {
@@ -247,23 +283,21 @@ pub fn on_key(app: &mut App, event: &KeyEvent) -> bool {
 /// Redraw scheduling: pulsing/live-duration frames while a block runs and
 /// toast expiry. Lowers `wake_at` when it needs to be woken.
 pub fn tick(app: &mut App, wake_at: &mut Instant) {
-    let ui = &mut app.win.blocks_ui;
-    if let Some((_, t)) = &ui.toast {
-        let end = *t + TOAST_TTL;
-        if Instant::now() >= end {
-            ui.toast = None;
-            app.request_redraw();
-        } else {
-            *wake_at = (*wake_at).min(end);
-        }
+    let now = Instant::now();
+    let (expired, next_toast) = app.win.blocks_ui.toasts.tick(now);
+    if expired {
+        app.request_redraw();
+    }
+    if let Some(end) = next_toast {
+        *wake_at = (*wake_at).min(end);
     }
     let running = app.win.wm.active_tab().panes().iter().any(|p| {
         !p.terminal.is_alt_screen() && p.terminal.blocks.running_osc_elapsed_ms().is_some()
     });
     if running {
         let next = app.win.blocks_ui.last_anim + ANIM_INTERVAL;
-        if Instant::now() >= next {
-            app.win.blocks_ui.last_anim = Instant::now();
+        if now >= next {
+            app.win.blocks_ui.last_anim = now;
             app.request_redraw();
         }
         *wake_at = (*wake_at).min(app.win.blocks_ui.last_anim + ANIM_INTERVAL);
@@ -272,7 +306,7 @@ pub fn tick(app: &mut App, wake_at: &mut Instant) {
 
 // ── Navigation ──
 
-fn jump_block(app: &mut App, dir: i32) -> bool {
+pub fn jump_block(app: &mut App, dir: i32) -> bool {
     let t = &mut app.win.wm.active_pane_mut().terminal;
     if t.is_alt_screen() || !t.blocks.osc_seen() || t.blocks.blocks().is_empty() {
         return false;
@@ -365,15 +399,29 @@ fn run_button(app: &mut App, pane: usize, block: usize, btn: Button) {
         Button::CopyOutput => copy_output(app, pane, block),
         Button::AskAi => ask_ai_about_block(app, pane, block),
         Button::Rerun => {
-            let cmd = app.win.wm.active_tab().pane(pane).and_then(|p| {
-                p.terminal.blocks.get(block).filter(|b| !b.running).map(|b| b.command.clone())
+            let (cmd, cwd) = app.win.wm.active_tab().pane(pane).map_or((None, None), |p| {
+                let c = p.terminal.blocks.get(block).filter(|b| !b.running).map(|b| b.command.clone());
+                (c, p.terminal.cwd.clone())
             });
             if let Some(cmd) = cmd.filter(|c| !c.is_empty()) {
-                if let Some(p) = app.win.wm.active_tab_mut().pane_mut(pane) {
-                    p.terminal.scroll_to_bottom();
-                    p.write(format!("{cmd}\r").as_bytes());
+                if pane != app.win.wm.active_tab().active {
+                    crate::app::panes::focus_pane_idx(app, pane);
                 }
-                app.win.blocks_ui.show_toast("Rerunning command");
+                if let Some(preview) = crate::tools::exec_preview::ExecPreview::check_for_enter(&cmd, cwd.as_deref()) {
+                    if let Some(p) = app.win.wm.active_tab_mut().pane_mut(pane) {
+                        p.terminal.scroll_to_bottom();
+                        p.write(cmd.as_bytes());
+                    }
+                    app.win.exec_preview = preview;
+                    app.win.exec_preview.visible = true;
+                    app.request_redraw();
+                } else {
+                    if let Some(p) = app.win.wm.active_tab_mut().pane_mut(pane) {
+                        p.terminal.scroll_to_bottom();
+                        p.write(format!("{cmd}\r").as_bytes());
+                    }
+                    app.win.blocks_ui.show_toast("Rerunning command");
+                }
             }
         }
         Button::Collapse => {

@@ -1,3 +1,4 @@
+use crate::app::keymap::{Action, Keymap};
 use crate::config::Theme;
 use crate::renderer::font::FontManager;
 
@@ -55,6 +56,7 @@ impl Welcome {
         }
     }
 
+    #[allow(dead_code)]
     pub fn render(
         &self,
         buffer: &mut [u32],
@@ -62,6 +64,20 @@ impl Welcome {
         height: usize,
         font: &mut FontManager,
         theme: &Theme,
+    ) {
+        self.render_with_keymap(buffer, width, height, font, theme, &Keymap::default());
+    }
+
+    /// Render the welcome guide using live shortcut labels from `keymap` and
+    /// the live crate version (`crate::config::VERSION`).
+    pub fn render_with_keymap(
+        &self,
+        buffer: &mut [u32],
+        width: usize,
+        height: usize,
+        font: &mut FontManager,
+        theme: &Theme,
+        keymap: &Keymap,
     ) {
         use super::kit::{Ctx, PanelSpec, Rect, Tokens};
         if !self.visible {
@@ -72,12 +88,11 @@ impl Welcome {
         cx.backdrop(0.7);
 
         let want = cx.title_h() + cx.footer_h() + 2 * tk.sp.md + 11 * tk.row_h;
-        let rect = cx.centered_cols(56, want);
+        let rect = cx.centered_cols(58, want);
         if rect.w < 100 || rect.h < 100 {
             return;
         }
-        let mk = crate::config::mod_key();
-        let page_title = ["Welcome", "Tabs & Panes", "Effects & Recording", "Tools & Config"][self.page.min(3)];
+        let page_title = ["Welcome", "Tabs & Panes", "AI & Agents", "Tools & Config"][self.page.min(3)];
         let last = self.page + 1 == self.total_pages;
         let hints: &[(&str, &str)] = if last {
             &[("Enter", "start"), ("Esc", "skip")]
@@ -93,34 +108,38 @@ impl Welcome {
         // Reserve the last row for the page dots.
         let content = Rect::new(body.x, body.y, body.w, body.h.saturating_sub(tk.row_h));
 
+        let lbl = |a: Action, fallback: &str| {
+            let s = keymap.label_for(a);
+            if s.is_empty() { fallback.to_string() } else { s }
+        };
+
         match self.page {
-            0 => Self::page_welcome(&mut cx, content),
+            0 => Self::page_welcome(&mut cx, content, keymap),
             1 => {
                 let items: Vec<(String, &str)> = vec![
-                    (format!("{}+Shift+T", mk), "New tab"),
-                    (format!("{}+Shift+W", mk), "Close pane/tab"),
-                    (format!("{}+Shift+[", mk), "Prev tab"),
-                    (format!("{}+Shift+]", mk), "Next tab"),
-                    (format!("{}+D", mk), "Split vertical"),
-                    (format!("{}+Shift+D", mk), "Split horizontal"),
-                    ("Alt+Arrow".into(), "Switch pane"),
+                    (lbl(Action::NewTab, "Cmd+T"), "New tab"),
+                    (lbl(Action::CloseTab, "Cmd+Shift+W"), "Close tab"),
+                    (lbl(Action::PrevTab, "Cmd+Shift+["), "Previous tab"),
+                    (lbl(Action::NextTab, "Cmd+Shift+]"), "Next tab"),
+                    (lbl(Action::SplitRight, "Cmd+D"), "Split right"),
+                    (lbl(Action::SplitDown, "Cmd+Shift+D"), "Split down"),
+                    (lbl(Action::Search, "Cmd+F"), "Find in scrollback"),
                 ];
-                Self::page_shortcuts(&mut cx, content, &items, &["Active pane has accent border."]);
+                Self::page_shortcuts(&mut cx, content, &items, &["Active pane has accent border. Cmd+1..9 jumps to tabs."]);
             }
             2 => {
                 let items: Vec<(String, &str)> = vec![
-                    ("Ctrl+Shift+1".into(), "CRT"),
-                    ("Ctrl+Shift+2".into(), "Glitch"),
-                    ("Ctrl+Shift+3".into(), "Neon Glow"),
-                    ("Ctrl+Shift+4".into(), "Matrix Rain"),
-                    ("Ctrl+Shift+5".into(), "Amber"),
-                    ("Ctrl+Shift+6".into(), "Hologram"),
-                    ("Ctrl+Shift+0".into(), "Effects off"),
-                    (format!("{}+Shift+R", mk), "Record toggle"),
+                    (lbl(Action::CommandPalette, "Cmd+Shift+P"), "Command palette"),
+                    (lbl(Action::AgentMissionControl, "Cmd+Shift+;"), "Agent Mission Control"),
+                    (lbl(Action::AgentNextAttention, "Cmd+Shift+."), "Next agent needing you"),
+                    (lbl(Action::AiAssistant, "Cmd+Shift+A"), "AI assistant sidebar"),
+                    (if cfg!(target_os = "macos") { "Cmd+K".into() } else { "Palette".into() }, "Ask AI inline"),
+                    (lbl(Action::ReviewChanges, "Cmd+Shift+J"), "Review git changes"),
+                    (lbl(Action::Recording, "Cmd+Shift+R"), "Record session (.cast)"),
                 ];
-                Self::page_shortcuts(&mut cx, content, &items, &["Recordings: .cast (asciinema v2)"]);
+                Self::page_shortcuts(&mut cx, content, &items, &["Command blocks (OSC 133) support copy, collapse & rerun."]);
             }
-            _ => Self::page_features(&mut cx, content),
+            _ => Self::page_features(&mut cx, content, keymap),
         }
 
         // Page dots, centred on the last body row.
@@ -136,28 +155,29 @@ impl Welcome {
         }
     }
 
-    fn page_welcome(cx: &mut super::kit::Ctx, r: super::kit::Rect) {
+    fn page_welcome(cx: &mut super::kit::Ctx, r: super::kit::Rect, keymap: &Keymap) {
         let tk = cx.tk;
         let mut y = r.y;
         cx.line(r.x, y, "rift", tk.accent);
         y += tk.row_h;
-        cx.line_fit(r.x, y, r.w, "Rust Terminal Emulator v0.3.0", tk.text_muted);
+        let ver = format!("Rust Terminal Workbench v{}", crate::config::VERSION);
+        cx.line_fit(r.x, y, r.w, &ver, tk.text_muted);
         y += tk.row_h + tk.row_h / 2;
         cx.line(r.x, y, "Welcome!", tk.text);
         y += tk.row_h;
         for line in [
-            "A programmable terminal with SSH,",
-            "visual effects, WASM plugins,",
-            "session recording, and more.",
+            "Fast terminal with command blocks,",
+            "AI agent supervision, SSH, browser,",
+            "GPU shaders, and developer tools.",
         ] {
             cx.line_fit(r.x, y, r.w, line, tk.text_muted);
             y += tk.row_h;
         }
         y += tk.row_h / 2;
-        // Tutorials: short demos of the main features (Help > Tutorials...).
         cx.line_fit(r.x, y, r.w, "Watch it first: Help > Tutorials\u{2026}", tk.accent);
         y += tk.row_h;
-        let hint = format!("{}+Shift+? reopens this guide.", crate::config::mod_key());
+        let reopen = keymap.label_for(Action::Welcome);
+        let hint = format!("{reopen} reopens this guide.");
         cx.line_fit(r.x, y, r.w, &hint, tk.text_faint);
     }
 
@@ -185,13 +205,12 @@ impl Welcome {
         }
     }
 
-    fn page_features(cx: &mut super::kit::Ctx, r: super::kit::Rect) {
+    fn page_features(cx: &mut super::kit::Ctx, r: super::kit::Rect, keymap: &Keymap) {
         let tk = cx.tk;
-        let mk = crate::config::mod_key();
         let items: Vec<(String, &str)> = vec![
-            (format!("{}+Shift+,", mk), "Preferences"),
-            (format!("{}+Shift+S", mk), "SSH connect"),
-            (format!("{}+Shift+?", mk), "This guide"),
+            (keymap.label_for(Action::Preferences), "Preferences"),
+            (keymap.label_for(Action::Ssh), "SSH connect"),
+            (keymap.label_for(Action::Welcome), "This guide"),
         ];
         let key_w = items.iter().map(|(k, _)| cx.tw(k)).max().unwrap_or(0) + 2 * (tk.sp.xs + 2 * tk.scale);
         let desc_x = r.x + key_w + tk.sp.lg;
@@ -205,10 +224,9 @@ impl Welcome {
         cx.section(r.x, y, r.w, "Built-in");
         y += tk.row_h;
         for line in [
-            "10 themes, WASM plugins, SSH,",
-            "Hex viewer, Base64 codec,",
-            "Snippets, Fuzzy search,",
-            "Time warp, HUD status",
+            "10 themes, GPU effects, MCP server,",
+            "Git/Docker/CI panels, SSH, Browser,",
+            "Command blocks, Time warp, HUD",
         ] {
             if y + tk.row_h > r.bottom() {
                 break;
@@ -230,7 +248,6 @@ pub enum WelcomeKey {
     Escape,
     Q,
 }
-
 
 #[cfg(test)]
 mod qa_tests {

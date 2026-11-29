@@ -12,11 +12,10 @@ use crate::window::tab::{Direction, MinSize, PaneCmd, SplitDir};
 /// Double-click window for divider equalize.
 pub const DOUBLE_CLICK_MS: u128 = 300;
 
-/// True while keyboard focus belongs to the embedded browser, in which case
-/// Cmd+[ / Cmd+] / Cmd+W belong to it. The browser has no focus flag yet;
-/// when it grows one (e.g. `app.browser_focused`), return it here.
-fn browser_has_focus(_app: &App) -> bool {
-    false
+/// True while keyboard focus belongs to the embedded browser (page or address
+/// bar), in which case Cmd+[ / Cmd+] / Cmd+W / Cmd+R / Cmd+L belong to it.
+pub fn browser_has_focus(app: &App) -> bool {
+    app.browser_visible() && (app.win.browser.focused || app.win.browser.editing)
 }
 
 pub fn min_size(app: &App) -> MinSize {
@@ -75,8 +74,30 @@ fn shortcut_cmd(app: &App, event: &KeyEvent) -> Option<PaneCmd> {
     None
 }
 
-/// Handle a pane shortcut. Returns true when the key was consumed.
+/// Handle a pane (or contextual browser) shortcut. Returns true when consumed.
 pub fn try_pane_shortcut(app: &mut App, event: &KeyEvent) -> bool {
+    // Contextual Cmd+W / Cmd+[ / Cmd+] / Cmd+R / Cmd+L routing for focused browser.
+    let m = app.win.modifiers;
+    if m.super_key() && !m.control_key() && !m.alt_key() && !m.shift_key() && browser_has_focus(app) {
+        if let Key::Character(s) = &event.logical_key {
+            use crate::network::browser::BrowserCmd;
+            let bcmd = match s.to_ascii_lowercase().as_str() {
+                "w" => Some(BrowserCmd::Close),
+                "[" => Some(BrowserCmd::Back),
+                "]" => Some(BrowserCmd::Forward),
+                "r" => Some(BrowserCmd::Reload),
+                "l" => Some(BrowserCmd::FocusAddress),
+                _ => None,
+            };
+            if let Some(bc) = bcmd {
+                if !event.repeat {
+                    crate::network::browser::run_command(app, bc);
+                }
+                return true;
+            }
+        }
+    }
+
     let Some(cmd) = shortcut_cmd(app, event) else { return false };
     // One-shot actions should not auto-repeat.
     let repeatable = matches!(cmd, PaneCmd::Resize(_) | PaneCmd::Focus(_));
@@ -87,8 +108,8 @@ pub fn try_pane_shortcut(app: &mut App, event: &KeyEvent) -> bool {
     true
 }
 
-/// Focus pane `idx` of the active tab, sending focus in/out reports and
-/// dropping any selection. No-op when it is already focused.
+/// Focus pane `idx` of the active tab, sending focus in/out reports, clearing
+/// IME preedit & selection, and syncing tool context. No-op if already focused.
 pub fn focus_pane_idx(app: &mut App, idx: usize) {
     let old = app.win.wm.active_tab().active;
     if old == idx || idx >= app.win.wm.active_tab().pane_count() {
@@ -97,6 +118,9 @@ pub fn focus_pane_idx(app: &mut App, idx: usize) {
     notify_focus(app, old, idx);
     app.win.wm.active_tab_mut().focus_pane(idx);
     app.win.selection.clear();
+    app.win.mouse_tracker.reset();
+    super::overlays::clear_ime(app);
+    super::overlays::sync_active_context_to_tools(app);
 }
 
 /// Make pane `uid` (by stable id) the active pane, switching tabs if needed.
@@ -104,22 +128,8 @@ pub fn focus_pane_idx(app: &mut App, idx: usize) {
 pub fn focus_pane_uid(app: &mut App, uid: usize) -> bool {
     let Some((ti, pi)) = app.win.wm.locate_pane(uid) else { return false };
     if ti != app.win.wm.active_tab {
-        // Leaving a tab: the pane that was focused loses focus, the target gains it.
-        let old_tab = app.win.wm.active_tab;
-        let old = app.win.wm.tabs[old_tab].active;
-        if let Some(p) = app.win.wm.tabs[old_tab].pane_mut(old) {
-            if p.terminal.focus_reporting {
-                p.write(b"\x1b[O");
-            }
-        }
-        app.win.wm.switch_tab(ti);
-        app.win.wm.tabs[ti].focus_pane(pi);
-        if let Some(p) = app.win.wm.tabs[ti].pane_mut(pi) {
-            if p.terminal.focus_reporting {
-                p.write(b"\x1b[I");
-            }
-        }
-        app.win.selection.clear();
+        super::tabs::activate_tab(app, ti);
+        focus_pane_idx(app, pi);
     } else {
         focus_pane_idx(app, pi);
     }
@@ -160,10 +170,14 @@ pub fn run_pane_cmd(app: &mut App, cmd: PaneCmd) {
 
     match cmd {
         PaneCmd::SplitRight => {
-            app.win.wm.split_active(SplitDir::Horizontal, area, min);
+            if !app.win.wm.split_active(SplitDir::Horizontal, area, min) {
+                app.toast("Pane too small to split further", crate::ui::toast::ToastSeverity::Warning);
+            }
         }
         PaneCmd::SplitDown => {
-            app.win.wm.split_active(SplitDir::Vertical, area, min);
+            if !app.win.wm.split_active(SplitDir::Vertical, area, min) {
+                app.toast("Pane too small to split further", crate::ui::toast::ToastSeverity::Warning);
+            }
         }
         PaneCmd::ClosePane => {
             super::window_ops::close_active_pane(app);
@@ -195,6 +209,8 @@ pub fn run_pane_cmd(app: &mut App, cmd: PaneCmd) {
         let new_active = app.win.wm.active_tab().active;
         if new_active != old_active {
             notify_focus(app, old_active, new_active);
+            super::overlays::clear_ime(app);
+            super::overlays::sync_active_context_to_tools(app);
         }
     }
     if new_selection_stale(cmd) {

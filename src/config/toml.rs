@@ -39,18 +39,9 @@ pub fn save_config(config: &Config) {
     let path = config_path();
     let existing = std::fs::read_to_string(&path).ok();
     let Some(out) = compute_saved(existing.as_deref(), config) else { return };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    // Write-then-rename so a crash never leaves a truncated config behind.
-    let tmp = path.with_extension("toml.tmp");
-    let res = std::fs::write(&tmp, &out).and_then(|_| std::fs::rename(&tmp, &path));
-    match res {
+    match super::write_atomic(&path, out.as_bytes()) {
         Ok(_) => log::info!("Config saved: {}", path.display()),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            log::error!("Save config failed: {e}");
-        }
+        Err(e) => log::error!("Save config failed: {e}"),
     }
 }
 
@@ -141,11 +132,17 @@ fn managed_edits(config: &Config, base: Option<&Config>) -> Vec<Edit> {
         push("general", "font_path", config.font_path != b.font_path, quote(f));
     }
     push("general", "effect", config.effect != b.effect, quote(config.effect.map_or("none", |k| k.name())));
-    let ei = config.effect_intensity.clamp(0.0, 1.0);
+    let ei = if config.effect_intensity.is_finite() {
+        config.effect_intensity.clamp(0.0, 1.0)
+    } else {
+        Config::default().effect_intensity
+    };
     push("general", "effect_intensity", (ei - b.effect_intensity).abs() >= 0.005, fmt_f(ei, 2));
     push("general", "startup_animation", config.startup_animation != b.startup_animation, config.startup_animation.to_string());
     push("general", "restore_session", config.restore_session != b.restore_session, config.restore_session.to_string());
     push("general", "check_updates", config.check_updates != b.check_updates, config.check_updates.to_string());
+    push("general", "copy_on_select", config.copy_on_select != b.copy_on_select, config.copy_on_select.to_string());
+    push("general", "scroll_on_input", config.scroll_on_input != b.scroll_on_input, config.scroll_on_input.to_string());
     push("ai", "auto_fix", config.ai_auto_fix != b.ai_auto_fix, config.ai_auto_fix.to_string());
     push("ai", "nl_hash", config.ai_nl_hash != b.ai_nl_hash, config.ai_nl_hash.to_string());
     if config.ai_consent != Consent::Unset {
@@ -295,14 +292,22 @@ fn set_key(text: &str, section: &str, key: &str, literal: &str) -> String {
 
 pub fn load_config() -> Config {
     let path = config_path();
-    if let Ok(content) = std::fs::read_to_string(&path) {
-        log::info!("Loaded config: {}", path.display());
-        parse_toml_config(&content)
-    } else {
-        let mut c = Config::default();
-        finish_llm(&mut c);
-        c
-    }
+    let cfg = match std::fs::read_to_string(&path) {
+        Ok(content) => {
+            log::info!("Loaded config: {}", path.display());
+            parse_toml_config(&content)
+        }
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("Could not read config {}: {e}; using defaults", path.display());
+            }
+            let mut c = Config::default();
+            finish_llm(&mut c);
+            c
+        }
+    };
+    crate::agents::custom::sync(&cfg.agents.custom);
+    cfg
 }
 
 pub fn config_path() -> PathBuf {
@@ -313,19 +318,18 @@ pub fn config_path() -> PathBuf {
 }
 
 fn default_config_path() -> PathBuf {
-    if let Some(home) = dirs::home_dir() {
+    if let Some(rift_dir) = super::rift_dir() {
         // Primary: ~/.config/rift/config.toml
-        let rift = home.join(".config").join("rift").join("config.toml");
+        let rift = rift_dir.join("config.toml");
         if rift.exists() { return rift; }
         // Fallback: ~/.config/rterm/config.toml (backward compat)
-        let rterm = home.join(".config").join("rterm").join("config.toml");
-        if rterm.exists() { return rterm; }
+        if let Some(home) = dirs::home_dir() {
+            let rterm = home.join(".config").join("rterm").join("config.toml");
+            if rterm.exists() { return rterm; }
+        }
         return rift;
     }
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("rift")
-        .join("config.toml")
+    PathBuf::from(".").join("rift").join("config.toml")
 }
 
 /// Resolve the LLM section after parsing: an environment API key never
@@ -408,7 +412,9 @@ fn parse_toml_config(content: &str) -> Config {
         }
     }
     if let Some(v) = get_float(&map, "general", "effect_intensity").or_else(|| get_float(&map, "", "effect_intensity")) {
-        config.effect_intensity = v.clamp(0.0, 1.0);
+        if v.is_finite() {
+            config.effect_intensity = v.clamp(0.0, 1.0);
+        }
     }
     config.input = parse_input_config(&map);
     if let Some(v) = get_int(&map, "general", "startup_animation").or_else(|| get_int(&map, "", "startup_animation")) {
@@ -424,7 +430,16 @@ fn parse_toml_config(content: &str) -> Config {
         config.scrollback_lines = (v.max(0) as usize).min(1_000_000);
     }
     if let Some(v) = get_float(&map, "general", "notify_after_secs").or_else(|| get_float(&map, "", "notify_after_secs")) {
-        config.notify_after_secs = (v as f64).clamp(0.0, 86_400.0);
+        let v = v as f64;
+        if v.is_finite() {
+            config.notify_after_secs = v.clamp(0.0, 86_400.0);
+        }
+    }
+    if let Some(v) = get_int(&map, "general", "copy_on_select").or_else(|| get_int(&map, "", "copy_on_select")) {
+        config.copy_on_select = v != 0;
+    }
+    if let Some(v) = get_int(&map, "general", "scroll_on_input").or_else(|| get_int(&map, "", "scroll_on_input")) {
+        config.scroll_on_input = v != 0;
     }
     if let Some(v) = get_int(&map, "general", "bold_is_bright").or_else(|| get_int(&map, "", "bold_is_bright")) {
         config.bold_is_bright = v != 0;
@@ -516,15 +531,82 @@ fn parse_toml_config(content: &str) -> Config {
     if let Some(v) = get_int(&map, "agents", "dock_cols") {
         config.agents.dock_cols = if v <= 0 { 0 } else { (v as usize).clamp(crate::agents::ui::MIN_COLS, crate::agents::ui::MAX_COLS) };
     }
-    match map.get("agents").and_then(|s| s.get("approval_patterns")) {
-        Some(TomlValue::Array(items)) => {
-            config.agents.approval_patterns = items
-                .iter()
-                .filter_map(|v| if let TomlValue::Str(s) = v { Some(s.clone()) } else { None })
-                .collect();
+    if let Some(items) = get_str_list(&map, "agents", "approval_patterns") {
+        config.agents.approval_patterns = items;
+    }
+
+    // [agents.custom.<slug>]: user-defined coding agents.
+    let mut custom_sections: Vec<(&str, &str)> = map
+        .keys()
+        .filter_map(|sec| sec.strip_prefix("agents.custom.").map(|slug| (sec.as_str(), slug)))
+        .collect();
+    custom_sections.sort_by(|a, b| a.1.cmp(b.1));
+    for (sec, raw_slug) in custom_sections {
+        let slug = raw_slug.trim().to_ascii_lowercase();
+        if slug.is_empty() || slug.chars().any(char::is_whitespace) {
+            log::warn!("Ignoring invalid custom agent section '[{sec}]'");
+            continue;
         }
-        Some(TomlValue::Str(s)) => config.agents.approval_patterns = vec![s.clone()],
-        _ => {}
+        if crate::agents::custom::is_builtin_slug(&slug) {
+            log::warn!("Ignoring '[{sec}]': '{slug}' collides with a built-in agent");
+            continue;
+        }
+        let mut custom = crate::agents::CustomAgentConfig::with_defaults(slug);
+        if let Some(v) = get_int(&map, sec, "enabled") {
+            custom.enabled = v != 0;
+        }
+        if let Some(v) = get_str(&map, sec, "name") {
+            let v = v.trim();
+            if !v.is_empty() {
+                custom.name = v.to_string();
+                custom.glyph = crate::agents::custom::default_glyph(&custom.name, &custom.slug);
+            }
+        }
+        if let Some(v) = get_str(&map, sec, "binary") {
+            let v = v.trim();
+            if !v.is_empty() {
+                custom.binary = v.to_string();
+            }
+        }
+        if let Some(v) = get_str_list(&map, sec, "args") {
+            custom.args = v;
+        }
+        if let Some(v) = get_str_list(&map, sec, "binaries") {
+            custom.binaries = v;
+        }
+        if let Some(v) = get_str_list(&map, sec, "packages") {
+            custom.packages = v;
+        }
+        if let Some(v) = get_str_list(&map, sec, "title_patterns") {
+            custom.title_patterns = v;
+        }
+        if let Some(v) = get_str_list(&map, sec, "non_interactive") {
+            custom.non_interactive = v;
+        }
+        if let Some(v) = get_str_list(&map, sec, "approval_patterns") {
+            custom.approval_patterns = v;
+        }
+        if let Some(v) = get_str(&map, sec, "delivery") {
+            match crate::agents::DeliveryHint::parse_dynamic(&v) {
+                Some(d) => custom.delivery = d,
+                None => log::warn!("Unknown '[{sec}]' delivery '{v}' (valid: auto, positional, typed, flag:-i)"),
+            }
+        }
+        if let Some(v) = get_str(&map, sec, "exit") {
+            match crate::agents::ExitSequence::parse(&v) {
+                Some(e) => custom.exit = e,
+                None => log::warn!("Unknown '[{sec}]' exit '{v}' (valid: ctrl-c, ctrl-d, slash-exit)"),
+            }
+        }
+        if let Some(v) = get_str(&map, sec, "glyph") {
+            if let Some(ch) = v.chars().find(|c| !c.is_whitespace()) {
+                custom.glyph = ch;
+            }
+        }
+        if let Some(c) = get_rgb(&map, sec, "color") {
+            custom.color = c;
+        }
+        config.agents.custom.push(custom);
     }
 
     // LLM config: a `[llm]` section with a provider is an explicit opt-in.
@@ -595,11 +677,80 @@ fn parse_input_config(map: &TomlMap) -> crate::input::InputConfig {
     ic
 }
 
+/// Bracket depth delta (`[` = +1, `]` = -1) outside quotes.
+fn bracket_delta(s: &str) -> isize {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut delta: isize = 0;
+    for c in s.chars() {
+        match quote {
+            Some(q) => {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' && q == '"' {
+                    escaped = true;
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                '[' => delta += 1,
+                ']' => delta -= 1,
+                _ => {}
+            },
+        }
+    }
+    delta
+}
+
+/// Split the interior of a TOML array on top-level commas, respecting quotes,
+/// backslash escapes, and nested brackets.
+fn split_array_items(inner: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut depth: usize = 0;
+    let mut start = 0;
+    for (i, c) in inner.char_indices() {
+        match quote {
+            Some(q) => {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' && q == '"' {
+                    escaped = true;
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                '[' => depth += 1,
+                ']' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    let item = inner[start..i].trim();
+                    if !item.is_empty() {
+                        out.push(item);
+                    }
+                    start = i + 1;
+                }
+                _ => {}
+            },
+        }
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
 fn parse_toml(content: &str) -> TomlMap {
     let mut map = TomlMap::new();
     let mut section = String::new();
-    for line in content.trim_start_matches('\u{feff}').lines() {
-        let line = match comment_start(line) { Some(i) => &line[..i], None => line }.trim();
+    let mut lines = content.trim_start_matches('\u{feff}').lines();
+    while let Some(raw_line) = lines.next() {
+        let line = match comment_start(raw_line) { Some(i) => &raw_line[..i], None => raw_line }.trim();
         if line.is_empty() { continue; }
         if line.starts_with('[') && line.ends_with(']') {
             section = line[1..line.len() - 1].trim().to_string();
@@ -615,7 +766,21 @@ fn parse_toml(content: &str) -> TomlMap {
                     key = k.trim().to_string();
                 }
             }
-            let parsed = parse_value(val.trim());
+            let mut val_buf = val.trim().to_string();
+            if val_buf.starts_with('[') {
+                let mut depth = bracket_delta(&val_buf);
+                while depth > 0 {
+                    let Some(next_raw) = lines.next() else { break };
+                    let next_clean = match comment_start(next_raw) { Some(i) => &next_raw[..i], None => next_raw }.trim();
+                    if next_clean.is_empty() {
+                        continue;
+                    }
+                    depth += bracket_delta(next_clean);
+                    val_buf.push(' ');
+                    val_buf.push_str(next_clean);
+                }
+            }
+            let parsed = parse_value(val_buf.trim());
             map.entry(sec).or_default().insert(key, parsed);
         }
     }
@@ -649,8 +814,11 @@ fn parse_value(s: &str) -> TomlValue {
         return TomlValue::Str(s[1..s.len() - 1].to_string());
     }
     if s.starts_with('[') && s.ends_with(']') {
-        let inner = &s[1..s.len() - 1];
-        let items: Vec<TomlValue> = inner.split(',').map(|v| parse_value(v.trim())).collect();
+        let inner = s[1..s.len() - 1].trim();
+        if inner.is_empty() {
+            return TomlValue::Array(Vec::new());
+        }
+        let items: Vec<TomlValue> = split_array_items(inner).into_iter().map(parse_value).collect();
         return TomlValue::Array(items);
     }
     if s.contains('.') {
@@ -685,6 +853,19 @@ fn get_int(map: &TomlMap, section: &str, key: &str) -> Option<i64> {
     }
 }
 
+fn get_str_list(map: &TomlMap, section: &str, key: &str) -> Option<Vec<String>> {
+    match map.get(section)?.get(key)? {
+        TomlValue::Array(items) => Some(
+            items
+                .iter()
+                .filter_map(|v| if let TomlValue::Str(s) = v { Some(s.clone()) } else { None })
+                .collect(),
+        ),
+        TomlValue::Str(s) => Some(vec![s.clone()]),
+        _ => None,
+    }
+}
+
 fn get_rgb(map: &TomlMap, section: &str, key: &str) -> Option<Rgb> {
     match map.get(section)?.get(key)? {
         TomlValue::Array(arr) if arr.len() == 3 => {
@@ -693,6 +874,7 @@ fn get_rgb(map: &TomlMap, section: &str, key: &str) -> Option<Rgb> {
             let b = match &arr[2] { TomlValue::Int(v) if (0..=255).contains(v) => *v as u8, _ => return None };
             Some((r, g, b))
         }
+        TomlValue::Str(s) => crate::agents::custom::parse_hex_rgb(s),
         _ => None,
     }
 }
@@ -735,6 +917,117 @@ mod tests {
         assert!(!c.agents.enabled && !c.agents.notify && c.agents.sound);
         assert_eq!(c.agents.default_agent, "codex");
         assert_eq!(c.agents.approval_patterns, vec!["ship it?".to_string(), "CONFIRM".to_string()]);
+    }
+
+    #[test]
+    fn custom_agents_parse_with_defaults_and_preserve_on_save() {
+        let toml = r##"
+[agents]
+default_agent = "mycoder"
+
+[agents.custom.mycoder]
+name = "MyCoder"
+binary = "mcode"
+args = [
+  "--tools",
+  "read,grep,find,ls", # comma inside quoted string must survive!
+  "--mode=fast",
+]
+binaries = ["mcode", "mycoder-cli"]
+packages = ["@acme/mycoder-cli"]
+title_patterns = ["mycoder", "mcode"]
+non_interactive = ["mcp", "login"]
+approval_patterns = ["Yes, proceed with mycoder?"]
+delivery = "flag:-i"
+exit = "ctrl-d"
+glyph = "Z"
+color = "#4285F4"
+
+[agents.custom.minimal]
+binary = "my-agent"
+args = []
+
+[agents.custom.disabled]
+enabled = false
+
+[agents.custom.claude]
+binary = "fake-claude"
+
+[agents.custom.agy]
+binary = "fake-agy"
+"##;
+        let mut c = parse_toml_config(toml);
+        assert_eq!(c.agents.default_agent, "mycoder");
+        // Built-in slug collisions ("claude", "agy") are ignored; remaining entries are sorted by slug.
+        assert_eq!(c.agents.custom.len(), 3);
+
+        let dis = &c.agents.custom[0];
+        assert_eq!(dis.slug, "disabled");
+        assert!(!dis.enabled);
+
+        let min = &c.agents.custom[1];
+        assert_eq!(min.slug, "minimal");
+        assert_eq!(min.name, "Minimal");
+        assert_eq!(min.binary, "my-agent");
+        assert!(min.args.is_empty(), "empty array [] must not produce an empty string item");
+        assert_eq!(min.glyph, 'M');
+        assert_eq!(min.delivery, crate::agents::DeliveryHint::Auto);
+        assert_eq!(min.exit, crate::agents::ExitSequence::DoubleCtrlC);
+
+        let mc = &c.agents.custom[2];
+        assert_eq!(mc.slug, "mycoder");
+        assert_eq!(mc.name, "MyCoder");
+        assert_eq!(mc.binary, "mcode");
+        assert_eq!(mc.args, vec!["--tools", "read,grep,find,ls", "--mode=fast"]);
+        assert_eq!(mc.binaries, vec!["mcode", "mycoder-cli"]);
+        assert_eq!(mc.packages, vec!["@acme/mycoder-cli"]);
+        assert_eq!(mc.title_patterns, vec!["mycoder", "mcode"]);
+        assert_eq!(mc.non_interactive, vec!["mcp", "login"]);
+        assert_eq!(mc.approval_patterns, vec!["Yes, proceed with mycoder?"]);
+        assert_eq!(mc.delivery, crate::agents::DeliveryHint::Flag("-i"));
+        assert_eq!(mc.exit, crate::agents::ExitSequence::DoubleCtrlD);
+        assert_eq!(mc.glyph, 'Z');
+        assert_eq!(mc.color, (0x42, 0x85, 0xF4));
+        assert!(mc.enabled);
+
+        // Saving unrelated settings preserves `[agents.custom.*]` verbatim.
+        c.font_size = 18.0;
+        let saved = compute_saved(Some(toml), &c).expect("should emit diff");
+        assert!(saved.contains("[agents.custom.mycoder]"));
+        assert!(saved.contains("binary = \"mcode\""));
+        assert!(saved.contains("delivery = \"flag:-i\""));
+        assert!(saved.contains("exit = \"ctrl-d\""));
+        assert!(saved.contains("color = \"#4285F4\""));
+    }
+
+    #[test]
+    fn copy_on_select_and_scroll_on_input_parse_and_round_trip() {
+        let d = parse_toml_config("");
+        assert_eq!(d.copy_on_select, !cfg!(target_os = "macos"));
+        assert!(d.scroll_on_input);
+
+        let mut c = Config::default();
+        c.copy_on_select = !d.copy_on_select;
+        c.scroll_on_input = false;
+        let out = compute_saved(None, &c).expect("diff");
+        assert!(out.contains(&format!("copy_on_select = {}", c.copy_on_select)));
+        assert!(out.contains("scroll_on_input = false"));
+        let back = parse_toml_config(&out);
+        assert_eq!(back.copy_on_select, c.copy_on_select);
+        assert!(!back.scroll_on_input);
+    }
+
+    #[test]
+    fn non_finite_floats_fall_back_safely() {
+        let c = parse_toml_config("[general]\neffect_intensity = 1.0e500\nnotify_after_secs = -1.0e500\n");
+        assert!(c.effect_intensity.is_finite());
+        assert_eq!(c.effect_intensity, Config::default().effect_intensity);
+        assert!(c.notify_after_secs.is_finite());
+        assert_eq!(c.notify_after_secs, Config::default().notify_after_secs);
+        let mut bad = Config::default();
+        bad.effect_intensity = f32::NAN;
+        let toml = config_to_toml(&bad);
+        assert!(!toml.contains("NaN"));
     }
 
     #[test]

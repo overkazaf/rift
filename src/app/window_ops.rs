@@ -150,10 +150,12 @@ impl App {
         self.request_redraw_all();
     }
 
-    /// Apply a theme to every window's renderer (the committed theme is global).
+    /// Apply a theme to every window's renderer (the committed theme is global)
+    /// and sync OSC 10/11 reported colors onto every pane.
     pub fn set_theme_all(&mut self, theme: crate::config::Theme) {
         for ws in self.all_window_states_mut() {
             ws.renderer.set_theme(theme.clone());
+            ws.wm.sync_theme_colors(&theme);
         }
         self.request_redraw_all();
     }
@@ -204,8 +206,31 @@ pub fn note_focused(app: &mut App, id: WinId) {
 
 // ── running processes ───────────────────────────────────────────────────
 
+/// True if `pane` still has a foreground job, live SSH session, or active
+/// supervised coding agent running inside it.
+pub fn pane_has_running_process(pane: &Pane, agents: &crate::agents::AgentRegistry) -> bool {
+    use crate::window::pane::PtyKind;
+    if pane.exited.is_some() {
+        return false;
+    }
+    if agents.has_live(pane.id) {
+        return true;
+    }
+    match &pane.pty {
+        PtyKind::Local(_) => pane.pty.shell_and_foreground().is_some_and(|(shell, fg)| shell != fg),
+        PtyKind::Ssh(_) => true,
+        PtyKind::Inert => false,
+    }
+}
+
+/// Number of panes in `tab` with running foreground jobs, SSH sessions, or live agents.
+pub fn tab_running_processes(tab: &crate::window::tab::Tab, agents: &crate::agents::AgentRegistry) -> usize {
+    tab.panes().into_iter().filter(|p| pane_has_running_process(p, agents)).count()
+}
+
 /// Panes of `wm` with something still running in them: a foreground job
 /// besides the shell, or a live SSH session.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn running_processes(wm: &WindowManager) -> usize {
     use crate::window::pane::PtyKind;
     wm.tabs
@@ -218,6 +243,18 @@ pub fn running_processes(wm: &WindowManager) -> usize {
             PtyKind::Inert => false,
         })
         .count()
+}
+
+/// Running processes across a window (including live supervised agents).
+pub fn window_running_processes(wm: &WindowManager, agents: &crate::agents::AgentRegistry) -> usize {
+    wm.tabs.iter().map(|t| tab_running_processes(t, agents)).sum()
+}
+
+/// Running processes across ALL open windows.
+pub fn all_running_processes(app: &App) -> usize {
+    app.all_window_states()
+        .map(|ws| window_running_processes(&ws.wm, &app.agents))
+        .sum()
 }
 
 /// "Close window with 2 running processes?" wording.
@@ -238,7 +275,7 @@ pub fn request_close(app: &mut App, id: WinId, confirm: bool, save_if_last: bool
         return;
     }
     if confirm {
-        let n = app.wm_of_win(id).map_or(0, running_processes);
+        let n = app.wm_of_win(id).map_or(0, |wm| window_running_processes(wm, &app.agents));
         if n > 0 {
             app.activate(id);
             crate::ui::confirm::show_close_window(app, id, n, save_if_last);
@@ -258,14 +295,47 @@ pub fn request_close_active(app: &mut App, event_loop: &ActiveEventLoop) {
 }
 
 /// Close the active pane; when it is the window's last one, close the window
-/// (after confirming if something is still running).
+/// (after confirming if something is still running). Confirms if the pane has
+/// a running foreground job, SSH session, or active supervised agent.
 pub fn close_active_pane(app: &mut App) {
-    let wm = &app.win.wm;
-    if wm.tab_count() == 1 && wm.active_tab().pane_count() == 1 {
+    let tab_idx = app.win.wm.active_tab;
+    let pane_idx = app.win.wm.active_tab().active;
+    if app.win.wm.tab_count() == 1 && app.win.wm.active_tab().pane_count() == 1 {
         request_close(app, app.win.id, true, false);
-    } else {
-        app.win.wm.close_current();
+        return;
     }
+    if app.win.wm.active_tab().pane_count() == 1 {
+        super::tabs::request_close_tab(app, tab_idx);
+        return;
+    }
+    let running = pane_has_running_process(app.win.wm.active_pane(), &app.agents);
+    if running {
+        crate::ui::confirm::show_close_pane(app, tab_idx, pane_idx);
+        app.request_redraw();
+    } else {
+        force_close_pane(app, tab_idx, pane_idx);
+    }
+}
+
+/// Immediately close pane `pane_idx` in tab `tab_idx` without re-confirming.
+pub fn force_close_pane(app: &mut App, tab_idx: usize, pane_idx: usize) {
+    if tab_idx >= app.win.wm.tab_count() {
+        return;
+    }
+    if app.win.wm.active_tab != tab_idx {
+        super::tabs::activate_tab(app, tab_idx);
+    }
+    if pane_idx < app.win.wm.active_tab().pane_count() && app.win.wm.active_tab().active != pane_idx {
+        app.win.wm.active_tab_mut().focus_pane(pane_idx);
+    }
+    app.win.selection.clear();
+    super::overlays::clear_ime(app);
+    app.win.wm.close_current();
+    super::tabs::sync_tab_events(app);
+    super::shortcuts::resize_from_window(app);
+    super::overlays::sync_active_context_to_tools(app);
+    app.update_title();
+    app.request_redraw();
 }
 
 /// Execute the queued window closes. Call at the end of event handlers.
@@ -306,14 +376,34 @@ fn close_now(app: &mut App, event_loop: &ActiveEventLoop, id: WinId, save_if_las
 
 // ── quit & session ──────────────────────────────────────────────────────
 
+/// Quit requested via Cmd+Q or "Quit rift" menu item: check running processes
+/// across all windows first and confirm before tearing down active jobs.
+pub fn request_quit(app: &mut App, event_loop: &ActiveEventLoop) {
+    let running = all_running_processes(app);
+    if running > 0 {
+        app.activate_focused();
+        crate::ui::confirm::show_quit(app, running, app.windows.len());
+        app.request_redraw();
+    } else {
+        quit(app, event_loop);
+    }
+}
+
 /// Save config + the whole multi-window session and exit.
 pub fn quit(app: &mut App, event_loop: &ActiveEventLoop) {
     save_all(app);
     event_loop.exit();
 }
 
-pub fn save_all(app: &mut App) {
+/// Persist `app.config` using the non-zoomed `base_font_size` so temporary
+/// font zoom never corrupts the saved configuration.
+pub fn save_config_base(app: &mut App) {
+    app.config.font_size = app.win.base_font_size;
     crate::config::toml::save_config(&app.config);
+}
+
+pub fn save_all(app: &mut App) {
+    save_config_base(app);
     let windows = session_windows(app);
     let focused = app.windows.focused().and_then(|f| app.windows.ids().iter().position(|w| *w == f)).unwrap_or(0);
     if let Err(e) = crate::tools::session::save_windows(windows, focused) {

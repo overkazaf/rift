@@ -1,8 +1,15 @@
+use std::time::{Duration, Instant};
+
 use crate::config::Theme;
 use crate::renderer::font::FontManager;
 
+/// Cooldown for deduplicating repeated identical errors in [`ErrorDetector::check_line_lazy`].
+const DEDUP_COOLDOWN: Duration = Duration::from_secs(2);
+
 pub struct ErrorDetector {
     patterns: Vec<ErrorPattern>,
+    last_emitted: Option<(String, Instant)>,
+    cooldown: Duration,
 }
 
 struct ErrorPattern {
@@ -94,11 +101,67 @@ impl ErrorDetector {
                     context_lines: 5,
                 },
             ],
+            last_emitted: None,
+            cooldown: DEDUP_COOLDOWN,
         }
     }
 
     pub fn matches_any(&self, line: &str) -> bool {
         self.patterns.iter().any(|p| (p.detector)(line))
+    }
+
+    fn find_pattern(&self, line: &str) -> Option<&ErrorPattern> {
+        self.patterns.iter().find(|p| (p.detector)(line))
+    }
+
+    fn slice_context(recent_lines: &[String], line_number: usize, context_lines: usize) -> Vec<String> {
+        if recent_lines.is_empty() {
+            return Vec::new();
+        }
+        let start = if line_number < recent_lines.len() {
+            line_number.saturating_sub(context_lines)
+        } else {
+            recent_lines.len().saturating_sub(context_lines)
+        };
+        recent_lines
+            .iter()
+            .skip(start)
+            .take(context_lines * 2)
+            .cloned()
+            .collect()
+    }
+
+    /// Check `line` and only call `context_fn` if a pattern matches AND this
+    /// error is not a duplicate within the throttle cooldown. Avoids allocating
+    /// a full terminal grid `Vec<String>` on every non-matching or repeated line.
+    #[allow(dead_code)]
+    pub fn check_line_lazy(
+        &mut self,
+        line: &str,
+        line_number: usize,
+        context_fn: impl FnOnce() -> Vec<String>,
+    ) -> Option<DetectedError> {
+        let (pattern_name, context_lines) = {
+            let p = self.find_pattern(line)?;
+            (p.name, p.context_lines)
+        };
+        let trimmed = line.trim();
+        let key = format!("{pattern_name}:{trimmed}");
+        let now = Instant::now();
+        if let Some((ref prev, at)) = self.last_emitted {
+            if prev == &key && now.duration_since(at) < self.cooldown {
+                return None;
+            }
+        }
+        let recent = context_fn();
+        let context = Self::slice_context(&recent, line_number, context_lines);
+        self.last_emitted = Some((key, now));
+        Some(DetectedError {
+            error_type: pattern_name.to_string(),
+            message: trimmed.to_string(),
+            context,
+            line_number,
+        })
     }
 
     pub fn check_line(
@@ -107,25 +170,14 @@ impl ErrorDetector {
         line_number: usize,
         recent_lines: &[String],
     ) -> Option<DetectedError> {
-        for pattern in &self.patterns {
-            if (pattern.detector)(line) {
-                let start = line_number.saturating_sub(pattern.context_lines);
-                let context: Vec<String> = recent_lines
-                    .iter()
-                    .skip(start)
-                    .take(pattern.context_lines * 2)
-                    .cloned()
-                    .collect();
-
-                return Some(DetectedError {
-                    error_type: pattern.name.to_string(),
-                    message: line.trim().to_string(),
-                    context,
-                    line_number,
-                });
-            }
-        }
-        None
+        let pattern = self.find_pattern(line)?;
+        let context = Self::slice_context(recent_lines, line_number, pattern.context_lines);
+        Some(DetectedError {
+            error_type: pattern.name.to_string(),
+            message: line.trim().to_string(),
+            context,
+            line_number,
+        })
     }
 
     pub fn build_diagnosis_prompt(error: &DetectedError) -> String {
@@ -230,5 +282,44 @@ impl ErrorNotification {
         } else {
             cx.line_fit(x, y, avail, "analyzing...", tk.text_muted);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_line_lazy_skips_context_closure_on_miss_and_duplicate() {
+        let mut det = ErrorDetector::new();
+        let mut calls = 0usize;
+
+        assert!(det.check_line_lazy("all good", 1, || {
+            calls += 1;
+            vec!["all good".into()]
+        }).is_none());
+        assert_eq!(calls, 0);
+
+        let err = det.check_line_lazy("error[E0308]: mismatched types", 500, || {
+            calls += 1;
+            vec!["line 1".into(), "error[E0308]: mismatched types".into()]
+        }).expect("should match rust compilation error");
+        assert_eq!(calls, 1);
+        assert_eq!(err.error_type, "compilation_error");
+        assert_eq!(err.context.len(), 2, "out-of-range line_number falls back to trailing context");
+
+        // Repeated identical error within cooldown does not invoke context_fn.
+        assert!(det.check_line_lazy("error[E0308]: mismatched types", 501, || {
+            calls += 1;
+            vec!["should not run".into()]
+        }).is_none());
+        assert_eq!(calls, 1);
+
+        // A different error passes immediately.
+        assert!(det.check_line_lazy("Segmentation fault (core dumped)", 502, || {
+            calls += 1;
+            vec!["segfault".into()]
+        }).is_some());
+        assert_eq!(calls, 2);
     }
 }

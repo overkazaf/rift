@@ -864,3 +864,78 @@ fn plain_output_without_sync_updates_still_reflows() {
     t.resize(10, 6);
     assert_eq!(buffer_lines(&t).iter().filter(|l| l.starts_with("aaaaaaaaaa")).count(), 4);
 }
+
+#[test]
+fn interner_recycles_past_65535_entries_and_local_extras_work_lock_free() {
+    // Stress >65,535 distinct (cluster, link, ulc) entries on an isolated
+    // Interner so parallel tests sharing the global table aren't disturbed.
+    let mut table = super::grid::Interner::new();
+    let hot_id = table.intern("\u{301}", 1, None);
+    assert_ne!(hot_id, 0);
+    let mut last_id = 0u16;
+    for i in 0u32..70_000 {
+        // Periodically touch `hot_id` so clock second-chance keeps it alive.
+        if i % 1000 == 0 {
+            let _ = table.get(hot_id);
+        }
+        let color = Color::Rgb(((i >> 16) & 0xff) as u8, ((i >> 8) & 0xff) as u8, (i & 0xff) as u8);
+        let id = table.intern("", ((i % 65_000) + 1) as u16, Some(color));
+        assert_ne!(id, 0, "exhausted interner at entry {i}");
+        last_id = id;
+    }
+    // Table stays bounded at 65,536 (slot 0 + 65,535 live entries) with zero bucket leaks.
+    assert_eq!(table.len(), 65_536);
+    assert_eq!(table.bucket_entries(), 65_535);
+    assert!(table.get(last_id).is_some());
+    // Hot entry survived clock eviction.
+    assert_eq!(table.get(hot_id).unwrap().cluster, "\u{301}");
+
+    // Per-terminal lock-free accessors reflect links, underline colors, and clusters.
+    let mut t = Terminal::new(40, 5);
+    feed(&mut t, b"\x1b]8;;https://example.com\x1b\\\x1b[4:3;58;2;10;20;30me\xcc\x81\x1b[0m\x1b]8;;\x1b\\");
+    let cell = &t.grid[0][0];
+    let ex = t.cell_extra(cell);
+    assert_eq!(ex.cluster, "\u{301}");
+    assert_ne!(ex.link, 0);
+    assert_eq!(t.hyperlink_uri(ex.link), Some("https://example.com"));
+    assert_eq!(ex.ulc, Some(Color::Rgb(10, 20, 30)));
+    assert_eq!(t.cell_link(cell), ex.link);
+    assert_eq!(t.cell_underline_color(cell), Some(Color::Rgb(10, 20, 30)));
+    assert_eq!(t.cell_cluster(cell), "\u{301}");
+}
+
+#[test]
+fn dirty_row_and_scroll_delta_tracking() {
+    let mut t = Terminal::new(20, 5);
+    t.clear_dirty();
+    for r in 0..5 {
+        assert!(!t.row_dirty(r));
+    }
+    let g0 = t.content_gen();
+    feed(&mut t, b"hello");
+    assert_ne!(t.content_gen(), g0);
+    assert!(t.row_dirty(0));
+    assert!(!t.row_dirty(1));
+
+    // Full-screen scroll_up accumulates scroll_delta and rotates dirty flags.
+    t.clear_dirty();
+    assert_eq!(t.take_scroll_delta(), 0);
+    let sg0 = t.scroll_gen();
+    feed(&mut t, b"\x1b[5;1H\r\nline5\r\nline6");
+    assert!(t.scroll_gen() > sg0);
+    assert!(t.can_scroll_shift());
+    assert_eq!(t.peek_scroll_delta(), 2);
+    assert_eq!(t.take_scroll_delta(), 2);
+    assert_eq!(t.take_scroll_delta(), 0);
+
+    // Partial scroll region invalidates scroll shift.
+    t.clear_dirty();
+    feed(&mut t, b"\x1b[2;4r\x1b[4;1H\r\n");
+    assert!(!t.can_scroll_shift());
+    assert_eq!(t.take_scroll_delta(), 0);
+
+    // visible_rows_into matches visible_rows without extra allocation.
+    let mut buf = Vec::new();
+    t.visible_rows_into(&mut buf);
+    assert_eq!(buf.len(), t.visible_rows().len());
+}

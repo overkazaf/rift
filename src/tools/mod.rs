@@ -1,3 +1,4 @@
+pub mod bg_cmd;
 pub mod chart;
 pub mod codec;
 pub mod command_palette;

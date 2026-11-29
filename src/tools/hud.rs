@@ -1,7 +1,12 @@
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+use crate::tools::bg_cmd::{run_spec_cancel, BgTask, CmdSpec};
 use crate::ui::kit::{Ctx, Rect, Tokens, Tone};
+
+const HUD_CMD_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[allow(dead_code)]
 #[derive(Clone)]
@@ -30,18 +35,37 @@ pub struct HudData {
 impl Default for HudData {
     fn default() -> Self {
         Self {
-            user: String::new(), host: String::new(), shell: String::new(),
-            uptime: String::new(), time: String::new(),
-            mem_pct: 0.0, mem_label: String::new(),
-            cpu_pct: 0.0, cpu_label: "N/A".into(),
-            os: String::new(), arch: String::new(),
+            user: String::new(),
+            host: String::new(),
+            shell: String::new(),
+            uptime: String::new(),
+            time: String::new(),
+            mem_pct: 0.0,
+            mem_label: String::new(),
+            cpu_pct: 0.0,
+            cpu_label: "N/A".into(),
+            os: String::new(),
+            arch: String::new(),
             rust_version: format!("rift v{}", crate::config::VERSION),
-            term: String::new(), git_branch: "-".into(),
-            cwd_short: String::new(), pid: String::new(),
-            disk_label: String::new(), disk_pct: 0.0,
+            term: String::new(),
+            git_branch: "-".into(),
+            cwd_short: String::new(),
+            pid: String::new(),
+            disk_label: String::new(),
+            disk_pct: 0.0,
             load_avg: "N/A".into(),
         }
     }
+}
+
+struct HudSample {
+    mem_used_mb: u64,
+    mem_total_mb: u64,
+    cpu_usage: f32,
+    cached: HudData,
+    static_inited: bool,
+    cpu_hist: VecDeque<f32>,
+    mem_hist: VecDeque<f32>,
 }
 
 pub struct Hud {
@@ -54,17 +78,24 @@ pub struct Hud {
     static_inited: bool,
     cpu_hist: VecDeque<f32>,
     mem_hist: VecDeque<f32>,
+    cwd: Option<PathBuf>,
     /// In-flight background refresh (system stats shell out to ps/df/git/...,
     /// which must never run on the UI thread).
-    worker: Option<std::sync::mpsc::Receiver<Hud>>,
+    worker: BgTask<HudSample>,
 }
 
 /// Samples kept for the sparklines (one per `update_interval`, ~80s).
 const HIST_LEN: usize = 40;
 
+impl Default for Hud {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Hud {
     pub fn new() -> Self {
-        let mut hud = Self {
+        Self {
             last_update: Instant::now() - Duration::from_secs(10),
             update_interval: Duration::from_secs(2),
             mem_used_mb: 0,
@@ -74,11 +105,9 @@ impl Hud {
             static_inited: false,
             cpu_hist: VecDeque::with_capacity(HIST_LEN),
             mem_hist: VecDeque::with_capacity(HIST_LEN),
-            worker: None,
-        };
-        // First sample is collected lazily on a worker thread (see `update`).
-        hud.last_update = Instant::now() - Duration::from_secs(10);
-        hud
+            cwd: None,
+            worker: BgTask::new(),
+        }
     }
 
     /// A HUD showing fixed data and history instead of live system stats
@@ -94,8 +123,19 @@ impl Hud {
             static_inited: true,
             cpu_hist: cpu_hist.iter().copied().collect(),
             mem_hist: mem_hist.iter().copied().collect(),
-            worker: None,
+            cwd: None,
+            worker: BgTask::new(),
         }
+    }
+
+    /// Set the working directory (typically the active pane's CWD) used for
+    /// git branch and CWD display on the next sample.
+    pub fn set_cwd(&mut self, cwd: Option<PathBuf>) {
+        self.cwd = cwd;
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.worker.is_loading()
     }
 
     pub fn needs_update(&self) -> bool {
@@ -103,15 +143,14 @@ impl Hud {
     }
 
     /// Start a background refresh (no-op while one is running). Results are
-    /// picked up by [`Hud::poll`]; the UI thread never blocks on process forks.
+    /// picked up by [`Hud::poll`] / [`Hud::poll_async`]; the UI thread never
+    /// blocks on process forks.
     pub fn update(&mut self) {
-        if self.worker.is_some() {
+        if self.worker.is_loading() {
             return;
         }
         self.last_update = Instant::now();
-        let mut snap = Hud {
-            last_update: self.last_update,
-            update_interval: self.update_interval,
+        let mut snap = HudSample {
             mem_used_mb: self.mem_used_mb,
             mem_total_mb: self.mem_total_mb,
             cpu_usage: self.cpu_usage,
@@ -119,98 +158,54 @@ impl Hud {
             static_inited: self.static_inited,
             cpu_hist: self.cpu_hist.clone(),
             mem_hist: self.mem_hist.clone(),
-            worker: None,
         };
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.worker = Some(rx);
-        let spawned = std::thread::Builder::new().name("hud-sampler".into()).spawn(move || {
-            snap.update_sync();
-            let _ = tx.send(snap);
-            crate::wake::wake();
+        let cwd = self.cwd.clone();
+        self.worker.spawn("hud-sampler", true, move |cancel| {
+            sample_sync(&mut snap, cwd.as_deref(), Some(cancel));
+            snap
         });
-        if spawned.is_err() {
-            self.worker = None;
-        }
     }
 
     /// Adopt a finished background sample. Returns true when the data changed.
     pub fn poll(&mut self) -> bool {
-        let Some(rx) = &self.worker else { return false };
-        match rx.try_recv() {
-            Ok(done) => {
-                let last = self.last_update;
-                *self = done;
-                self.last_update = last;
-                self.worker = None;
-                true
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => false,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.worker = None;
-                false
-            }
-        }
+        let Some(done) = self.worker.poll() else {
+            return false;
+        };
+        self.mem_used_mb = done.mem_used_mb;
+        self.mem_total_mb = done.mem_total_mb;
+        self.cpu_usage = done.cpu_usage;
+        self.cached = done.cached;
+        self.static_inited = done.static_inited;
+        self.cpu_hist = done.cpu_hist;
+        self.mem_hist = done.mem_hist;
+        true
     }
 
-    /// Synchronous collection; runs on the sampler thread.
+    /// Alias for [`Hud::poll`] matching the uniform async-tool interface.
+    pub fn poll_async(&mut self) -> bool {
+        self.poll()
+    }
+
+    /// Synchronous collection; runs on the sampler thread or in tests.
     pub(crate) fn update_sync(&mut self) {
         self.last_update = Instant::now();
-        self.update_memory();
-        self.update_cpu();
-
-        // Static data: only collect once (no process forks after first call)
-        if !self.static_inited {
-            self.cached.user = std::env::var("USER").unwrap_or_else(|_| "?".into());
-            let shell_full = std::env::var("SHELL").unwrap_or_else(|_| "?".into());
-            self.cached.shell = shell_full.rsplit('/').next().unwrap_or(&shell_full).to_string();
-            self.cached.host = hostname();
-            self.cached.os = std::env::consts::OS.to_string();
-            self.cached.arch = std::env::consts::ARCH.to_string();
-            self.cached.term = std::env::var("TERM").unwrap_or_else(|_| "?".into());
-            self.cached.pid = format!("{}", std::process::id());
-            self.static_inited = true;
-        }
-
-        // Dynamic data: refresh every update cycle
-        self.cached.time = chrono_hms();
-
-        self.cached.mem_pct = if self.mem_total_mb > 0 {
-            self.mem_used_mb as f32 / self.mem_total_mb as f32 * 100.0
-        } else { 0.0 };
-        self.cached.mem_label = format!("{:.1}/{:.0}G {:.0}%",
-            self.mem_used_mb as f64 / 1024.0,
-            self.mem_total_mb as f64 / 1024.0,
-            self.cached.mem_pct);
-
-        self.cached.cpu_pct = self.cpu_usage.max(0.0);
-        self.cached.cpu_label = if self.cpu_usage >= 0.0 {
-            format!("{:.0}%", self.cpu_usage)
-        } else { "N/A".into() };
-
-        for (hist, v) in [(&mut self.cpu_hist, self.cached.cpu_pct), (&mut self.mem_hist, self.cached.mem_pct)] {
-            if hist.len() == HIST_LEN {
-                hist.pop_front();
-            }
-            hist.push_back(v);
-        }
-
-        self.cached.uptime = get_uptime_str();
-        self.cached.git_branch = get_git_branch();
-
-        let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_else(|_| "?".into());
-        self.cached.cwd_short = if cwd.len() > 25 {
-            let parts: Vec<&str> = cwd.rsplitn(3, '/').collect();
-            if parts.len() >= 2 {
-                format!(".../{}", parts[..2].iter().rev().cloned().collect::<Vec<_>>().join("/"))
-            } else {
-                cwd[cwd.len()-25..].to_string()
-            }
-        } else { cwd };
-
-        let (disk_label, disk_pct) = get_disk_usage();
-        self.cached.disk_label = disk_label;
-        self.cached.disk_pct = disk_pct;
-        self.cached.load_avg = get_load_avg();
+        let mut snap = HudSample {
+            mem_used_mb: self.mem_used_mb,
+            mem_total_mb: self.mem_total_mb,
+            cpu_usage: self.cpu_usage,
+            cached: self.cached.clone(),
+            static_inited: self.static_inited,
+            cpu_hist: self.cpu_hist.clone(),
+            mem_hist: self.mem_hist.clone(),
+        };
+        sample_sync(&mut snap, self.cwd.as_deref(), None);
+        self.mem_used_mb = snap.mem_used_mb;
+        self.mem_total_mb = snap.mem_total_mb;
+        self.cpu_usage = snap.cpu_usage;
+        self.cached = snap.cached;
+        self.static_inited = snap.static_inited;
+        self.cpu_hist = snap.cpu_hist;
+        self.mem_hist = snap.mem_hist;
     }
 
     /// (cpu, mem) history, oldest first, percent 0..=100.
@@ -222,105 +217,210 @@ impl Hud {
     pub fn data(&self) -> &HudData {
         &self.cached
     }
+}
 
+fn sample_sync(snap: &mut HudSample, cwd: Option<&Path>, cancel: Option<&AtomicBool>) {
+    update_memory(snap, cancel);
+    update_cpu(snap, cancel);
+
+    if !snap.static_inited {
+        snap.cached.user = std::env::var("USER").unwrap_or_else(|_| "?".into());
+        let shell_full = std::env::var("SHELL").unwrap_or_else(|_| "?".into());
+        snap.cached.shell = shell_full.rsplit('/').next().unwrap_or(&shell_full).to_string();
+        snap.cached.host = hostname(cancel);
+        snap.cached.os = std::env::consts::OS.to_string();
+        snap.cached.arch = std::env::consts::ARCH.to_string();
+        snap.cached.term = std::env::var("TERM").unwrap_or_else(|_| "?".into());
+        snap.cached.pid = format!("{}", std::process::id());
+        snap.static_inited = true;
+    }
+
+    snap.cached.time = chrono_hms();
+
+    snap.cached.mem_pct = if snap.mem_total_mb > 0 {
+        snap.mem_used_mb as f32 / snap.mem_total_mb as f32 * 100.0
+    } else {
+        0.0
+    };
+    snap.cached.mem_label = format!(
+        "{:.1}/{:.0}G {:.0}%",
+        snap.mem_used_mb as f64 / 1024.0,
+        snap.mem_total_mb as f64 / 1024.0,
+        snap.cached.mem_pct
+    );
+
+    snap.cached.cpu_pct = snap.cpu_usage.max(0.0);
+    snap.cached.cpu_label = if snap.cpu_usage >= 0.0 {
+        format!("{:.0}%", snap.cpu_usage)
+    } else {
+        "N/A".into()
+    };
+
+    for (hist, v) in [
+        (&mut snap.cpu_hist, snap.cached.cpu_pct),
+        (&mut snap.mem_hist, snap.cached.mem_pct),
+    ] {
+        if hist.len() == HIST_LEN {
+            hist.pop_front();
+        }
+        hist.push_back(v);
+    }
+
+    snap.cached.uptime = get_uptime_str_cancel(cancel);
+    snap.cached.git_branch = get_git_branch(cwd, cancel);
+
+    let cwd_str = cwd
+        .map(|p| p.display().to_string())
+        .or_else(|| std::env::current_dir().ok().map(|p| p.display().to_string()))
+        .unwrap_or_else(|| "?".into());
+    snap.cached.cwd_short = shorten_cwd(&cwd_str);
+
+    let (disk_label, disk_pct) = get_disk_usage(cancel);
+    snap.cached.disk_label = disk_label;
+    snap.cached.disk_pct = disk_pct;
+    snap.cached.load_avg = get_load_avg(cancel);
+}
+
+fn shorten_cwd(cwd: &str) -> String {
+    if cwd.chars().count() <= 25 {
+        return cwd.to_string();
+    }
+    let parts: Vec<&str> = cwd.rsplitn(3, '/').collect();
+    if parts.len() >= 2 {
+        format!(".../{}", parts[..2].iter().rev().copied().collect::<Vec<_>>().join("/"))
+    } else {
+        let chars: Vec<char> = cwd.chars().collect();
+        chars[chars.len().saturating_sub(25)..].iter().collect()
+    }
+}
+
+fn run_hud_cmd(program: &str, args: &[&str], cwd: Option<&Path>, cancel: Option<&AtomicBool>) -> Option<String> {
+    let mut spec = CmdSpec::new(program)
+        .args(args.iter().copied())
+        .timeout(HUD_CMD_TIMEOUT);
+    if let Some(dir) = cwd {
+        spec = spec.cwd(dir);
+    }
+    if program == "git" {
+        spec = spec
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_TERMINAL_PROMPT", "0");
+    }
+    let out = run_spec_cancel(&spec, cancel).ok()?;
+    if out.success {
+        Some(out.stdout_str())
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn update_memory(snap: &mut HudSample, cancel: Option<&AtomicBool>) {
+    if let Some(s) = run_hud_cmd("sysctl", &["-n", "hw.memsize"], None, cancel) {
+        if let Ok(bytes) = s.trim().parse::<u64>() {
+            snap.mem_total_mb = bytes / (1024 * 1024);
+        }
+    }
+    if let Some(s) = run_hud_cmd("vm_stat", &[], None, cancel) {
+        let page_size: u64 = s
+            .lines()
+            .next()
+            .and_then(|l| l.split("page size of ").nth(1))
+            .and_then(|r| r.split_whitespace().next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(16384);
+        let mut active: u64 = 0;
+        let mut wired: u64 = 0;
+        let mut compressed: u64 = 0;
+        for line in s.lines() {
+            if let Some(val) = extract_vm_stat_pages(line, "Pages active") { active = val; }
+            if let Some(val) = extract_vm_stat_pages(line, "Pages wired") { wired = val; }
+            if let Some(val) = extract_vm_stat_pages(line, "Pages occupied by compressor") { compressed = val; }
+        }
+        snap.mem_used_mb = ((active + wired + compressed) * page_size / (1024 * 1024)).min(snap.mem_total_mb);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn update_memory(snap: &mut HudSample, _cancel: Option<&AtomicBool>) {
+    if let Ok(contents) = std::fs::read_to_string("/proc/meminfo") {
+        let mut total: u64 = 0;
+        let mut available: u64 = 0;
+        for line in contents.lines() {
+            if let Some(val) = extract_meminfo_kb(line, "MemTotal") { total = val; }
+            if let Some(val) = extract_meminfo_kb(line, "MemAvailable") { available = val; }
+        }
+        snap.mem_total_mb = total / 1024;
+        snap.mem_used_mb = total.saturating_sub(available) / 1024;
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn update_memory(snap: &mut HudSample, _cancel: Option<&AtomicBool>) {
+    snap.mem_total_mb = 0;
+    snap.mem_used_mb = 0;
+}
+
+fn update_cpu(snap: &mut HudSample, cancel: Option<&AtomicBool>) {
     #[cfg(target_os = "macos")]
-    fn update_memory(&mut self) {
-        use std::process::Command;
-        if let Ok(out) = Command::new("sysctl").arg("-n").arg("hw.memsize").output() {
-            if let Ok(s) = std::str::from_utf8(&out.stdout) {
-                if let Ok(bytes) = s.trim().parse::<u64>() {
-                    self.mem_total_mb = bytes / (1024 * 1024);
-                }
-            }
-        }
-        if let Ok(out) = Command::new("vm_stat").output() {
-            if let Ok(s) = std::str::from_utf8(&out.stdout) {
-                let page_size: u64 = s.lines().next()
-                    .and_then(|l| l.split("page size of ").nth(1))
-                    .and_then(|r| r.split_whitespace().next())
-                    .and_then(|n| n.parse().ok())
-                    .unwrap_or(16384);
-                let mut active: u64 = 0;
-                let mut wired: u64 = 0;
-                let mut compressed: u64 = 0;
-                for line in s.lines() {
-                    if let Some(val) = extract_vm_stat_pages(line, "Pages active") { active = val; }
-                    if let Some(val) = extract_vm_stat_pages(line, "Pages wired") { wired = val; }
-                    if let Some(val) = extract_vm_stat_pages(line, "Pages occupied by compressor") { compressed = val; }
-                }
-                self.mem_used_mb = ((active + wired + compressed) * page_size / (1024 * 1024)).min(self.mem_total_mb);
-            }
+    {
+        if let Some(s) = run_hud_cmd("ps", &["-A", "-o", "%cpu"], None, cancel) {
+            let total: f32 = s
+                .lines()
+                .skip(1)
+                .filter_map(|l| l.trim().parse::<f32>().ok())
+                .sum();
+            let cores = std::thread::available_parallelism()
+                .map(|n| n.get() as f32)
+                .unwrap_or(4.0);
+            snap.cpu_usage = (total / cores).min(100.0);
         }
     }
-
     #[cfg(target_os = "linux")]
-    fn update_memory(&mut self) {
-        if let Ok(contents) = std::fs::read_to_string("/proc/meminfo") {
-            let mut total: u64 = 0;
-            let mut available: u64 = 0;
-            for line in contents.lines() {
-                if let Some(val) = extract_meminfo_kb(line, "MemTotal") { total = val; }
-                if let Some(val) = extract_meminfo_kb(line, "MemAvailable") { available = val; }
-            }
-            self.mem_total_mb = total / 1024;
-            self.mem_used_mb = (total - available) / 1024;
-        }
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    fn update_memory(&mut self) {
-        self.mem_total_mb = 0;
-        self.mem_used_mb = 0;
-    }
-
-    fn update_cpu(&mut self) {
-        #[cfg(target_os = "macos")]
-        {
-            if let Ok(out) = std::process::Command::new("ps").args(["-A", "-o", "%cpu"]).output() {
-                if let Ok(s) = std::str::from_utf8(&out.stdout) {
-                    let total: f32 = s.lines().skip(1)
-                        .filter_map(|l| l.trim().parse::<f32>().ok())
-                        .sum();
+    {
+        let _ = cancel;
+        if let Ok(s) = std::fs::read_to_string("/proc/loadavg") {
+            if let Some(load) = s.split_whitespace().next() {
+                if let Ok(l) = load.parse::<f32>() {
                     let cores = std::thread::available_parallelism()
-                        .map(|n| n.get() as f32).unwrap_or(4.0);
-                    self.cpu_usage = (total / cores).min(100.0);
+                        .map(|n| n.get() as f32)
+                        .unwrap_or(4.0);
+                    snap.cpu_usage = (l / cores * 100.0).min(100.0);
                 }
             }
         }
-        #[cfg(target_os = "linux")]
-        {
-            if let Ok(s) = std::fs::read_to_string("/proc/loadavg") {
-                if let Some(load) = s.split_whitespace().next() {
-                    if let Ok(l) = load.parse::<f32>() {
-                        let cores = std::thread::available_parallelism()
-                            .map(|n| n.get() as f32).unwrap_or(4.0);
-                        self.cpu_usage = (l / cores * 100.0).min(100.0);
-                    }
-                }
-            }
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        { self.cpu_usage = -1.0; }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = cancel;
+        snap.cpu_usage = -1.0;
     }
 }
 
 pub fn get_uptime_str() -> String {
+    get_uptime_str_cancel(None)
+}
+
+pub(crate) fn get_uptime_str_cancel(cancel: Option<&AtomicBool>) -> String {
     #[cfg(target_os = "macos")]
     {
-        if let Ok(out) = std::process::Command::new("sysctl").arg("-n").arg("kern.boottime").output() {
-            if let Ok(s) = std::str::from_utf8(&out.stdout) {
-                if let Some(sec_start) = s.find("sec = ") {
-                    let rest = &s[sec_start + 6..];
-                    if let Some(end) = rest.find(',') {
-                        if let Ok(boot) = rest[..end].trim().parse::<u64>() {
-                            let now = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap_or_default().as_secs();
-                            let up = now.saturating_sub(boot);
-                            let days = up / 86400;
-                            let hours = (up % 86400) / 3600;
-                            if days > 0 { return format!("{days}d {hours}h"); }
-                            else { let mins = (up % 3600) / 60; return format!("{hours}h {mins}m"); }
+        if let Some(s) = run_hud_cmd("sysctl", &["-n", "kern.boottime"], None, cancel) {
+            if let Some(sec_start) = s.find("sec = ") {
+                let rest = &s[sec_start + 6..];
+                if let Some(end) = rest.find(',') {
+                    if let Ok(boot) = rest[..end].trim().parse::<u64>() {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs();
+                        let up = now.saturating_sub(boot);
+                        let days = up / 86400;
+                        let hours = (up % 86400) / 3600;
+                        if days > 0 {
+                            return format!("{days}d {hours}h");
+                        } else {
+                            let mins = (up % 3600) / 60;
+                            return format!("{hours}h {mins}m");
                         }
                     }
                 }
@@ -329,78 +429,102 @@ pub fn get_uptime_str() -> String {
     }
     #[cfg(target_os = "linux")]
     {
+        let _ = cancel;
         if let Ok(s) = std::fs::read_to_string("/proc/uptime") {
             if let Some(secs_str) = s.split_whitespace().next() {
                 if let Ok(secs) = secs_str.parse::<f64>() {
                     let up = secs as u64;
                     let days = up / 86400;
                     let hours = (up % 86400) / 3600;
-                    if days > 0 { return format!("{days}d {hours}h"); }
-                    else { let mins = (up % 3600) / 60; return format!("{hours}h {mins}m"); }
-                }
-            }
-        }
-    }
-    "N/A".into()
-}
-
-fn hostname() -> String {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        if let Ok(out) = std::process::Command::new("hostname").arg("-s").output() {
-            if out.status.success() {
-                return String::from_utf8_lossy(&out.stdout).trim().to_string();
-            }
-        }
-    }
-    std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".into())
-}
-
-fn get_git_branch() -> String {
-    std::process::Command::new("git")
-        .args(["branch", "--show-current"])
-        .output().ok()
-        .and_then(|o| if o.status.success() {
-            Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
-        } else { None })
-        .unwrap_or_else(|| "-".into())
-}
-
-fn get_disk_usage() -> (String, f32) {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        if let Ok(out) = std::process::Command::new("df").arg("-h").arg("/").output() {
-            if let Ok(s) = std::str::from_utf8(&out.stdout) {
-                if let Some(line) = s.lines().nth(1) {
-                    let cols: Vec<&str> = line.split_whitespace().collect();
-                    if cols.len() >= 5 {
-                        let pct: f32 = cols[4].trim_end_matches('%').parse().unwrap_or(0.0);
-                        return (format!("{}/{}", cols[2], cols[1]), pct);
+                    if days > 0 {
+                        return format!("{days}d {hours}h");
+                    } else {
+                        let mins = (up % 3600) / 60;
+                        return format!("{hours}h {mins}m");
                     }
                 }
             }
         }
     }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = cancel;
+    }
+    "N/A".into()
+}
+
+fn hostname(cancel: Option<&AtomicBool>) -> String {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        if let Some(s) = run_hud_cmd("hostname", &["-s"], None, cancel) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = cancel;
+    }
+    std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".into())
+}
+
+fn get_git_branch(cwd: Option<&Path>, cancel: Option<&AtomicBool>) -> String {
+    run_hud_cmd("git", &["--no-optional-locks", "branch", "--show-current"], cwd, cancel)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "-".into())
+}
+
+fn get_disk_usage(cancel: Option<&AtomicBool>) -> (String, f32) {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        if let Some(s) = run_hud_cmd("df", &["-h", "/"], None, cancel) {
+            if let Some(line) = s.lines().nth(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 5 {
+                    let pct: f32 = cols[4].trim_end_matches('%').parse().unwrap_or(0.0);
+                    return (format!("{}/{}", cols[2], cols[1]), pct);
+                }
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = cancel;
+    }
     ("?".into(), 0.0)
 }
 
-fn get_load_avg() -> String {
+fn get_load_avg(cancel: Option<&AtomicBool>) -> String {
     #[cfg(target_os = "macos")]
     {
-        if let Ok(out) = std::process::Command::new("sysctl").arg("-n").arg("vm.loadavg").output() {
-            if let Ok(s) = std::str::from_utf8(&out.stdout) {
-                let nums: Vec<&str> = s.trim().trim_matches(|c| c == '{' || c == '}')
-                    .split_whitespace().take(3).collect();
-                if !nums.is_empty() { return nums.join(" "); }
+        if let Some(s) = run_hud_cmd("sysctl", &["-n", "vm.loadavg"], None, cancel) {
+            let nums: Vec<&str> = s
+                .trim()
+                .trim_matches(|c| c == '{' || c == '}')
+                .split_whitespace()
+                .take(3)
+                .collect();
+            if !nums.is_empty() {
+                return nums.join(" ");
             }
         }
     }
     #[cfg(target_os = "linux")]
     {
+        let _ = cancel;
         if let Ok(s) = std::fs::read_to_string("/proc/loadavg") {
             let parts: Vec<&str> = s.split_whitespace().take(3).collect();
-            if !parts.is_empty() { return parts.join(" "); }
+            if !parts.is_empty() {
+                return parts.join(" ");
+            }
         }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = cancel;
     }
     "N/A".into()
 }
@@ -559,5 +683,17 @@ mod qa_tests {
         }
         let (c, m) = hud.history();
         assert_eq!((c.len(), m.len()), (HIST_LEN, HIST_LEN));
+    }
+
+    #[test]
+    fn shorten_cwd_handles_multibyte_utf8_and_set_cwd_persists() {
+        let cjk = "这是一个非常非常长的没有斜杠的中文目录名称用于测试截断安全";
+        let short = shorten_cwd(cjk);
+        assert_eq!(short.chars().count(), 25);
+
+        let mut hud = Hud::new();
+        hud.set_cwd(Some(PathBuf::from("/tmp")));
+        hud.update_sync();
+        assert_eq!(hud.data().cwd_short, "/tmp");
     }
 }
