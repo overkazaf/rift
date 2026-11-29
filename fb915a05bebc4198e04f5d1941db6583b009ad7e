@@ -1,0 +1,67 @@
+README.md
+  21a05321224f99d4 110,128-129
+docs/index.html
+  21a05321224f99d4 64,260,342,428
+scripts/bundle_macos.sh
+  21a05321224f99d4 2-4,12-18,82-106
+src/network/browser/mod.rs
+  21a05321224f99d4 179-180
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.2.8-ntes.10",
+  "base_commit_sha": "fb915a05bebc4198e04f5d1941db6583b009ad7e",
+  "prompts": {
+    "21a05321224f99d4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "0020f2f1-f523-4169-9e0d-520ce1d7d346",
+        "model": "glm-5.3-flash"
+      },
+      "human_author": "nongjiawu",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 44,
+      "overriden_lines": 0,
+      "per_file_stats": {
+        "README.md": {
+          "accepted_lines": 3
+        },
+        "src/network/browser/mod.rs": {
+          "accepted_lines": 2
+        },
+        "docs/index.html": {
+          "accepted_lines": 4
+        },
+        "scripts/bundle_macos.sh": {
+          "accepted_lines": 35
+        }
+      }
+    },
+    "dd6b64af35acb473": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "92765a11-b6dc-465e-a488-d5ed20f51720",
+        "model": "glm-5.3-flash"
+      },
+      "human_author": "nongjiawu",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 12,
+      "overriden_lines": 0,
+      "per_file_stats": {
+        "scripts/bundle_macos.sh": {
+          "accepted_lines": 9
+        },
+        "src/network/browser/mod.rs": {
+          "accepted_lines": 2
+        },
+        "README.md": {
+          "accepted_lines": 1
+        }
+      }
+    }
+  }
+}
