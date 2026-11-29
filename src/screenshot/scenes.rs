@@ -24,10 +24,13 @@ use crate::tools::blocks::BlockManager;
 use crate::tools::command_palette::{CommandPalette, History, PaletteContext, PaletteKey, SshHostInfo};
 use crate::tools::exec_preview::ExecPreview;
 use crate::tools::hud::{Hud, HudData};
+use crate::tools::search::SearchOverlay;
+use crate::ui::preferences::{Preferences, PrefsKey};
+use crate::ui::toast::ToastManager;
 use crate::window::tab::{PaneNode, SplitDir, Tab};
 use crate::window::{Pane, PaneRect, WindowManager};
 
-pub const NAMES: [&str; 24] = [
+pub const NAMES: [&str; 26] = [
     "hero",
     "blocks",
     "ai-chat",
@@ -40,6 +43,8 @@ pub const NAMES: [&str; 24] = [
     "preview-accept",
     "effects-crt",
     "hud",
+    "search-regex",
+    "preferences",
     "agents-dock",
     "mission-control",
     "mission-control-reply",
@@ -78,6 +83,8 @@ pub fn spec(name: &str) -> Option<SceneSpec> {
         "preview-accept" => (NORMAL, preview_accept),
         "effects-crt" => (NORMAL, effects_crt),
         "hud" => (NORMAL, hud),
+        "search-regex" => (NORMAL, search_regex),
+        "preferences" => (NORMAL, preferences),
         "agents-dock" => (DENSE, agents_dock),
         "mission-control" => (18.0 / 24.0, mission_control),
         "mission-control-reply" => (18.0 / 24.0, |s| super::mission::build_reply(s)),
@@ -120,6 +127,9 @@ pub struct Stage {
     pub chat: ChatUi,
     pub advisor: Advisor,
     pub hud: Option<Hud>,
+    pub search: Option<SearchOverlay>,
+    pub prefs: Option<Preferences>,
+    pub toast: ToastManager,
     pub palette: Option<CommandPalette>,
     pub exec_preview: Option<ExecPreview>,
     pub browser: Option<BrowserScene>,
@@ -159,6 +169,9 @@ impl Stage {
             chat: ChatUi::new(),
             advisor: Advisor::new(),
             hud: None,
+            search: None,
+            prefs: None,
+            toast: ToastManager::new(),
             palette: None,
             exec_preview: None,
             browser: None,
@@ -328,6 +341,53 @@ impl Stage {
         crate::blocks_ui::draw::draw(&self.wm, &mut self.renderer, &self.blocks_ui, &mut buf, w as u32, h as u32, area);
         crate::ai::inline::draw(&self.wm, &mut self.renderer, &mut self.inline_ai, &mut buf, w, h, area, "");
 
+        // Search match highlights (mirrors `app::lifecycle` CPU highlight path).
+        if let Some(search) = self.search.as_ref().filter(|s| s.visible && !s.matches.is_empty()) {
+            let terminal = &self.wm.active_pane().terminal;
+            let accent = self.renderer.theme.cursor;
+            let row_abs = crate::blocks_ui::view::view_abs_rows(terminal);
+            let min_abs = row_abs.iter().flatten().copied().min();
+            let max_abs = row_abs.iter().flatten().copied().max();
+            if let (Some(min_abs), Some(max_abs)) = (min_abs, max_abs) {
+                let pane_rect = self
+                    .wm
+                    .pane_layouts(area)
+                    .into_iter()
+                    .find(|(_, _, active)| *active)
+                    .map(|(_, r, _)| r)
+                    .unwrap_or(area);
+                let max_col = pane_rect.width / cw.max(1);
+                let (base_idx, vis_matches) = search.visible_matches(min_abs, max_abs);
+                for (offset, m) in vis_matches.iter().enumerate() {
+                    let i = base_idx + offset;
+                    let Some(screen_row) = row_abs.iter().position(|r| *r == Some(m.row)) else { continue };
+                    let y0 = pane_rect.y + screen_row * ch;
+                    if y0 + ch > pane_rect.y + pane_rect.height {
+                        continue;
+                    }
+                    let is_current = i == search.current_match;
+                    let (hr, hg, hb) = if is_current { accent } else { crate::ui::dim(accent, 0.35) };
+                    let alpha: u32 = if is_current { 120 } else { 64 };
+                    let inv = 255 - alpha;
+                    for col in m.col_start..m.col_end.min(max_col) {
+                        let x0 = pane_rect.x + col * cw;
+                        for cy in 0..ch {
+                            for cx in 0..cw {
+                                let idx = (y0 + cy) * w + x0 + cx;
+                                if idx < buf.len() {
+                                    let px = buf[idx];
+                                    let r = ((px >> 16) & 0xff) * inv / 255 + hr as u32 * alpha / 255;
+                                    let g = ((px >> 8) & 0xff) * inv / 255 + hg as u32 * alpha / 255;
+                                    let b = (px & 0xff) * inv / 255 + hb as u32 * alpha / 255;
+                                    buf[idx] = (r.min(255) << 16) | (g.min(255) << 8) | b.min(255);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if let Some(hud) = &self.hud {
             let tk = crate::ui::kit::Tokens::new(&self.renderer.theme, cw, ch);
             let bar_h = ch * 3 + 20;
@@ -353,11 +413,17 @@ impl Stage {
             crate::network::browser::chrome::render_page(&mut buf, w, h, &l, &mut b.ui, &info, false, &mut self.renderer.font, &self.renderer.theme);
         }
 
+        if let Some(search) = &self.search {
+            if search.visible {
+                let top_y = tbh + 16;
+                let _ = search.render_at(&mut buf, w, h, &mut self.renderer.font, &self.renderer.theme, top_y, None);
+            }
+        }
+        if let Some(prefs) = &self.prefs {
+            prefs.render(&mut buf, w, h, &mut self.renderer.font, &self.renderer.theme);
+        }
         if let Some(p) = &self.palette {
             p.render(&mut buf, w, h, &mut self.renderer.font, &self.renderer.theme);
-        }
-        if let Some(e) = &self.exec_preview {
-            e.render(&mut buf, w, h, &mut self.renderer.font, &self.renderer.theme);
         }
         if let Some(o) = &mut self.workflow {
             o.render(&mut buf, w, h, &mut self.renderer.font, &self.renderer.theme);
@@ -370,6 +436,11 @@ impl Stage {
             crate::tools::tutorial::view::draw_picker(
                 sel, &crate::tools::tutorial::TutorialUi::catalog(), &mut buf, w, h, &mut self.renderer.font, &self.renderer.theme,
             );
+        }
+        // Topmost toast layer: above overlays & panels, below blocking modals.
+        self.toast.render(&mut buf, w, h, &mut self.renderer.font, &self.renderer.theme);
+        if let Some(e) = &self.exec_preview {
+            e.render(&mut buf, w, h, &mut self.renderer.font, &self.renderer.theme);
         }
         buf
     }
@@ -949,6 +1020,83 @@ fn hud(s: &mut Stage) {
     s.layout();
     s.feed(0, &build_session(2));
     s.retime(0, &[12, 58, 4_200, 1_800]);
+}
+
+/// Upgraded Find bar anchored cleanly below the tab bar with `Aa` (case) and
+/// `.*` (regex) toggles active and live match highlights across scrollback.
+fn search_regex(s: &mut Stage) {
+    std_tabs(s);
+    s.layout();
+    let p = aurora();
+    let mut sc = Script::new();
+    sc.run(&p, "git status -sb", GIT_STATUS, 0);
+    let logs = "{gray}14:32:01{0} {bgreen}INFO{0}  aurora::server listening on 0.0.0.0:4000
+{gray}14:32:04{0} {bgreen}INFO{0}  GET /healthz {bgreen}200{0} 1.2ms
+{gray}14:32:09{0} {byellow}WARN{0}  rate limit near threshold key=org_419 (54/60)
+{gray}14:32:12{0} {bred}ERROR{0} HTTP/1.1 429 Too Many Requests ip=10.0.4.17
+{gray}14:32:15{0} {bgreen}INFO{0}  GET /v1/orders?page=2 {bgreen}200{0} 14.9ms
+{gray}14:32:18{0} {byellow}WARN{0}  upstream retry #2 latency=842ms route=/v1/orders
+{gray}14:32:21{0} {bred}ERROR{0} db pool timeout after 5000ms (0 idle conns)
+{gray}14:32:22{0} {bgreen}INFO{0}  recovered pool; lowercase error/warn ignored by Aa";
+    sc.run(&p, "docker logs --tail 8 aurora", logs, 0);
+    sc.run(&p, "http :4000/v1/orders", CURL_429, 0);
+    sc.prompt(&p);
+    s.feed(0, &sc);
+    s.retime(0, &[58, 240, 198]);
+
+    let mut search = SearchOverlay::new();
+    search.visible = true;
+    search.case_sensitive = true;
+    search.regex_mode = true;
+    let query = "(WARN|ERROR|429)";
+    search.query = query.into();
+    search.cursor = query.chars().count();
+    {
+        let term = &s.pane(0).terminal;
+        search.search(&term.scrollback, &term.grid);
+    }
+    assert!(search.regex_error.is_none(), "regex must compile cleanly");
+    assert!(search.match_count() >= 5, "expected multiple regex matches, got {}", search.match_count());
+    // Highlight the 4th match (mid-screen ERROR/429 line) as the active match.
+    search.current_match = 3.min(search.match_count() - 1);
+    s.search = Some(search);
+}
+
+/// Live-synced Preferences panel (Term/Input controls, live config & keymap)
+/// with a crisp topmost `Toast` confirmation badge below.
+fn preferences(s: &mut Stage) {
+    std_tabs(s);
+    s.layout();
+    s.feed(0, &build_session(2));
+    s.retime(0, &[12, 58, 4_200, 1_800]);
+
+    let mut cfg = crate::config::Config::default();
+    cfg.theme_name = "rift-neon".into();
+    cfg.font_size = 14.0;
+    cfg.opacity = 0.96;
+    cfg.cols = 120;
+    cfg.rows = 36;
+    cfg.scrollback_lines = 20_000;
+    cfg.llm.provider = "deepseek".into();
+    cfg.llm.model = "deepseek-chat".into();
+    cfg.llm.enabled = true;
+
+    let km = crate::app::keymap::Keymap::default();
+    let mut prefs = Preferences::new(&cfg);
+    prefs.set_input_flags(false, true, true);
+    prefs.sync_from_config(&cfg, &km, "wgpu (GPU)");
+    prefs.visible = true;
+    // Open on the upgraded `Term` tab showing live Columns/Rows/Scrollback/Input controls.
+    let _ = prefs.handle_key_ex(PrefsKey::Tab);
+    let _ = prefs.handle_key_ex(PrefsKey::Down);
+    let _ = prefs.handle_key_ex(PrefsKey::Down);
+    let _ = prefs.handle_key_ex(PrefsKey::Down);
+    s.prefs = Some(prefs);
+
+    s.toast.success(format!(
+        "Saved config.toml \u{b7} rift v{} (wgpu GPU)",
+        crate::config::VERSION
+    ));
 }
 
 // ─────────────────────────────────────────────────────────────────────────

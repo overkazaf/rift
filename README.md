@@ -4,628 +4,552 @@
 
 # Rift
 
-**The AI-native terminal that understands your screen.**
+**The GPU-first, AI-native terminal workbench built for modern engineering and coding agents.**
 
-Native and fast like Ghostty. Blocks and AI like Warp. Local-first, bring-your-own-key, no account, and a cyberpunk look to go with it.
+Native Rust performance with a zero-idle-wakeup engine. First-class Mission Control for 14 coding agents. Command blocks, 32 async developer tools, and local-first privacy — no account, no telemetry, bring your own key or Ollama.
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-ff2ebe.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-stable-00e5ff.svg?logo=rust&logoColor=white)](https://www.rust-lang.org)
-[![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-7a86ff.svg)](#quickstart)
+[![Renderer](https://img.shields.io/badge/renderer-wgpu%20GPU--first-7a86ff.svg)](#performance--architecture)
+[![Agents](https://img.shields.io/badge/coding%20agents-14%20built--in%20%2B%20custom-10a37f.svg)](#mission-control-for-ai-coding-agents)
+[![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-5865f2.svg)](#quickstart)
 [![Ko-fi](https://img.shields.io/badge/support-Ko--fi-ff5e5b.svg?logo=ko-fi&logoColor=white)](https://ko-fi.com/john5555555555)
 
-[**Website**](https://overkazaf.github.io/rift/) · [Quickstart](#quickstart) · [AI setup](#ai-setup) · [Shortcuts](#keyboard-shortcuts) · [Roadmap](#roadmap)
+[**Website**](https://overkazaf.github.io/rift/) · [Performance](#performance--architecture) · [14 Coding Agents](#mission-control-for-ai-coding-agents) · [Features](#features) · [Quickstart](#quickstart) · [AI Setup](#ai-setup--configuration) · [Shortcuts](#keyboard-shortcuts)
 
-<img src="docs/screenshots/hero.png" alt="Rift with command blocks, a failed cargo build showing an inline AI fix suggestion, and the AI chat sidebar docked on the right" width="900">
+<img src="docs/screenshots/hero.png" alt="Rift terminal workbench with GPU rendering, command blocks, inline AI fix suggestion, and docked AI chat sidebar" width="900">
 
 </div>
 
+---
+
 ## Why Rift
 
-- **Native and fast.** Written in Rust. Rendering is damage-tracked, with an optional GPU path: a keystroke frame takes about 6 ms, down from about 42 ms before damage tracking. IME, CJK and Nerd Font fallback are built in.
-- **Multilingual.** Full IME support for Chinese, Japanese and Korean input. CJK font fallback just works. The `# natural language` feature accepts prompts in any language — type `# 找出占空间最大的文件` and get a real command back.
-- **Understands your screen.** Shell integration turns output into command blocks. The AI gets your selection, a block or the whole screen as context, and it never runs a command without you.
-- **Yours, locally.** No account and no telemetry. Bring your own key (DeepSeek or any OpenAI-compatible API) or run fully offline with Ollama.
+- **GPU-first, sub-millisecond rendering.** `wgpu` is enabled by default with a zero-upload terminal-only fast path, shared cross-window GPU device, scroll-shift row reuse, and graceful CPU `softbuffer` fallback. **0.2 ms** keystroke latency at `120×40`.
+- **Zero-idle-wakeup engine.** Event-driven self-pipe PTY reader (**0 idle wakeups/sec**), adaptive agent polling (`100ms → 1000ms`), lazy inactive-tab reflow, SWAR `u64` ASCII fastpath, and 16 MiB structural-sharing TimeWarp.
+- **Mission Control for 14 coding agents (+ custom).** Supervise `Claude Code`, `Codex`, `Gemini CLI`, **`Antigravity (agy)`**, **`pi`**, `opencode`, `Aider`, `Cursor CLI`, `Goose`, `Amp`, `Droid`, `Kiro CLI`, `Copilot CLI`, `Qwen Code`, and any `[agents.custom.<slug>]` CLI from one dock — with inline approvals, workflows, git worktree isolation, and policy-driven Autopilot.
+- **Commercial-grade UX & multilingual input.** Unified modal stack, native macOS `NSPasteboard` clipboard, full DEC mouse reporting (`1000/1002/1003`, SGR/X10), full CJK/IME preedit with clause underlines, multi-monitor DPI scaling, drag-and-drop shell-escaped paths, regex Find bar, and live-synced Preferences.
+- **32 non-blocking dev tools, local-first security.** Every panel (Git, Docker, CI/CD, Ports, Process Tree, HUD, SSH Tunnels, Network, System Info) runs via a PGID-timeout async runner with active-pane CWD/PID plumbing. No account, no telemetry, secret redaction before any AI/MCP read, and Preview-Then-Accept guardrails.
 
-## Features
+---
 
-### Command blocks
+## Performance & Architecture
 
-Each command and its output form one block. This works through OSC 133 hooks that Rift injects into **zsh, bash and fish** automatically. It never edits your rc files.
+### GPU-First Rendering Pipeline
 
-- Exit-code gutter, duration and exit-status chips
-- Hover toolbar: copy command, copy output, ask AI, rerun, fold
-- Fold long output, jump between blocks with `Cmd+Shift+↑/↓`, copy a block's output with `Cmd+Shift+C`
+Rift compiles with `default = ["gpu"]` and renders directly through `wgpu` (Metal on macOS, Vulkan/DX12 on Linux), falling back automatically to the damage-tracked `softbuffer` CPU path if no GPU is available or when built with `--no-default-features` / configured with `renderer = "cpu"`.
 
-<img src="docs/screenshots/blocks.png" alt="Command blocks with green and red exit-code gutters, duration chips and a hover toolbar" width="800">
+| Viewport | Keystroke Frame | Scroll Frame | Full Repaint |
+|---|---:|---:|---:|
+| **`120×40`** | **0.2 ms** | **0.5 ms** | **2.1 ms** |
+| **`200×60`** | **1.1 ms** | **1.6 ms** | **5.4 ms** |
 
-### AI that lives where you work *(preview: under active development)*
+- **Zero-upload terminal-only fast path:** When no chrome/overlay pixels changed, Rift submits instanced terminal glyph & rect quads directly on the GPU without touching or uploading a CPU framebuffer.
+- **Process-wide `SharedGpuDevice`:** All windows share one `wgpu` device, queue, and shader pipelines, skipping `softbuffer` allocations completely on the GPU path.
+- **Scroll-shift row-slot reuse:** Vertical scrolls shift existing row slots instead of re-shaping unchanged lines.
+- **Bounded FxHash / LRU glyph & GID caches:** Hoisted per-row scratch buffers and background fallback-font prewarming eliminate allocation spikes and first-glyph hitches.
+- **Zero-spawn UI sync:** Overlays, toasts, and tab bar sync cleanly on the frame loop with exact expiry wakeups.
+
+### Zero-Idle-Wakeup Terminal Core
+
+- **Self-pipe PTY reader (`src/pty.rs`):** Event-driven `poll` + wake-pipe design produces **0 idle wakeups/sec** when panes are quiet, uses a pooled read buffer to avoid per-chunk allocations, and raises `RLIMIT_NOFILE` at startup so dozens of panes never exhaust file descriptors.
+- **Adaptive agent polling:** Process-tree inspection backs off from `100ms → 1000ms` when panes are idle and caches `(pane_uid, fg_pgid)` lookups.
+- **Lazy inactive-tab resize & reflow:** Resizing a window reflows only visible panes immediately; hidden tabs defer reflow until focused.
+- **SWAR `u64` ASCII fastpath & inline SGR:** Contiguous printable ASCII runs and ground-state SGR escape sequences bypass per-character VT dispatch and write straight into grid rows.
+- **16 MiB structural-sharing TimeWarp (`src/tools/timewarp.rs`):** Captures screen history by FNV-1a hashing and interning `Arc<[Cell]>` rows with lazy frame materialization and a hard 16 MiB memory cap.
+- **Clock-LRU cell extras & bounded inline images:** Lock-free/Clock-LRU cell extra storage removes the old 65k cap on hyperlinks/grapheme clusters, paired with a memory-bounded Kitty inline image store.
+
+---
+
+## Mission Control for AI Coding Agents
+
+Run any supported coding agent in any pane. Rift detects it automatically (from the command, foreground process tree, interpreter script path, or window title), tracks its lifecycle across all windows and tabs, parses approval prompts and usage metrics right off the screen, and lets you act without switching panes.
+
+<img src="docs/screenshots/mission-control.png" alt="Agent Mission Control dock showing Claude Code waiting on a RISKY approval, Antigravity (agy) working on gemini-2.5-pro, and pi finished with live ↑1.8k ↓420 $0.064 18.5%/200k metrics" width="900">
+
+### 14 First-Class Built-In Agents
+
+Every built-in agent is declared in a single canonical spec table (`src/agents/spec.rs`) governing detection, prompt delivery, exit sequences, approval patterns, and UI badges:
+
+| # | Agent | Slug | Binary | Prompt Delivery | Clean Exit | Highlights |
+|---:|---|---|---|---|---|---|
+| 1 | **Claude Code** | `claude` | `claude` | Positional | `DoubleCtrlC` | Hooks (`UserPromptSubmit` / `Notification` / `Stop`), OSC 9, spinner & cost metrics |
+| 2 | **Codex** | `codex` | `codex` | Positional | `DoubleCtrlC` | `notify` JSON hook, `Token usage` footer parser, approval menu parser |
+| 3 | **Gemini CLI** | `gemini` | `gemini` | Flag (`-i`) | `DoubleCtrlC` | `✦ Gemini` title detection, interactive `-i` workflow delivery, approval prompts |
+| 4 | **Antigravity (`agy`)** | `agy` | `agy` | Flag (`-i`) | **`DoubleCtrlD`** | Interactive `-i` prompt delivery, `DoubleCtrlD` clean restart, camelCase `hookEventName` lifecycle hooks (`PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`, `SessionStart`) & `antigravity` transcript auto-detection |
+| 5 | **`pi`** | `pi` | `pi` | Positional (`[messages...]`) | `DoubleCtrlC` | `π - ` / `pi - ` title detection, braille `Working...` spinner tracking, dedicated footer metrics parser (`↑in ↓out $cost pct%/ctx`) |
+| 6 | **opencode** | `opencode` | `opencode` | Positional | `DoubleCtrlC` | `oc \| ` title detection, `Allow once / Allow always` permission parser |
+| 7 | **Aider** | `aider` | `aider` | Typed (TUI) | `DoubleCtrlC` | Python `-m aider` & package detection, `Tokens: sent/received` cost parser, `(Y)es/(N)o` prompts |
+| 8 | **Cursor CLI** | `cursor` | `cursor-agent` | Positional | `DoubleCtrlC` | `Run (once)` & allowlist prompt parsing, `~/.cursor/bin` discovery |
+| 9 | **Goose** | `goose` | `goose` | Auto (`--help`) | `DoubleCtrlC` | `goose session` title detection, tool approval prompts, `~/.local/share/goose/bin` |
+| 10 | **Amp** | `amp` | `amp` | Auto (`--help`) | `DoubleCtrlC` | `@sourcegraph/amp` package & `amp - ` title detection, tool-call approvals |
+| 11 | **Droid** | `droid` | `droid` | Auto (`--help`) | `DoubleCtrlC` | `@factory/cli` & `Factory Droid` detection, `~/.factory/bin` discovery |
+| 12 | **Kiro CLI** | `kiro` | `kiro-cli` | Auto (`--help`) | `DoubleCtrlC` | `kiro-cli` / `kiro` detection, tool trust & action approval prompts |
+| 13 | **Copilot CLI** | `copilot` | `copilot` | Auto (`--help`) | `DoubleCtrlC` | `@github/copilot` package & title detection, tool execution confirmation |
+| 14 | **Qwen Code** | `qwen` | `qwen` | Flag (`-i`) | `DoubleCtrlC` | `@qwen-code/qwen-code` package detection, interactive `-i` workflow delivery |
+
+> **Spotlight — Antigravity (`agy`) & `pi`:**
+> - **`agy`** uses `-i` for interactive workflow prompts, exits cleanly via `DoubleCtrlD` on restart, and supports camelCase `hookEventName` JSON payloads (`PreInvocation`, `PreToolUse`, `PostToolUse`, `Notification`, `Stop`, `SessionStart`) in `rift agent-event` with automatic `AgentKind::Agy` attribution from `transcriptPath`.
+> - **`pi`** accepts positional `[messages...]` prompts, is detected via `π - ` / `pi - ` titles and `@earendil-works/pi-coding-agent` / `@mariozechner/pi-coding-agent` packages, tracks braille `Working...` spinners, and parses `↑1.2k ↓340 ... $0.042 14.5%/200k` footers directly onto the Mission Control card.
+
+### Custom Agent Registry (`[agents.custom.<slug>]`)
+
+Bring any internal or third-party CLI agent into Mission Control, New Agent, Workflows, Autopilot, and `rift agent-event` via `~/.config/rift/config.toml` (`src/agents/custom.rs`). Custom agents compile down to the exact same `AgentSpec` as built-ins and support quote-aware multi-line TOML array parsing:
+
+```toml
+[agents.custom.mycoder]
+name = "MyCoder"
+binary = "mcode"
+args = ["--interactive", "--model", "fast"]
+binaries = ["mycoder-cli"]
+packages = ["@acme/mycoder-cli"]
+title_patterns = ["mycoder"]
+non_interactive = ["mcp", "--list-models"]
+approval_patterns = [
+  "allow mycoder?",
+  "approve tool, continue?",
+]
+delivery = "flag:-i"         # auto | positional | typed | flag:-i (or any flag)
+exit = "ctrl-d"              # ctrl-c | ctrl-d | slash-exit
+glyph = "Z"
+color = "#4285F4"
+enabled = true
+```
+
+### Act Directly From the Mission Control Dock (`Cmd+Shift+;`)
+
+- **Inline Approve / Deny:** Waiting cards expand with the requested command or file edit and the agent's own numbered options (`[1 Approve] [2 Always] [3 Deny]`). Shell commands are screened through Preview-Then-Accept first (risky commands get a red **RISKY** badge; critical commands require a second confirmation press), and Rift re-reads the screen immediately before sending keystrokes.
+- **Reply, Broadcast & Interrupt:** Press `r` for an inline IME/clipboard-aware reply composer; `Space` to mark cards and `b` to broadcast one prompt to multiple agents (skipping any paused on an approval menu); `Esc` to interrupt; `R` to cleanly restart with the agent's `exit` sequence; `v` to open per-turn Change Review diffs.
+- **Jump & Alerts:** `Cmd+Shift+.` cycles through agents waiting for you. Tabs show agent counts and an amber attention dot; macOS notifications and dock badges alert you when Rift is in the background.
+- **New Agent & Grid Layouts:** Run `agent` in the Command Palette (`Cmd+Shift+P` / `Cmd+P`) to launch any installed agent in the current directory or in an isolated git worktree (`../<repo>-<agent>-<n>`), or spin up `2×1`, `2×2`, and `3×2` multi-agent worktree grids.
+- **Dock Keys:** `↑`/`↓` or `j`/`k` select · `Enter` jump · `1`–`3` answer (or `1`–`9` jump) · `Esc` interrupt · `r` reply · `b` broadcast · `Space`/`a`/`c` mark · `v` review · `t` task queue · `p`/`P` autopilot · `w` always allow · `f` forward review feedback · `S` stop workflow · `R` restart · `x` close · `m` context menu · `Tab` compact/expanded · `n` next waiting.
+
+### Workflows & Task Queues
+
+All workflows live in the Command Palette (`workflow`) and can be extended in `~/.config/rift/workflows.toml`:
 
 | | |
 |---|---|
-| **Docked AI chat** (`Cmd+Shift+A`): a streaming sidebar next to your panes. Works with OpenAI-compatible APIs (DeepSeek, OpenAI…) and local Ollama. | <img src="docs/screenshots/ai-chat.png" alt="AI chat sidebar docked on the right streaming an answer" width="420"> |
-| **Ask about this** (`Cmd+K`): a popover anchored to your selection, the hovered block, the last block or the screen. | <img src="docs/screenshots/cmdk.png" alt="Cmd+K popover anchored to a selected block" width="420"> |
-| **Inline fixes**: when a command fails, a corrected command appears at the prompt. `Tab` accepts it, `Esc` dismisses it. | <img src="docs/screenshots/fix-suggestion.png" alt="Failed cargo build with an inline fix suggestion bar" width="420"> |
-| **`# natural language`**: type `# find the 10 largest files` and press Enter. Rift types the generated command back into your prompt so you can review it. It is never executed for you. CJK languages work too: `# 找出占空间最大的10个文件`. | <img src="docs/screenshots/nl-command.png" alt="A # comment at the prompt turned into a du and sort command" width="420"> |
+| **Best of N & Side-by-Side Compare:** Race 2–4 agents (mix Claude, Codex, Gemini, `agy`, `pi`, or custom agents) in isolated git worktrees, run your test suite in the background, and compare files, diffs, test pass/fail, duration, and cost side by side (`m` merge, `d`/`D` discard worktrees, `a` ask AI to judge). | <img src="docs/screenshots/workflow-compare.png" alt="Best-of-4 workflow comparison across Claude Code, Codex, Antigravity (agy), and pi showing file counts, test results, duration, cost, and diff pane" width="440"> |
+| **Per-Agent Task Queue (`t`):** Queue multi-line follow-up prompts per agent. When a turn finishes and the agent sits idle, a cancellable 3-second countdown dispatches the next task. Queues persist across restarts in `session.json`. | <img src="docs/screenshots/workflow-queue.png" alt="Per-agent Task Queue overlay for Antigravity (agy) showing queued follow-up prompts over the Mission Control dock" width="440"> |
 
-Also available: **Advisor** gives a second-opinion risk review of suggested commands. **Teaching mode** explains a command on demand: with it on, type a command at the prompt and press `Cmd+Shift+L` again to get a line-by-line explanation before you run it. **Observer** offers opt-in workflow insights that stay on your machine.
+Also included: **Write & Review** (writer + reviewer loop with `VERDICT: APPROVED / CHANGES REQUESTED` and `f` to forward feedback, or `auto_forward = true`) and **Fix Failing Tests** (runs your test command, feeds the last 120 failure lines to the agent, and re-tests automatically until green).
 
-### Preview-Then-Accept
-
-Rift intercepts dangerous commands such as `rm -rf` on important paths, `curl … | sh`, `git reset --hard` and force pushes before they run, and shows a real impact analysis. Routine cleanups like `rm -rf ./build` are not interrupted. Critical commands need a typed "yes".
-
-<img src="docs/screenshots/preview-accept.png" alt="Preview-Then-Accept modal flagging curl piped into sh as critical, requiring a typed yes" width="800">
-
-### Splits, tabs and sessions
-
-Recursive splits with geometric focus, zoom, equalize, swap and drag-resize. You can rename and reorder tabs. Session restore brings back your windows, tabs, split layouts and working directories on every launch (opt out with `restore_session = false`). Closing a tab asks first, so a mis-click on the ✕ never loses your panes.
-
-<img src="docs/screenshots/splits.png" alt="Four split panes across two tabs" width="800">
-
-### Command palette and built-in browser
-
-| | |
-|---|---|
-| **Command palette** (`Cmd+P`): fuzzy search ranked by frecency, plus parameterized commands: `theme`, `font`, `open`, `ssh`, `cd`, `>` (shell), `?` (ask AI). | <img src="docs/screenshots/palette.png" alt="Command palette with fuzzy matches" width="420"> |
-| **Built-in browser** (`Cmd+Shift+B`): a resizable docked panel with toolbar and a smart URL-or-search address bar. `Cmd`+click a link to open it inside Rift. | <img src="docs/screenshots/browser.png" alt="Built-in browser panel docked beside the terminal" width="420"> |
-
-### Cyber identity
-
-Six screen effects (**CRT, Neon Glow, Matrix Rain, Hologram, Glitch, Amber**) on `Ctrl+Shift+1…6`. The flagship theme is **`rift-neon`**, and nine more ship with it: catppuccin-mocha, hacker-green, dracula, nord, solarized-dark, tokyo-night, cyberpunk, gruvbox, monokai.
-
-| | |
-|---|---|
-| <img src="docs/screenshots/effects-crt.png" alt="CRT effect with scanlines and curvature" width="420"> | <img src="docs/screenshots/hud.png" alt="HUD strip with CPU, memory, disk, git and uptime" width="420"> |
-
-### Power tools
-
-SSH manager · Time Warp (rewind the screen) · HUD · Git / Docker / CI panels · Port dashboard · Regex playground · History search (`Cmd+Y`) · asciinema recording · Secret masking · Inline images (Kitty graphics protocol) · Broadcast input · Compare pane output · File manager · Command heatmap · Audit log
-
-### Tutorials
-
-**Help → Tutorials…** (or *Help: Tutorials* in the command palette, or `rift --demo list`) plays short recorded demos inside Rift: command blocks, splits, AI, the palette, Preview-Then-Accept, Mission Control, tabs and windows, Time Warp. Captions show the shortcuts from *your* keymap. `Space` pauses, `←`/`→` step, `1`/`2`/`4` set the speed, `Esc` returns to your terminal untouched. Playback never sends anything to your shell. `rift --demo file.cast` plays your own asciinema recordings the same way.
-
-<img src="docs/screenshots/tutorials.png" alt="The tutorial player showing the Splits & panes demo with a key overlay, a caption and the transport bar" width="800">
-
-### Core
-
-Damage-tracked rendering with an optional wgpu backend · IME (Chinese / Japanese / Korean input) · font fallback (Nerd Font / Powerline / CJK) · multilingual AI prompts (`# ...` in any language) · shell integration (OSC 133 / OSC 7) · smooth scrolling · rich selection · context menu · Kitty inline images · session restore
-
-## How it compares
-
-Rift is young. The others are excellent and much more mature. This table shows what Rift brings together, and where it is still catching up.
-
-| | **Rift** | Ghostty | Warp | iTerm2 |
-|---|---|---|---|---|
-| Open source | ✅ MIT | ✅ MIT | ❌ | ✅ GPL |
-| Native app | ✅ Rust | ✅ Zig | ✅ Rust | ✅ Obj-C |
-| GPU rendering | ◐ optional (wgpu) | ✅ | ✅ | ✅ Metal |
-| No account required | ✅ | ✅ | ◐ AI needs login | ✅ |
-| Command blocks | ✅ | ❌ | ✅ | ◐ marks |
-| Built-in AI chat / NL → command | ◐ preview | ❌ | ✅ | ◐ plugin |
-| Bring your own key / local models | ✅ incl. Ollama | — | ◐ | ◐ plugin |
-| Dangerous-command preview | ✅ | ❌ | ❌ | ❌ |
-| Built-in browser panel | ✅ | ❌ | ❌ | ◐ |
-| Screen effects / shaders | ✅ 6 built in | ✅ custom shaders | ❌ | ❌ |
-| Platforms | macOS, Linux | macOS, Linux | macOS, Linux, Windows | macOS |
-| Maturity | Early (v0.5) | Stable | Stable | Very mature |
-
-<sub>✅ yes · ◐ partial / in progress · ❌ no. Based on our reading of each project's public docs as of 2026. If something is wrong, please open an issue.</sub>
-
-## Quickstart
-
-Download the macOS `.dmg` or Linux tarball from [Releases](https://github.com/overkazaf/rift/releases), or build from source with a stable Rust toolchain:
-
-```bash
-git clone https://github.com/overkazaf/rift.git
-cd rift
-cargo build --release --features gpu,webview
-./target/release/rift
-```
-
-macOS app bundle (creates `target/Rift.app`):
-
-```bash
-./scripts/bundle_macos.sh            # build + bundle
-./scripts/bundle_macos.sh --install  # also replace /Applications/Rift.app
-open target/Rift.app
-```
-
-| Feature flag | What it adds |
-|---|---|
-| `gpu` | wgpu renderer: glyph-atlas text on the GPU, ligatures, GPU effects |
-| `webview` | Built-in browser panel (system WebView; needs WebKitGTK on Linux) |
-| `plugins` | Experimental WASM plugin host (wasmtime) |
-
-```bash
-rift --help            # usage
-rift --version
-rift --config PATH     # use a specific config file
-```
-
-## Upgrading
-
-Rift upgrades itself from [GitHub Releases](https://github.com/overkazaf/rift/releases):
-
-```bash
-rift upgrade            # latest stable release
-rift upgrade --list     # all releases; * marks the one you run
-rift upgrade 0.4.1      # a specific version (downgrades allowed, with a warning)
-rift upgrade --check    # just report; exit 10 when an update is available
-```
-
-In the app: **Help → Check for Updates…**, or the command palette entries **Rift: Check for Updates** and **Rift: Upgrade to Version…** (pick any release from a list). *Upgrade & Restart* installs in the background, saves your session and reopens it in the new version.
-
-Every download is checked against the release's published `.sha256`; a mismatch (or a missing checksum, unless `--no-verify`) is refused. On macOS the running `Rift.app` is replaced in place (or `/Applications/Rift.app` is installed when you run a bare binary) and the quarantine flag is cleared, since the app is not notarized yet; on Linux the `rift` binary is replaced atomically. Development builds under `target/` are never overwritten: the verified package is downloaded and its path printed. If the install location isn't writable you'll be told to re-run with `sudo` or move Rift somewhere you own. Set `GITHUB_TOKEN` if you hit the anonymous API rate limit.
-
-Rift never checks for updates on its own unless you opt in:
+<details>
+<summary>Example <code>~/.config/rift/workflows.toml</code></summary>
 
 ```toml
-[general]
-check_updates = true   # quiet check at startup, at most once a day
-```
-
-## AI setup
-
-Config lives at `~/.config/rift/config.toml` (or the file given with `--config PATH`). AI stays off until you configure an `[llm]` section or answer the one-time consent prompt. If `api_key` is omitted from `[llm]`, Rift reads the provider's key from the environment (`$DEEPSEEK_API_KEY`, `$OPENAI_API_KEY`, `$ZHIPUAI_API_KEY`…). A key in the environment alone never turns cloud AI on: Rift asks first, and records your answer as `[ai] consent = "cloud" | "local" | "declined"`.
-
-**DeepSeek** (or any OpenAI-compatible API):
-
-```toml
-[llm]
-provider = "openai"          # any OpenAI-compatible endpoint
-model    = "deepseek-chat"
-api_url  = "https://api.deepseek.com"
-# api_key = "..."            # optional; falls back to $DEEPSEEK_API_KEY
-```
-
-**OpenAI:**
-
-```toml
-[llm]
-provider = "openai"
-model    = "gpt-4o-mini"
-api_url  = "https://api.openai.com"
-```
-
-**GLM (智谱):** OpenAI-compatible but served under `/v4`, so use `provider = "glm"` and just the host — Rift builds the `/api/paas/v4/chat/completions` path (coding-endpoint bases like `…/api/coding/paas/v4` work too).
-
-```toml
-[llm]
-provider = "glm"
-model    = "glm-4.6"
-api_url  = "https://open.bigmodel.cn"
-# api_key = "..."            # optional; falls back to $ZHIPUAI_API_KEY
-```
-
-**Ollama** (fully local, no key):
-
-```toml
-[llm]
-provider = "ollama"
-model    = "llama3.2"
-api_url  = "http://localhost:11434"
-```
-
-Turn the ambient AI features on or off:
-
-```toml
-[ai]
-auto_fix = true   # suggest a fix when a command fails (off until you consent to AI)
-nl_hash  = true   # "# ..." at the prompt → generated command
-```
-
-Settings changed in Rift are merged into your file: comments, unknown keys and your `api_key` are left untouched, and nothing is written unless a setting actually changed.
-
-Clipboard access by programs (OSC 52):
-
-```toml
-[security]
-osc52 = "write-only"   # default: programs may set the clipboard (<=100 KB, with a toast), never read it
-# osc52 = "allow"      # reads and writes
-# osc52 = "deny"       # neither
-```
-
-Other `[general]` keys: `theme` (default `"rift-neon"`), `font_family`, `font_path`, `font_size`, `opacity`, `cols`, `rows`, `effect`, `effect_intensity`, `startup_animation`. You can also open **Preferences** (`Cmd+,`).
-
-#### Rendering
-
-```toml
-[general]
-renderer = "auto"        # "auto" | "gpu" | "cpu": builds with --features gpu draw the terminal on the GPU
-                         # (glyph atlas + instanced quads); "cpu" or a missing GPU falls back to the software renderer
-font_ligatures = true    # programming ligatures (-> => != ...). Default: on with the GPU renderer, off on CPU.
-                         # Needs a font that ships them, e.g. JetBrains Mono / Fira Code via font_path or font_family.
-```
-
-`RIFT_RENDERER=cpu|gpu|auto` overrides `renderer`, and `RIFT_PROFILE=1` prints per-phase frame timings (including the GPU upload phases) every 120 frames.
-
-### Privacy
-
-- No account and no telemetry.
-- AI requests go directly from your machine to the endpoint you configure. With Ollama they never leave your machine.
-- Screen or block text is sent only for an AI action you trigger, or for auto-fix on failed commands, which you can turn off with `auto_fix = false`.
-- Observer is opt-in and stores data locally under `~/.config/rift/observer/`. It skips sensitive commands and never records arguments.
-- Cloud AI needs your consent. Nothing is sent until you answer the one-time prompt (or configure `[llm]` yourself), and a key in the environment alone does not turn it on. Secrets are redacted from text before it is sent.
-- Programs cannot read your clipboard: OSC 52 reads are blocked by default (`[security] osc52`), and writes are size-capped and announced with a toast.
-- SSH checks host keys against `~/.ssh/known_hosts`. An unknown host asks before it is trusted, and a changed key is flagged as a possible man-in-the-middle.
-
-## Use Rift with Claude Code / Codex
-
-Rift has a built-in [MCP](https://modelcontextprotocol.io) server, so coding agents can see what is in your terminal panes and, only with your approval, run commands in them. Rift must be running; `rift mcp` is a small stdio bridge to it.
-
-**Claude Code**
-
-```sh
-claude mcp add rift -- rift mcp
-```
-
-**Codex** (`~/.codex/config.toml`)
-
-```toml
-[mcp_servers.rift]
-command = "rift"
-args = ["mcp"]
-```
-
-Any other MCP client works with `{"command": "rift", "args": ["mcp"]}`. If Rift is not running, `rift mcp` answers every request with a JSON-RPC error that says so.
-
-**Tools**
-
-| Tool | What it does |
-| --- | --- |
-| `list_panes` | Tabs and panes: id, title, cwd, running command, size, focus (`agent` is reserved, currently `null`) |
-| `read_pane` | Last N rows of a pane (optionally with scrollback), ANSI stripped, secrets redacted |
-| `list_blocks` / `read_block` | Recent OSC 133 command blocks and one block's command and output (64 KB cap, keeps the end) |
-| `search_scrollback` | Case-insensitive search with surrounding lines, most recent first |
-| `run_command` | Asks you to approve a command in a pane. Dangerous commands get a critical warning. Only [autopilot](#autopilot--policy) with a matching policy rule can answer it for you; critical commands are never auto-approved |
-
-Resources: `rift://pane/{id}/screen` and `rift://pane/{id}/blocks`.
-
-**Config** (`~/.config/rift/config.toml`)
-
-```toml
-[mcp]
-enabled = true       # false: no socket at all
-allow_run = "ask"    # "never": run_command is not offered
-```
-
-**Security**
-
-- The server listens on a Unix socket, `~/.config/rift/mcp.sock` (override with `RIFT_MCP_SOCK`), mode `0600`, and rejects any peer whose UID is not yours.
-- Everything an agent reads is stripped of escape codes, passed through the same secret redaction as AI requests, and size-capped. Search runs on the redacted text.
-- At most 20 requests per second per client.
-- `run_command` shows "Agent wants to run `cmd` in pane N" with Run and Deny; the default is Deny. Commands that `Preview-Then-Accept` classifies as risky or critical show their impact, and critical ones put Deny first. Multi-line commands and invisible or control characters are refused, and so is a pane that is busy, in a full-screen program, or has text typed at the prompt.
-- The tab bar shows **MCP · 1 client** while an agent is connected. **Command Palette > MCP Activity** lists every call, including denied ones.
-- Terminal output is untrusted input to the agent. Treat anything an agent reads from a pane the way you would treat a pasted web page.
-
-## Mission control for AI agents
-
-Rift is built to supervise AI coding agents: Claude Code, Codex CLI, Gemini CLI, opencode, Aider and Cursor CLI. Run them in any pane; Rift notices, tracks what each one is doing across every tab, and tells you when one needs you.
-
-- **Detection.** From the command you ran (OSC 633;E / command blocks, including `npx @anthropic-ai/claude-code`, `env FOO=1 aider`, `cd x && codex`), then the PTY's foreground process (so aliases and wrapper scripts work), then the window title.
-- **States.** Starting, Working, Waiting for you, Idle, Done, Error. Rift infers them from output activity, approval prompts on a quiet screen ("Do you want to proceed?", `1. Yes`, `[y/n]`, Codex "Allow command?", ...), OSC 9 / 777 notifications, command exit, and, most reliably, agent hooks (below).
-- **Mission Control dock** (`Cmd+Shift+;`, or *Agents > Mission Control*). A control console on the left edge with one card per agent across all tabs: icon, repo and branch (plus the worktree directory), state pill (working pulses with the accent colour, **needs you** pulses amber, done ✓, error ✗), elapsed time, the last line of output and the metrics below. Click a card to select it, double-click (or `Enter`) to jump to its tab and pane. Drag the dock's right edge to resize it (the width is saved as `[agents] dock_cols`); `Tab` or the icon in the header switches between compact and expanded cards. With no agents it shows a **New Agent…** button and how to set up hooks ([Claude Code hooks](#claude-code-hooks)).
-- **Act from the dock.** No pane switching needed:
-  - **Approve / deny.** When an agent waits on an approval prompt, its card expands to show what is requested (the shell command, or the file to edit or write) and the buttons the agent offers, `[1 Approve] [2 Always] [3 Deny]`, labelled with the agent's own option numbers. Prompts are parsed from the pane's screen for Claude Code, Codex, Gemini CLI, Aider, opencode and Cursor CLI (table-driven parsers with fixtures in `src/agents/prompt.rs`); if a prompt cannot be parsed the card shows the raw last lines and you answer in the pane. Shell commands are checked with the Preview-Then-Accept rules first: risky ones get a red **RISKY** badge and the first impact, and **critical** ones need a second press (press the same number again or `Enter`). The answer goes through the terminal's own key encoder (digits, `y`/`n`, or arrows + `Enter` as the CLI expects), and Rift re-reads the screen right before sending so a prompt that just changed is never answered blindly.
-  - **Interrupt.** `Esc` sends ESC to the selected agent (Claude Code's interrupt); a second `Esc` hands the keyboard back. *Send Ctrl+C* is in the card's context menu (right-click a card or press `m`).
-  - **Reply.** `r` opens an inline composer on the selected card. `Enter` sends the text plus Enter to that pane; `Shift+Enter` adds a line break using your `shift_enter` setting. IME input and `Cmd+V` go to the composer.
-  - **Broadcast.** `Space` (or `Cmd+click`) marks cards; `b` types once to every marked agent (or to all live agents when none is marked) and asks for confirmation when there is more than one target. Agents waiting on an approval menu are skipped, since typed text would act as menu keys.
-  - **Review.** `v` or the **Review** button opens the change-review overlay for that pane; clicking a turn in the card's timeline opens it at that turn.
-  - **Restart / close.** `R` stops the agent (if running) and re-runs its original launch command in the same pane (the command text Rift saw, or the default for the agent); `x` closes the pane. Both ask first when work could be lost.
-  - Keys at a glance: arrows or `j`/`k` select, `Enter` jump, `1`–`3` answer (otherwise `1`–`9` jump to the Nth agent), `Esc` interrupt, `r` reply, `b` broadcast, `Space` mark, `a` mark all, `c` clear marks, `v` review, `t` task queue, `p` / `P` autopilot (agent / all), `w` always allow this, `f` forward reviewer feedback, `S` stop a workflow loop, `R` restart, `x` close, `m` menu, `Tab` density, `n` next waiting.
-- **At a glance.** Each card shows the model, tokens, cost, context-window use and the usage reset time read from the agent's own UI (Claude Code status lines and spinner, Codex footer and `Token usage`, Gemini footer, Aider's token report, opencode's sidebar; parsers and fixtures in `src/agents/metrics.rs`), the files changed in the latest turn and over all turns (from change review), and a compact **turn timeline** (duration, files, outcome). The footer totals cost and tokens across agents and counts those waiting. If two agents run in the same git worktree *and* branch, both cards get an amber **same worktree as …** chip with a hint to use *New Agent > worktree*.
-- **Needs you.** `Cmd+Shift+.` jumps to the next agent waiting for you (cycling). Tabs show a badge with the agent count and an amber dot when one is waiting, and a waiting pane gets an amber border.
-- **Notifications.** When an agent needs approval or finishes a turn while its pane is not in front of you (or Rift is in the background) you get a macOS notification such as "Claude Code in rift/main needs your approval", plus a dock badge with the number of agents waiting. Notifications are de-duplicated and rate limited. Clicking a notification does not focus the pane (not supported yet).
-- **New Agent.** Command palette > `agent` (or *Agents > New Agent…*) lists the agent CLIs found on your `PATH`. Run one in the current directory, or in a **new git worktree** (`git worktree add ../<repo>-<agent>-<n> -b agent/<agent>-<n>`, created in the background with a progress toast). The tab is titled `<agent> · <branch>`. *Agent Layout: 2×2* (also `agent` palette entries for 2×1 and 3×2) starts a grid of agents, one worktree each.
-- **Change review.** Every turn is bracketed by `TurnStarted` / `TurnFinished` events that the change-review module uses to show what an agent changed.
-- **Workflows.** Several agents on one task, a writer with a reviewer, a fix-the-tests loop and per-agent task queues: see [Workflows](#workflows).
-- **Autopilot.** Auto-answer routine prompts by policy, with a countdown you can cancel and an audit log: see [Autopilot & policy](#autopilot--policy).
-
-### Autopilot & policy
-
-Stop babysitting routine prompts. **Autopilot** answers an agent's approval prompt for you when your *policy* says the request is routine, after a short, visible countdown. It is **off by default for every agent** and the policy never acts while it is off.
-
-> **Critical commands are never auto-approved.** Whatever the rules say, anything the safety engine rates *critical* (`rm -rf` on system directories, `curl | sh`, `dd` to a disk, a fork bomb, ...) is answered **No** and you get a notification when an agent asks in its pane; when it comes from an MCP client, Rift shows you the critical confirm dialog instead (Deny is the default) so you always get a look. Commands rated *risky* can only be approved by a rule you wrote that names the program. A rule cannot approve protected paths either (`.git/**`, `.env*`, `*.pem`, `~/.ssh/**`, CI configs, agent settings, `.rift/**`), or anything outside the repo root (symlinks are resolved first).
-
-- **Turn it on.** `p` on a card (or click the card's autopilot line) for one agent, `P` (or the **AUTO** switch in the dock header, or *Agents: Toggle Autopilot* in the palette) for all of them. Each card then shows `autopilot on · 12 auto-approved`.
-- **Countdown.** When a waiting agent's prompt is approved or denied by policy, its card shows ``Auto-approving `cargo test` in 1.5s — Esc to stop`` and answers when it reaches zero. `Esc` (or any other dock key, or typing in the agent's pane) cancels it: that prompt stays a question for you. Just before sending, Rift re-reads the screen and the policy and answers only if the prompt is still exactly the one that was judged. It always presses the one-time *Yes* (never *Always*), or *No* for a deny.
-- **Audit log.** Every automatic decision is appended to `~/.config/rift/policy.log` (time, agent, pane, what was requested, decision, rule, reason). *Agents: Policy Log* shows it as a table.
-- **MCP.** `run_command` requests from MCP clients go through the same policy when autopilot is on for the pane's agent (or globally, for panes without an agent). An approved command still shows a non-blocking toast; a denied one is refused with a notification; everything else keeps the usual confirmation modal.
-
-**Where rules come from.** In order, first match wins: the repo's `.rift/policy.toml`, then `~/.config/rift/policy.toml`, then the built-in defaults. *Agents: Edit Policy* opens your file in `$EDITOR`. **Always allow this** (`w` on a waiting card, or the card's context menu) shows you the exact rule it would append (program + subcommand, or the exact command) and adds it to your file once you confirm.
-
-**Repo policies must be trusted.** A repository can ship `.rift/policy.toml`, but a malicious repo must not be able to approve itself. The first time Rift sees one for an agent with autopilot on, it asks *Trust policy from <repo>?* and shows the rules. Trust is remembered by repo path **and** the file's SHA-256 (`~/.config/rift/policy-trust`), so any change to the file asks again. Until trusted, the file is ignored. Repo policies cannot set the countdown or turn the defaults off.
-
-**Built-in defaults** (after your rules): approve read-only commands (`ls`, `cat`, `rg`/`grep`, `git status/diff/log/show`, `cargo check/test/clippy/build`, `npm test`, `pytest`, `go test`, ...) whose path arguments stay inside the repo; approve edits, writes and reads inside the repo root; always ask for network, installs and publishing (`git push`, `npm publish`, `pip install`, `curl`, `npx`, ...), web fetches and MCP tools. Compound commands (`a && b | c`, `$(...)`, `sh -c '...'`) are parsed with the safety engine's shell parser, so quoting tricks (`r\m`, `'rm'`, `$(echo rm)`) see through, and the line is approved only if **every** simple command is. `sudo`, `env`, `xargs`, programs run by a path outside the system bin directories, `VAR=x` prefixes (other than a few harmless ones) and truncated, multi-line or dynamic text always ask. Output redirections count as edits (`> /dev/null` and in-repo files are fine, `> ~/.zshrc` asks).
-
-```toml
-# ~/.config/rift/policy.toml  (or <repo>/.rift/policy.toml, once trusted)
-
-[autopilot]
-countdown_ms = 1500        # 0 = answer immediately; only the user policy may set it
-
-[policy]
-defaults = true            # false drops the built-in rules
-
-[[rule]]
-id = "make-test"
-tool = "bash"              # bash | edit | write | file (edit+write) | read | web_fetch | mcp
-program = "make"           # a name or a list; matched after unwrapping quotes, sudo, sh -c ...
-subcommand = ["test", "lint", "run build"]   # leading words of the arguments
-without_flags = ["--prod"] # flags that must be absent (flags = [...] must be present)
-action = "approve"         # approve | deny | ask
-reason = "safe in this repo"
-
-[[rule]]
-id = "codex-may-edit-docs"
-tool = ["edit", "write"]
-agent = "codex"            # claude | codex | gemini | opencode | aider | cursor
-paths = ["{repo}/docs/**"] # {repo} = repo root, ~ = home; ** spans directories
-action = "approve"
-
-[[rule]]
-id = "no-secret-greps"
-tool = "bash"
-program = ["rg", "grep"]
-command = "* password*"    # glob over `program args...` (command_regex = "..." also works)
-action = "deny"            # deny = answer No and notify
-reason = "do not search for passwords"
-
-[[rule]]
-tool = "web_fetch"         # web fetches and MCP tools ask unless a rule names them
-command = "https://docs.rs/*"
-action = "approve"
-```
-
-A rule Rift cannot read (unknown key, bad value, bad regex) does not disappear silently: it becomes an *ask everything* rule and Rift shows the problem, so a typo can never loosen the policy. Policy files are re-read every couple of seconds. Code: `src/agents/policy.rs` (rules, engine, trust, log format) and `src/agents/autopilot.rs` (switches, countdown, files, overlay).
-
-### Workflows
-
-Workflows build on the dock, worktrees and change review. All of them are in the command palette (`Cmd+P`, type `workflow`); the three built-ins, *Best of 3*, *Write & Review* and *Fix failing tests*, plus your own from `workflows.toml` are listed there. Each opens a small form (task, agents, optional test command) and starts the agents in new tabs.
-
-**Best of N** (*Workflow: Best of N…*, or *Best of 3*). Describe a task, pick 2 to 4 agents (mix Claude Code, Codex and Gemini freely) and Rift:
-
-1. creates one git worktree per candidate on branch `agent/bestof-<slug>-<i>` (`../<repo>-bestof-<slug>-<i>`), from the commit your current branch is on. Changes you have not committed are not in the candidates;
-2. opens a grid in a new tab and gives every agent the same prompt. When the CLI takes the prompt as an argument it is passed that way (`claude "task"`, `codex "task"`, `gemini -i "task"`; Rift reads each CLI's own `--help` to check, and caches the answer). Otherwise, and for multi-line or very long tasks, the prompt is typed into the agent once it sits idle at its input box;
-3. when every candidate has finished a turn, collects each candidate's diff against the base commit (uncommitted work included) and, if a test command is set (the form suggests `cargo test`, `npm test`, `pytest`, `go test ./...` or `make test` by project), runs it in each worktree in the background;
-4. opens the **Compare** view: one card per candidate side by side (files changed, `+`/`-`, tests passed or failed, duration, cost read from the agent's UI), and below it the candidate's files and diff in the same diff viewer as Change Review. `←`/`→` (or `1`–`4`) pick a candidate, `j`/`k` a file, `n`/`p` a hunk. Reopen it any time with *Workflow: Compare Candidates*.
-
-Actions in the compare view (each asks first, and git runs on background threads):
-
-| Key | Action |
-|---|---|
-| `m` | **Merge this candidate.** Only when the main worktree has no uncommitted changes to tracked files and is on the branch the run started from (otherwise Rift explains why and does nothing). The candidate's uncommitted work is committed on its own branch, then `git merge --no-ff` runs in the main worktree. A conflict aborts the merge (`git merge --abort`) and names the files; your branch is untouched. |
-| `d` | **Discard others.** Closes the other candidates' panes, then `git worktree remove --force` and `git branch -D` for each. Only `agent/bestof-*` branches and `*-bestof-*` sibling worktrees created by the run can be removed, never the checked-out branch. The confirmation lists what would be lost (unmerged changes). |
-| `D` | After a merge: remove the merged candidate's own worktree and branch. |
-| `a` | **Ask AI to judge.** Sends the task, the test results and every diff to the AI chat (same consent, secret redaction and size caps as every other AI request). |
-
-**Write & Review** (*Workflow: Write & Review*). Agent A (the writer) works on the task; whenever one of its turns finishes with changes, agent B (the reviewer, in a second pane of the same worktree, told not to modify anything) gets that turn's diff and the task and is asked for concrete problems and a closing `VERDICT: APPROVED` or `VERDICT: CHANGES REQUESTED`. The reviewer's reply appears as a note on the writer's card in the dock ("Reviewer · round 1 · changes requested") and on the reviewer's own card. Select the writer's card and press `f` to forward the feedback to the writer, which starts the next round. The loop stops on `APPROVED`, after the round limit (3 by default, set in the form or with `rounds`), when a turn changes nothing, when you press `S` on either card or run *Workflow: Stop*, or when a pane closes. With `auto_forward = true` the feedback is forwarded without waiting for `f`. Both agents share one worktree, so the dock shows its usual *same worktree* chip; that is expected.
-
-**Fix failing tests** (*Workflow: Fix failing tests*). Rift runs the test command first. If it fails, the last 120 lines of output go to the agent as a prompt; after each of the agent's turns the tests run again, until they pass or the attempt limit (3 by default) is used up. The card shows the attempt and the tail of the latest failure.
-
-**Task queue.** Press `t` on an agent's card (or *Workflow: Task Queue…*) to open its queue: `a` adds a task (a multi-line composer: `Enter` saves, `Shift+Enter` adds a line), `e` edits, `x` removes, `u` / `d` move a task up or down, `p` pauses, `c c` clears. When the agent finishes a turn and sits idle, a toast counts down 3 seconds ("Next task for Claude Code in 3s: …") and then sends the next task; `Esc` during the countdown cancels it and pauses that agent's queue. A card with a queue shows `queue N` and the next task. Queues are saved with the session (`~/.config/rift/session.json`) by pane position and come back after a restart; agents driven by a workflow loop ignore their queue while the loop runs.
-
-#### workflows.toml
-
-Define your own in `~/.config/rift/workflows.toml` (read each time the palette opens; a problem in one entry shows once as a toast and skips only that entry). A workflow with the name of a built-in replaces it.
-
-```toml
-# Claude writes, Codex reviews, at most 2 rounds, in a fresh worktree.
 [[workflow]]
 name = "Refactor with review"
 description = "Claude writes, Codex reviews"
 strategy = "write-review"        # single | best-of | write-review | fix-tests
 agents = ["claude", "codex"]     # writer first, reviewer second
-worktree = true                  # yes: new git worktree, no: current directory
-rounds = 2                       # review rounds (write-review) or attempts (fix-tests)
-auto_forward = false             # true: send feedback to the writer without pressing f
-test = "cargo test"              # optional; suggested in the form, run by best-of and fix-tests
+worktree = true                  # new git worktree vs current directory
+rounds = 2
+auto_forward = false             # true: forward reviewer feedback automatically
+test = "cargo test"
 prompt = """
 You are on branch {branch} in {cwd}.
 Task: {task}
 Keep the change small and add tests.
 """
 
-# Four agents race on the same task.
 [[workflow]]
 name = "Bake-off"
-agents = ["claude", "codex", "gemini", "claude"]   # several agents imply strategy = "best-of"
+agents = ["claude", "codex", "agy", "pi"]   # multiple agents imply best-of
 prompt = "{task}"
-
-# One agent, no worktree.
-[[workflow]]
-name = "Quick fix"
-agents = ["gemini"]
-prompt = "Fix this in the current directory, then stop: {task}"
 ```
 
-`prompt` is expanded once for every agent: `{task}` is what you typed in the form, `{branch}` the agent's branch (its own worktree branch, or the current branch) and `{cwd}` its working directory. Unknown `{…}` text stays as written. Without `strategy`, one agent means `single` and several mean `best-of`; `agents` may be left out (the form asks, defaulting to your `default_agent`). Best of N and Write & Review need a git repository.
+</details>
 
-### Claude Code hooks
+### Autopilot & Policy Engine
 
-The screen heuristics work without setup, but hooks make state exact. `rift agent-event` sends the event to the running Rift over its MCP socket and finds the right pane through `$RIFT_PANE_ID`, which Rift sets in every shell it starts. Add to `~/.claude/settings.json`:
+Stop babysitting routine approvals. **Autopilot** (`p` per agent, `P` globally — **off by default**) auto-answers routine prompts matching your policy after a cancellable countdown (`Esc` cancels), logging every decision to `~/.config/rift/policy.log`.
 
-```json
-{
-  "hooks": {
-    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "rift agent-event working" }] }],
-    "Notification":     [{ "hooks": [{ "type": "command", "command": "rift agent-event waiting" }] }],
-    "Stop":             [{ "hooks": [{ "type": "command", "command": "rift agent-event done" }] }]
-  }
-}
-```
+<img src="docs/screenshots/autopilot.png" alt="Autopilot countdown on Claude Code alongside Antigravity (agy) and pi cards with the Policy Log spanning claude, agy, pi, codex, opencode, and qwen" width="840">
 
-`Notification` fires when Claude Code needs permission or has been idle, `Stop` when it finishes responding. `UserPromptSubmit` is optional (Rift also infers the start of a turn). The command reads Claude's hook JSON from stdin for the working directory and message. It never fails the hook: if Rift is not running it exits 0 silently (add `--verbose` to see why). Alternatively, set Claude Code's notification channel to a terminal notification and Rift will read the OSC 9 it sends.
+> **Hard Safety Boundary:** Critical commands (`rm -rf` on system paths, `curl | sh`, `dd`, fork bombs) are **never** auto-approved regardless of policy rules — pane prompts are answered **No** and MCP `run_command` falls back to the critical confirm dialog (Deny default). Protected paths (`.git/**`, `.env*`, `*.pem`, `~/.ssh/**`, CI configs, `.rift/**`) and paths outside the repo root (symlink-resolved) cannot be auto-approved. Repo-local `.rift/policy.toml` files require explicit SHA-256 trust confirmation (`~/.config/rift/policy-trust`).
 
-Usage: `rift agent-event working|waiting|done|idle|error [--agent claude|codex|gemini|opencode|aider|cursor] [--pane ID] [--message TEXT] [--cwd DIR] [--verbose]`. Without a state, the hook name in the JSON payload decides (`Notification`, `Stop`, `UserPromptSubmit`).
-
-### Codex, Gemini and others
-
-- **Codex CLI**: its `notify` setting runs a program with a JSON argument when a turn completes. In `~/.codex/config.toml`: `notify = ["rift", "agent-event", "done", "--agent", "codex"]`. Approval prompts ("Would you like to run the following command?", "Allow command?") are recognised from the screen. Recent versions can also send terminal (OSC 9) notifications for approvals and completed turns; Rift reads those when enabled.
-- **Gemini CLI, opencode, Aider, Cursor CLI**: detected and tracked from output, the title and their approval prompts (`Allow execution of`, `Allow once / Allow always`, `(Y)es/(N)o`, `Run (once)`). If your version has a hook or notification command, point it at `rift agent-event` as above. The prompt patterns live in one table (`APPROVAL_PATTERNS` in `src/agents/state.rs`); add your own with `approval_patterns`.
-
-### Configuration
+<details>
+<summary>Example <code>~/.config/rift/policy.toml</code></summary>
 
 ```toml
-[agents]
-enabled = true            # false: no detection, dock, badges or notifications
-notify = true             # desktop notification + dock badge
-sound = false             # play the system sound with notifications
-default_agent = "claude"  # used by "Agent Layout" (default: first installed)
-approval_patterns = ["ship it?"]   # extra case-insensitive prompt substrings
-dock_cols = 40            # Mission Control width in columns (default 34; saved when you drag the edge)
+[autopilot]
+countdown_ms = 1500        # 0 = immediate; user policy only
+
+[policy]
+defaults = true            # built-in safe read/test/in-repo-edit defaults
+
+[[rule]]
+id = "make-test"
+tool = "bash"              # bash | edit | write | file | read | web_fetch | mcp
+program = "make"
+subcommand = ["test", "lint"]
+without_flags = ["--prod"]
+action = "approve"         # approve | deny | ask
+reason = "safe in this repo"
+
+[[rule]]
+id = "codex-docs"
+tool = ["edit", "write"]
+agent = "codex"
+paths = ["{repo}/docs/**"]
+action = "approve"
+
+[[rule]]
+id = "no-secret-greps"
+tool = "bash"
+program = ["rg", "grep"]
+command = "* password*"
+action = "deny"
+reason = "do not search for passwords"
 ```
 
-## Keyboard shortcuts
+</details>
 
-macOS bindings. On Linux, the `Cmd+Shift+…` shortcuts use `Ctrl+Shift+…`. You can also search any action in the command palette (`Cmd+P`).
+### Agent Lifecycle Hooks (`rift agent-event`)
 
-**Essentials**
+Screen heuristics work out of the box, and hooks make state transitions instantaneous over Rift's Unix socket using `$RIFT_PANE_ID`:
 
-| Shortcut | Action |
+- **Claude Code (`~/.claude/settings.json`):**
+  ```json
+  {
+    "hooks": {
+      "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "rift agent-event working" }] }],
+      "Notification":     [{ "hooks": [{ "type": "command", "command": "rift agent-event waiting" }] }],
+      "Stop":             [{ "hooks": [{ "type": "command", "command": "rift agent-event done" }] }]
+    }
+  }
+  ```
+- **Antigravity (`agy`):** Pipe camelCase hook payloads (`hookEventName`: `PreInvocation`, `PreToolUse`, `PostToolUse`, `Notification`, `Stop`, `SessionStart`) directly into `rift agent-event` — Rift auto-detects `agy` from `transcriptPath` and maps `lastUserInput` / `cwd` automatically.
+- **Codex CLI (`~/.codex/config.toml`):** `notify = ["rift", "agent-event", "done", "--agent", "codex"]`
+- **Any built-in or custom agent:** `rift agent-event working|waiting|done|idle|error [--agent <slug>] [--pane ID] [--message TEXT] [--cwd DIR] [--verbose]` (exits `0` silently if Rift isn't running so hooks never fail an agent).
+
+---
+
+## Features
+
+### Commercial-Grade UX, Search & Preferences
+
+| | |
 |---|---|
-| `Cmd+P` | Command palette |
-| `Cmd+K` | Ask AI about this (selection / block / screen) |
-| `Cmd+Shift+A` | AI chat sidebar |
-| `Cmd+Shift+;` | Agent Mission Control dock |
-| `Cmd+Shift+.` | Jump to the next agent that needs you |
-| `Tab` / `Esc` | Accept / dismiss an inline fix suggestion |
-| `# …` + `Enter` | Natural language → command |
-| `Cmd+Y` | History search |
-| `Cmd+F` | Find in scrollback |
-| `Cmd+.` | Autocomplete (`Ctrl+Space` also works, but only at a shell prompt) |
-| `Cmd+,` | Preferences |
-| `Cmd+C` / `Cmd+V` / `Cmd+A` | Copy / paste / select all |
-| `Cmd+=` / `Ctrl+-` / `Cmd+0` | Font size up / down / reset |
+| **Upgraded Regex & Case-Sensitive Find (`Cmd+F`):** Anchored cleanly below the tab bar with clickable `Aa` (case) and `.*` (regex) toggles, live invalid-regex diagnostics, O(log M) binary-search visible match slicing, query preservation on reopen, selection seeding, and full IME input support. | <img src="docs/screenshots/search-regex.png" alt="Upgraded scrollback Find bar anchored below the tab bar with Aa case-sensitive and .* regex toggles matching WARN, ERROR, and 429 across scrollback" width="440"> |
+| **Live-Synced Preferences (`Cmd+,`) & Topmost Toasts:** Edit theme, font size, grid defaults, scrollback, `copy_on_select`, `scroll_on_input`, `option_as_meta`, `shift_enter`, and inspect live keybindings and version info across **Look, Term, FX, AI, Keys, and About**. Severity-coded **Toasts** (`Info`, `Success`, `Warning`, `Danger`) render on a dedicated topmost layer above overlays and below blocking modals. | <img src="docs/screenshots/preferences.png" alt="Live-synced Preferences panel (Look, Term, FX, AI, Keys, About) alongside a topmost Toast notification showing Saved config.toml and rift v0.5.0 (wgpu GPU)" width="440"> |
 
-**Blocks**
+- **Unified Modal Stack:** Single focus/input-capture layer across overlays, menus, and blocking dialogs — zero ghost modals and zero mouse click-through leaks.
+- **Full CJK / IME & Multilingual Input:** Native inline preedit with clause underlines and caret anchoring across the terminal, Find bar, and Mission Control composers, plus automatic Nerd Font / Powerline / CJK font fallback.
+- **Native Clipboard & Full Mouse Protocol:** Direct macOS `NSPasteboard` integration (Wayland `wl-copy`/`wl-paste` and `xsel`/`xclip` on Linux), full DEC mouse reporting (`1000` / `1002` / `1003`, SGR 1006 / X10 encodings, modifier encoding, wheel-under-cursor), and Kitty keyboard protocol support.
+- **Multi-Monitor DPI & Drag-and-Drop:** Instant `ScaleFactorChanged` glyph & layout rescaling across Retina/external displays; dropping files or folders onto a pane inserts properly shell-escaped paths.
+- **Scrollable Overflow Tab Bar & Safe Quit:** Tabs enforce a readable minimum width with left/right scroll chevrons when overflowing, inline double-click rename, drag reorder, right-click tab context menu, automatic session restore, and `Cmd+Q` running-process confirmation so work is never lost accidentally.
 
-| Shortcut | Action |
+### Command Blocks & Safe Rerun (`ExecPreview`)
+
+Auto-injected OSC 133 / OSC 7 hooks for **zsh, bash, and fish** (without ever modifying your rc files) group every command and its output into interactive blocks with exit-code gutters, duration chips, folding, navigation (`Cmd+Shift+↑/↓`), and a hover toolbar (copy command, copy output, ask AI, fold, and **safe rerun** routed through Preview-Then-Accept).
+
+| | |
 |---|---|
-| `Cmd+Shift+↑` / `Cmd+Shift+↓` | Previous / next block |
-| `Cmd+Shift+C` | Copy output of the current block |
-| `Cmd+C` (block selected) | Copy that block's output |
+| <img src="docs/screenshots/blocks.png" alt="Command blocks with green and red exit-code gutters, duration chips, and hover toolbar" width="440"> | <img src="docs/screenshots/preview-accept.png" alt="Preview-Then-Accept modal flagging a critical command and requiring typed yes confirmation" width="440"> |
 
-**Windows, tabs and panes**
+### Splits, Tabs & Sessions
 
-Every window has its own tabs, panes and docks; the agent registry, MCP server and workflows are shared by all windows. A new window opens in the focused pane's working directory, closing a window's last tab or pane closes the window (with a confirmation if processes are still running), and closing the last window quits. Open windows, their tabs, splits and positions are restored on the next launch.
+Recursive horizontal/vertical splits with geometric focus, zoom, equalize, swap, drag-resize, and multi-window support. Windows, tabs, split ratios, working directories, and agent task queues restore automatically on relaunch (`restore_session = true`).
 
-| Shortcut | Action |
+<img src="docs/screenshots/splits.png" alt="Four split panes across tabs with scrollable overflow tab bar" width="840">
+
+### Built-In AI Workbench
+
+| | |
 |---|---|
-| `Cmd+N` | New window (File → New Window) |
-| `Cmd+Alt+W` | Close window (File → Close Window; the close button does the same) |
-| `Cmd+Shift+T` | New tab |
-| `Cmd+Shift+W` | Close tab (the last tab closes the window) |
-| `Cmd+Shift+[` / `Cmd+Shift+]` | Previous / next tab |
-| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Cycle tabs |
-| `Cmd+D` | Split right |
-| `Cmd+Shift+D` | Split down |
-| `Cmd+W` | Close pane (the last pane closes the window) |
-| `Cmd+Shift+Enter` | Zoom pane |
-| `Cmd+Ctrl+=` | Equalize panes |
-| `Cmd+[` / `Cmd+]` | Previous / next pane |
-| `Cmd+Alt+Arrow` (or `Alt+Arrow`) | Focus pane in that direction |
-| `Cmd+Ctrl+Arrow` | Resize pane |
-| `Cmd+Ctrl+Shift+Arrow` | Swap pane |
+| **Docked AI Chat (`Cmd+Shift+A`):** Streaming sidebar docked beside your panes. Works with OpenAI-compatible APIs (DeepSeek, OpenAI, GLM…) or 100% offline with Ollama. | <img src="docs/screenshots/ai-chat.png" alt="AI chat sidebar docked on the right streaming a response" width="420"> |
+| **Ask About This (`Cmd+K`):** Context-aware popover anchored to your selection, hovered block, last block, or screen. | <img src="docs/screenshots/cmdk.png" alt="Cmd+K inline AI popover anchored to a command block" width="420"> |
+| **Inline Fixes:** When a command fails, Rift surfaces a corrected command inline at the prompt (`Tab` accept, `Esc` dismiss). | <img src="docs/screenshots/fix-suggestion.png" alt="Failed cargo build showing an inline AI fix suggestion bar" width="420"> |
+| **`# natural language`:** Type `# find the 10 largest files` (or `# 找出占空间最大的10个文件`) and press Enter — Rift types the generated command into your prompt for review and never auto-executes it. | <img src="docs/screenshots/nl-command.png" alt="Natural language # prompt translated into a shell command" width="420"> |
 
-**Browser**
+Also included: **Advisor** (second-opinion command risk review), **Teaching Mode** (`Cmd+Shift+L`, line-by-line command breakdown before execution), and opt-in local **Observer** workflow insights (`Cmd+Shift+N`).
 
-| Shortcut | Action |
+### Command Palette, Built-In Browser, Effects & Tutorials
+
+| | |
 |---|---|
-| `Cmd+Shift+B` | Toggle browser panel |
-| `Cmd+L` | Focus address bar |
-| `Cmd+R` | Reload |
-| `Cmd+[` / `Cmd+]` | Back / forward (when the browser has focus) |
-| `Cmd+W` | Close browser (when the browser has focus) |
-| `Cmd`+click a link | Open it inside Rift |
+| **Command Palette (`Cmd+Shift+P` / `Cmd+P`):** Frecency-ranked fuzzy search plus parameterized commands (`theme`, `font`, `open`, `ssh`, `cd`, `agent`, `workflow`, `>`, `?`). | <img src="docs/screenshots/palette.png" alt="Command palette with fuzzy search results" width="420"> |
+| **Built-In Browser (`Cmd+Shift+B`):** Resizable docked WebView panel (`--features webview`) with smart URL/search bar and `Cmd`+click link opening inside Rift. | <img src="docs/screenshots/browser.png" alt="Built-in browser panel docked beside the terminal" width="420"> |
+| **6 Built-In Screen Effects (`Ctrl+Shift+1…6`):** CRT, Glitch, Neon Glow, Matrix Rain, Amber, and Hologram, paired with **`rift-neon`** + 9 bundled themes (`catppuccin-mocha`, `hacker-green`, `dracula`, `nord`, `solarized-dark`, `tokyo-night`, `cyberpunk`, `gruvbox`, `monokai`). | <img src="docs/screenshots/effects-crt.png" alt="CRT screen effect with scanlines and curvature" width="420"> |
+| **Live System HUD (`Cmd+Shift+H`) & Interactive Tutorials (`rift --demo list`):** Non-blocking CPU/memory/disk/git/uptime HUD strip and interactive keymap-aware asciinema tutorials (`Help → Tutorials…`). | <img src="docs/screenshots/hud.png" alt="System HUD strip showing CPU, memory, disk, git status, and uptime" width="420"> |
 
-**Tools**
+<img src="docs/screenshots/tutorials.png" alt="Interactive tutorial player showing key overlays, captions, and playback controls" width="840">
 
-| Shortcut | Action |
+---
+
+## Core Reliability & Async Dev Tools
+
+Rift ships with **32 built-in developer tools** engineered so slow shells, network mounts, or hung subprocesses can never freeze the UI:
+
+- **Unified PGID-Timeout Background Runner (`src/tools/bg_cmd.rs`):** Every dev-tool command runs asynchronously in its own Unix process group (`process_group(0)`) with bounded concurrent stdout/stderr draining, single-flight generation deduplication, cooperative cancellation, and `SIGHUP → grace → SIGKILL` group teardown. Powers **Git Panel, CI/CD Panel, Docker Panel, Port Dashboard, SSH Tunnels, Process Tree, Network Monitor, System Info, HUD, and File Manager** — all wired to the active pane's live CWD and PID.
+- **Hardened SSH (`russh`):** Native `SSH_AUTH_SOCK` agent authentication, `~/.ssh/known_hosts` host-key verification (prompts on unknown keys, flags changed keys as MITM), and non-blocking I/O backpressure.
+- **WASM Plugin Sandboxing (`--features plugins`):** `wasmtime`-based plugin host hardened with fuel metering and strict memory bounds.
+- **MCP Server Hardening (`rift mcp`):** Zero-window safety, umask-free `0600` Unix socket bind, UID peer verification, 20 req/s per-client rate limiting, secret redaction on all reads, and `Preview-Then-Accept` gating on `run_command`.
+- **Atomic Persistence:** `config.toml` and `session.json` write to PID+sequence-unique temporary files followed by atomic `rename` (zero partial writes, zero multi-instance `.tmp` races), merging config edits while preserving comments and secrets.
+- **Rich Shell History (`Cmd+Y`):** Full `~/.zsh_history` un-metafy decoding alongside Fish and Bash history parsing.
+- **Private Rotated Audit Log (`Cmd+Shift+U`):** Written with `0600` permissions to `~/.config/rift/audit.log`, secret-redacted by default, and auto-rotated at 10 MiB (`audit.log.1`).
+- **URL Scheme Validation:** Strict scheme allowlisting before launching external or embedded browser URLs.
+
+---
+
+## Built-In MCP Server (`rift mcp`)
+
+Connect external coding agents to your live Rift panes via the [Model Context Protocol](https://modelcontextprotocol.io):
+
+```bash
+# Claude Code
+claude mcp add rift -- rift mcp
+```
+
+```toml
+# Codex (~/.codex/config.toml)
+[mcp_servers.rift]
+command = "rift"
+args = ["mcp"]
+```
+
+| Tool / Resource | Description |
 |---|---|
-| `Cmd+Shift+S` | SSH manager |
-| `Cmd+Shift+H` | HUD |
-| `Cmd+Shift+Z` (macOS) · `Ctrl+Shift+Z` | Time Warp |
-| `Cmd+Shift+G` | Git panel |
-| `Cmd+Shift+O` | Docker panel |
-| `Cmd+Shift+I` | CI/CD panel |
-| `Cmd+Shift+E` | File manager |
-| `Cmd+Shift+X` | Regex playground |
-| `Cmd+Shift+Y` | Command heatmap |
-| `Cmd+Shift+R` | Toggle recording (asciinema) |
-| `Cmd+Shift+M` | Secret masking |
-| `Cmd+Shift+U` | Audit log |
-| `Cmd+Shift+L` | Teaching mode |
-| `Cmd+Shift+N` | Observer summary |
-| `Cmd+Shift+P` | Broadcast input to all panes |
-| `Cmd+Shift+K` | Compare pane output |
-| `Cmd+Alt+K` | Clear buffer |
-| `Ctrl+Cmd+F` | Full screen |
-| `Cmd+Shift+?` | Welcome guide |
+| `list_panes` | Tabs and panes: id, title, cwd, running command, dimensions, focus |
+| `read_pane` | Last N rows (optional scrollback), ANSI stripped and secrets redacted |
+| `list_blocks` / `read_block` | Recent OSC 133 command blocks and block output (64 KB tail cap) |
+| `search_scrollback` | Case-insensitive search over redacted scrollback with surrounding lines |
+| `run_command` | Requests approval in pane (Default: **Deny**); critical commands never auto-approve |
+| `rift://pane/{id}/screen`, `…/blocks` | Live pane screen and block MCP resources |
 
-**Effects:** `Ctrl+Shift+1` CRT · `2` Glitch · `3` Neon Glow · `4` Matrix Rain · `5` Amber · `6` Hologram · `Ctrl+Shift+0` off. Effects use `Ctrl`, not `Cmd`, because macOS reserves `Cmd+Shift+3/4/5` for screenshots. They are also under **View → Effects**.
+Configure in `~/.config/rift/config.toml` under `[mcp]` (`enabled = true`, `allow_run = "ask" | "never"`). Listens on `~/.config/rift/mcp.sock` (`0600`, override with `RIFT_MCP_SOCK`), verified by peer UID, and audited in **Command Palette → MCP Activity**.
+
+---
+
+## How It Compares
+
+| | **Rift** | Ghostty | Warp | iTerm2 |
+|---|---|---|---|---|
+| Open source | ✅ MIT | ✅ MIT | ❌ | ✅ GPL |
+| Native app | ✅ Rust | ✅ Zig | ✅ Rust | ✅ Obj-C |
+| GPU rendering | ✅ Default (`wgpu`) + CPU fallback | ✅ | ✅ | ✅ Metal |
+| Zero account / telemetry | ✅ | ✅ | ◐ AI needs login | ✅ |
+| AI Coding Agent Mission Control | ✅ 14 built-in + custom | ❌ | ◐ Warp-only | ❌ |
+| Multi-agent Git worktree workflows | ✅ Best-of-N, Write & Review, Queue | ❌ | ❌ | ❌ |
+| Command blocks (OSC 133) | ✅ | ❌ | ✅ | ◐ marks |
+| Built-in AI chat / `# NL` / auto-fix | ✅ BYOK + Ollama | ❌ | ✅ | ◐ plugin |
+| Dangerous-command preview | ✅ Preview-Then-Accept | ❌ | ❌ | ❌ |
+| Built-in async dev tools & browser | ✅ 32 tools + WebView | ❌ | ❌ | ◐ |
+| Screen effects / shaders | ✅ 6 built-in | ✅ custom shaders | ❌ | ❌ |
+| Platforms | macOS, Linux | macOS, Linux | macOS, Linux, Windows | macOS |
+
+<sub>✅ yes · ◐ partial · ❌ no. Based on public docs as of 2026. Open an issue if anything is outdated.</sub>
+
+---
+
+## Quickstart
+
+Download a prebuilt macOS `.dmg` or Linux tarball from [Releases](https://github.com/overkazaf/rift/releases), or build from source with stable Rust:
+
+```bash
+git clone https://github.com/overkazaf/rift.git
+cd rift
+
+# Default release build (GPU wgpu renderer enabled by default)
+cargo build --release
+./target/release/rift
+
+# Full build with built-in WebView browser panel (needs WebKitGTK on Linux)
+cargo build --release --features gpu,webview
+
+# Lightweight CPU-only build (softbuffer fallback, zero GPU dependencies)
+cargo build --release --no-default-features
+```
+
+### macOS App Bundle
+
+Creates `target/Rift.app` with generated `.icns`, `Info.plist` synced to `Cargo.toml`, and build sanity checks (version + WebKit linkage):
+
+```bash
+./scripts/bundle_macos.sh            # build + package target/Rift.app
+./scripts/bundle_macos.sh --install  # also replace /Applications/Rift.app
+open target/Rift.app
+```
+
+### Feature Flags
+
+| Feature | Default | What it enables |
+|---|:---:|---|
+| `gpu` | **On** | `wgpu` GPU-first renderer (glyph atlas, instanced quads, ligatures, GPU effects) |
+| `webview` | Off | Built-in docked browser panel (`wry`; requires WebKitGTK on Linux) |
+| `plugins` | Off | Experimental `wasmtime` WASM plugin host (fuel + memory bounds) |
+
+### CLI & Self-Upgrade
+
+```bash
+rift --help                # usage & options
+rift --version             # print version
+rift --config PATH         # load/save a specific config.toml
+rift --list-keybindings    # print active keybindings table (including custom overrides)
+rift --demo list           # list built-in interactive tutorials (or pass FILE.cast)
+
+rift upgrade               # upgrade to latest GitHub Release (SHA-256 verified)
+rift upgrade --list        # list all releases
+rift upgrade --check       # check only (exit 10 when an update is available)
+rift upgrade 0.5.0         # install a specific version
+```
+
+Opt in to quiet once-a-day update checks via `[general] check_updates = true` (disabled by default).
+
+---
+
+## AI Setup & Configuration
+
+Config lives at `~/.config/rift/config.toml` (or `--config PATH`). Cloud AI stays off until you configure `[llm]` or accept the one-time consent prompt (`[ai] consent = "cloud" | "local" | "declined"`). Secrets are redacted before any text is sent.
+
+```toml
+[general]
+theme = "rift-neon"      # rift-neon + 9 built-in themes
+renderer = "auto"        # "auto" | "gpu" | "cpu" (override with RIFT_RENDERER=...)
+font_ligatures = true    # default: on on GPU, off on CPU
+restore_session = true
+copy_on_select = false
+scroll_on_input = true
+
+[llm]
+provider = "openai"      # "openai" | "glm" | "ollama"
+model    = "deepseek-chat"
+api_url  = "https://api.deepseek.com"
+# api_key = "..."        # optional; falls back to $DEEPSEEK_API_KEY / $OPENAI_API_KEY / $ZHIPUAI_API_KEY
+
+# Or run 100% offline with Ollama:
+# provider = "ollama"
+# model    = "llama3.2"
+# api_url  = "http://localhost:11434"
+
+[ai]
+auto_fix = true          # inline fix suggestion on failed commands
+nl_hash  = true          # "# ..." at prompt -> generated command
+
+[agents]
+enabled = true
+notify = true            # desktop notification + dock badge
+sound = false
+default_agent = "claude" # claude | codex | gemini | agy | pi | ... or custom slug
+dock_cols = 40
+approval_patterns = ["ship it?"]
+
+[security]
+osc52 = "write-only"     # "write-only" (default, <=100 KB + toast) | "allow" | "deny"
+```
+
+Run with `RIFT_PROFILE=1` to print per-phase frame timings every 120 frames, or `RIFT_RENDERER=cpu|gpu|auto` to override the renderer.
+
+---
+
+## Keyboard Shortcuts
+
+Commercial-standard macOS and Linux defaults (defined in `src/app/keymap.rs`). Override or unbind any action under `[keybindings]` in `config.toml`, or run `rift --list-keybindings` to inspect your active map.
+
+### Essentials
+
+| Action | macOS | Linux |
+|---|---|---|
+| Command palette | `Cmd+Shift+P` or `Cmd+P` | `Ctrl+Shift+P` or `Super+P` |
+| Preferences | `Cmd+,` or `Cmd+Shift+,` | `Ctrl+Shift+,` |
+| Search scrollback (`Aa` / `.*`) | `Cmd+F` or `Cmd+Shift+F` | `Ctrl+Shift+F` or `Super+F` |
+| Smart history search | `Cmd+Y` | `Ctrl+Alt+R` |
+| Autocomplete | `Cmd+.` (or `Ctrl+Space` at prompt) | `Ctrl+Shift+Space` |
+| Copy / Paste / Select all | `Cmd+C` / `Cmd+V` / `Cmd+A` | `Ctrl+Shift+C` / `Ctrl+Shift+V` / `Super+A` |
+| Font zoom in / out / reset | `Cmd+=` / `Cmd+-` / `Cmd+0` | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` |
+| Clear terminal scrollback | `Cmd+Alt+K` | `Ctrl+Shift+Backspace` |
+| Quit (confirms if busy) | `Cmd+Q` | `Ctrl+Shift+Q` |
+
+### AI & Agent Mission Control
+
+| Action | macOS | Linux |
+|---|---|---|
+| Agent Mission Control dock | `Cmd+Shift+;` | `Ctrl+Shift+;` |
+| Jump to next waiting agent | `Cmd+Shift+.` | `Ctrl+Shift+.` |
+| Review changes since checkpoint | `Cmd+Shift+J` | `Ctrl+Shift+J` |
+| Docked AI chat sidebar | `Cmd+Shift+A` | `Ctrl+Shift+A` |
+| Ask AI about selection / block | `Cmd+K` | — |
+| Accept / dismiss inline fix | `Tab` / `Esc` | `Tab` / `Esc` |
+| Natural language → command | `# …` + `Enter` | `# …` + `Enter` |
+
+### Windows, Tabs, Panes & Blocks
+
+| Action | macOS | Linux |
+|---|---|---|
+| New tab / Close tab | `Cmd+T` (`Cmd+Shift+T`) / `Cmd+Shift+W` | `Ctrl+Shift+T` / `Ctrl+Shift+W` |
+| Jump to tab 1–8 / 9th (last) | `Cmd+1` … `Cmd+9` | `Alt+1` … `Alt+9` |
+| Previous / Next tab | `Cmd+Shift+[` / `]` · `Ctrl+(Shift+)Tab` | `Ctrl+Shift+[` / `]` · `Ctrl+(Shift+)Tab` |
+| New window / Close window | `Cmd+N` / `Cmd+Alt+W` | `Super+N` / `Ctrl+Alt+Shift+W` |
+| Split right / Split down | `Cmd+D` / `Cmd+Shift+D` (`Cmd+Shift+-`) | `Super+D` / `Ctrl+Shift+D` |
+| Close pane | `Cmd+W` | `Cmd+W` |
+| Focus pane (geometric / cycle) | `Cmd+Alt+Arrows` · `Cmd+[` / `Cmd+]` | `Alt+Arrows` |
+| Resize / Swap pane | `Cmd+Ctrl+Arrows` / `Cmd+Ctrl+Shift+Arrows` | `Cmd+Ctrl+Arrows` / `Cmd+Ctrl+Shift+Arrows` |
+| Zoom / Equalize panes | `Cmd+Shift+Enter` / `Cmd+Ctrl+=` | `Cmd+Shift+Enter` / `Cmd+Ctrl+=` |
+| Previous / Next command block | `Cmd+Shift+↑` / `Cmd+Shift+↓` | `Ctrl+Shift+↑` / `Ctrl+Shift+↓` |
+
+### Dev Tools, Browser & Effects
+
+| Action | macOS | Linux |
+|---|---|---|
+| Built-in browser panel | `Cmd+Shift+B` | `Ctrl+Shift+B` |
+| SSH manager / HUD / Time Warp | `Cmd+Shift+S` / `H` / `Z` | `Ctrl+Shift+S` / `H` / `Z` |
+| Git / Docker / CI/CD panels | `Cmd+Shift+G` / `O` / `I` | `Ctrl+Shift+G` / `O` / `I` |
+| File manager / Regex / Heatmap | `Cmd+Shift+E` / `X` / `Y` | `Ctrl+Shift+E` / `X` / `Y` |
+| Recording / Secret mask / Audit log | `Cmd+Shift+R` / `M` / `U` | `Ctrl+Shift+R` / `M` / `U` |
+| Teaching mode / Observer / Compare | `Cmd+Shift+L` / `N` / `K` | `Ctrl+Shift+L` / `N` / `K` |
+| Broadcast input to all panes | `Cmd+Alt+I` | `Ctrl+Alt+I` |
+| Welcome guide / shortcut help | `Cmd+Shift+/` (`Cmd+Shift+?`) | `Ctrl+Shift+/` |
+| Effects (CRT / Glitch / Neon / Matrix / Amber / Holo / Off) | `Ctrl+Shift+1…6` · `Ctrl+Shift+0` | `Ctrl+Shift+1…6` · `Ctrl+Shift+0` |
+| Effect intensity `+` / `-` | `Ctrl+Shift+=` / `Ctrl+Shift+-` | `Ctrl+Shift+=` / `Ctrl+Shift+-` |
+
+---
 
 ## Architecture
 
-About 40k lines of Rust across roughly 125 files. Single binary.
+~114k lines of Rust across ~234 source files, compiling into a single native binary.
 
 ```
 src/
-├── main.rs              CLI args, event loop bootstrap
-├── app/                 App state + input routing (shortcuts, panes, tabs, mouse, IME, overlays, lifecycle)
-├── terminal/            VT parser (vte), grid, scrollback, OSC 133/7 semantic marks, Kitty inline images
-├── renderer/            softbuffer CPU renderer with damage tracking, optional wgpu GPU path, font fallback
-├── window/              WindowManager, tabs, recursive split tree, panes, selection
-├── shell_integration/   Embedded zsh/bash/fish hooks + auto-injection (never touches rc files)
-├── blocks_ui/           Warp-style command blocks: gutter, chips, hover toolbar, folding, navigation
-├── agents/              Mission Control: detection, dock, approvals, metrics, autopilot policy, New Agent + worktrees
-├── review/              Change Review: per-turn checkpoints (git trees), diff overlay, revert
-├── workflow/            Workflows: best of N + compare/merge, write & review, fix tests, task queues, workflows.toml
-├── mcp/                 Built-in MCP server: Unix socket, `rift mcp` stdio bridge, tools, approval flow
-├── ai/                  LLM backends, chat sidebar (streaming), inline Cmd+K / fix / # NL, advisor, observer
-├── network/             SSH (russh), built-in browser chrome + WebView (wry)
-├── tools/               Command palette, exec preview, time warp, HUD, git/docker/CI panels, history, recording…
-├── ui/                  UI kit (design tokens, widgets), menu bar, tab bar, preferences, welcome, context menu
-├── effects/             Screen effects (CRT, Neon, Matrix, Hologram, Glitch, Amber)
-├── config/              config.toml parsing, themes (rift-neon + 9)
-├── plugin/              Experimental WASM plugin host (feature `plugins`)
-└── platform/            macOS integration (transparency, native bits)
+├── main.rs              CLI dispatch (mcp, agent-event, upgrade, --demo, --list-keybindings), RLIMIT_NOFILE
+├── pty.rs               Zero-idle-wakeup self-pipe PTY reader, pooled buffers, process groups
+├── app/                 Event loop, unified modal stack, keymap, mouse, IME, tabs, panes, overlays
+├── terminal/            VT parser, SWAR ASCII & fast-SGR fastpaths, reflow, OSC 133/7/8/52, Kitty images/keys
+├── renderer/            GPU-first wgpu pipeline (SharedGpuDevice, zero-upload path, scroll reuse), CPU fallback, shaping
+├── window/              Multi-window manager, tabs, recursive split tree, selection
+├── shell_integration/   Embedded zsh/bash/fish OSC 133/7 hooks (never touches rc files)
+├── blocks_ui/           Command blocks: gutter, chips, hover toolbar, folding, safe rerun
+├── agents/              14 built-in specs, [agents.custom.*] registry, Mission Control dock, metrics, Autopilot policy
+├── review/              Per-turn git-tree checkpoints, diff overlay, revert
+├── workflow/            Best-of-N + compare/merge, Write & Review, Fix Tests, task queues, workflows.toml
+├── mcp/                 Hardened Unix-socket MCP server & `rift mcp` stdio bridge
+├── ai/                  LLM backends (OpenAI-compatible, GLM, Ollama), streaming chat, Cmd+K, auto-fix, # NL
+├── network/             russh SSH (SSH_AUTH_SOCK + known_hosts) & wry WebView browser panel
+├── tools/               PGID-timeout bg_cmd runner + 32 async dev tools (Git, Docker, CI, HUD, TimeWarp, Search…)
+├── ui/                  UI kit, topmost severity Toasts, scrollable TabBar, live Preferences, menus, confirm modals
+├── effects/             6 screen shaders/effects (CRT, Glitch, Neon, Matrix, Amber, Hologram)
+├── config/              Atomic merge-preserving config.toml, themes (rift-neon + 9)
+├── plugin/              Fuel-metered WASM plugin host (feature `plugins`)
+└── platform/            macOS native NSPasteboard, transparency & app integration
 ```
 
-## Roadmap
-
-**Done**
-- Damage-tracked rendering, optional wgpu backend, IME, font fallback
-- Shell integration with auto-injected hooks for zsh, bash and fish
-- Command blocks: chips, hover toolbar, folding, navigation
-- Recursive splits, tabs, session restore
-- Command palette, built-in browser, Preview-Then-Accept, power tools
-
-**In progress**
-- AI: docked chat, `Cmd+K`, inline fixes, `# natural language`, Advisor, Teaching mode, Observer insights
-- Real screenshots and demo recordings for the website and README
-
-**Next**
-- Prebuilt, signed releases for macOS; Linux packages
-- Broader Linux testing
-- Config docs and theme customization guide
-- Plugin API stabilization
-
-Windows is not planned for the near term.
+---
 
 ## Contributing
 
-Issues and PRs are welcome.
+Issues and PRs are welcome!
 
-1. Fork and create a branch.
-2. `cargo build` (add `--features gpu,webview` to exercise those paths) and `cargo test`.
-3. Keep changes focused and describe what you tested. Screenshots help with UI changes.
+1. Fork the repository and create a feature branch.
+2. Run `cargo build` (add `--features gpu,webview` to exercise the browser path) and `cargo test`.
+3. Keep changes focused and include screenshots for UI work.
 
-Found a bug or a wrong claim in the comparison table? [Open an issue](https://github.com/overkazaf/rift/issues).
+Found a bug or an inaccurate detail? [Open an issue](https://github.com/overkazaf/rift/issues).
 
 ## Support
 
-Rift is built by one person, in the open. If it saves you time, [**star the repo**](https://github.com/overkazaf/rift) or [**buy me a coffee on Ko-fi**](https://ko-fi.com/john5555555555).
+Rift is built in the open. If it speeds up your terminal or agent workflows, [**star the repo**](https://github.com/overkazaf/rift) or [**buy me a coffee on Ko-fi**](https://ko-fi.com/john5555555555).
 
 ## License
 

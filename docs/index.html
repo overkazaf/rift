@@ -3,28 +3,25 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Rift — the AI-native terminal that understands your screen</title>
-<meta name="description" content="Rift is a fast, native terminal emulator written in Rust with Warp-style command blocks, a local-first AI that reads your screen, mission control for AI coding agents, and a cyberpunk soul. Open source, MIT, no account.">
-<meta name="theme-color" content="#080a18">
+<title>Rift — GPU-First AI Terminal Workbench &amp; 14-Agent Mission Control</title>
+<meta name="description" content="Rift is a GPU-first wgpu terminal workbench written in Rust with 14 built-in coding agents (including Antigravity agy and pi), 32 non-blocking dev tools, Warp-style command blocks, and a zero-idle-wakeup engine. MIT, local-first, no account.">
+<meta name="theme-color" content="#070914">
 <link rel="icon" type="image/png" href="favicon.png">
 <link rel="apple-touch-icon" href="favicon.png">
 <link rel="canonical" href="https://overkazaf.github.io/rift/">
 
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Rift">
-<meta property="og:title" content="Rift — the AI-native terminal that understands your screen">
-<meta property="og:description" content="Native Rust terminal with command blocks, local-first AI, mission control for Claude Code, Codex and friends, Preview-Then-Accept for dangerous commands, and a cyberpunk soul. Bring your own key. No account.">
+<meta property="og:title" content="Rift — GPU-First AI Terminal Workbench &amp; 14-Agent Mission Control">
+<meta property="og:description" content="GPU-first wgpu terminal in Rust with 14 built-in coding agents (Claude Code, Codex, Gemini, agy, pi &amp; more), 32 async dev tools, zero-idle-wakeup PTY, and local-first AI. MIT, no account.">
 <meta property="og:url" content="https://overkazaf.github.io/rift/">
 <meta property="og:image" content="https://overkazaf.github.io/rift/screenshots/hero.png">
-<meta property="og:image:alt" content="The Rift terminal with command blocks, an inline AI fix suggestion and the AI chat sidebar">
+<meta property="og:image:alt" content="Rift GPU-first terminal workbench with command blocks, inline AI fix suggestion, and docked AI chat sidebar">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="Rift — the AI-native terminal that understands your screen">
-<meta name="twitter:description" content="Native Rust terminal with command blocks, local-first AI and a cyberpunk soul. MIT, no account.">
+<meta name="twitter:title" content="Rift — GPU-First AI Terminal Workbench">
+<meta name="twitter:description" content="GPU-first Rust terminal with 14 coding agents, 32 async dev tools, zero-idle-wakeup PTY, and local-first AI. MIT, no account.">
 <meta name="twitter:image" content="https://overkazaf.github.io/rift/screenshots/hero.png">
 
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;600;800&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="style.css">
 <script src="main.js" defer></script>
 </head>
@@ -36,22 +33,31 @@
     <a class="brand" href="#top" aria-label="Rift home">
       <img src="favicon.png" alt="" width="28" height="28">
       <span>rift</span>
+      <span class="brand-ver">v0.5.0</span>
     </a>
-    <nav aria-label="Primary">
+
+    <nav class="nav-menu" id="nav-menu" aria-label="Primary">
       <ul class="nav-links">
-        <li><a href="#features">Features</a></li>
-        <li><a href="#agents">Agents</a></li>
+        <li><a href="#agents">14 Agents</a></li>
+        <li><a href="#performance">Performance</a></li>
+        <li><a href="#gallery">UI Gallery</a></li>
+        <li><a href="#core">Hardened Core</a></li>
         <li><a href="#compare">Compare</a></li>
         <li><a href="#shortcuts">Shortcuts</a></li>
         <li><a href="#install">Install</a></li>
-        <li><a href="#ai-setup">AI setup</a></li>
-        <li><a href="#faq">FAQ</a></li>
+        <li><a href="#ai-setup">Config</a></li>
       </ul>
     </nav>
-    <a class="btn btn-ghost btn-sm" href="https://github.com/overkazaf/rift">
-      <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16"><path fill="currentColor" d="M8 .25a.75.75 0 0 1 .673.418l1.882 3.815 4.21.612a.75.75 0 0 1 .416 1.279l-3.046 2.97.719 4.192a.75.75 0 0 1-1.088.791L8 12.347l-3.766 1.98a.75.75 0 0 1-1.088-.79l.72-4.194L.818 6.374a.75.75 0 0 1 .416-1.28l4.21-.611L7.327.668A.75.75 0 0 1 8 .25Z"/></svg>
-      Star
-    </a>
+
+    <div class="nav-actions">
+      <a class="btn btn-ghost btn-sm" href="https://github.com/overkazaf/rift">
+        <svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16"><path fill="currentColor" d="M8 .25a.75.75 0 0 1 .673.418l1.882 3.815 4.21.612a.75.75 0 0 1 .416 1.279l-3.046 2.97.719 4.192a.75.75 0 0 1-1.088.791L8 12.347l-3.766 1.98a.75.75 0 0 1-1.088-.79l.72-4.194L.818 6.374a.75.75 0 0 1 .416-1.28l4.21-.611L7.327.668A.75.75 0 0 1 8 .25Z"/></svg>
+        Star
+      </a>
+      <button class="nav-toggle" id="nav-toggle" type="button" aria-label="Toggle navigation menu" aria-expanded="false" aria-controls="nav-menu">
+        <svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18"><path fill="currentColor" d="M2 4h14v1.8H2zm0 4.1h14v1.8H2zm0 4.1h14V14H2z"/></svg>
+      </button>
+    </div>
   </div>
 </header>
 
@@ -59,514 +65,1258 @@
 
 <!-- ───────────────────────── HERO ───────────────────────── -->
 <section class="hero" aria-labelledby="hero-title">
-  <div class="wrap hero-grid">
-    <div class="hero-copy">
-      <p class="eyebrow"><span class="dot" aria-hidden="true"></span> v0.5.0 · open source · MIT · <a href="#features">new: session restore, on by default</a></p>
-      <h1 id="hero-title">The AI-native terminal that <span class="hl">understands your screen</span>.</h1>
-      <p class="lede">Native and fast like Ghostty. Blocks and AI like Warp. But local-first, bring-your-own-key, no account — and with a cyberpunk soul. Rift is a terminal emulator written in Rust.</p>
+  <div class="wrap hero-inner">
+    <div class="hero-top">
+      <p class="eyebrow">
+        <span class="dot" aria-hidden="true"></span>
+        <span>GPU-first <code>wgpu</code> default</span>
+        <span aria-hidden="true">·</span>
+        <span>14 built-in coding agents</span>
+        <span aria-hidden="true">·</span>
+        <span>MIT · Local-first</span>
+      </p>
+      <h1 id="hero-title">The GPU-first terminal workbench for <span class="hl">AI coding agents</span>.</h1>
+      <p class="lede">Native Rust speed powered by a zero-upload <code>wgpu</code> pipeline and a zero-idle-wakeup PTY engine. Orchestrate <strong>14 coding agents</strong> including <code>agy</code> and <code>pi</code>, run <strong>32 non-blocking dev tools</strong>, and keep every byte local — bring your own key, zero accounts, zero telemetry.</p>
       <div class="cta">
-        <a class="btn btn-primary" href="#install">Get Rift</a>
-        <a class="btn btn-ghost" href="#install">Build from source</a>
+        <a class="btn btn-primary" href="#install">Install Rift</a>
+        <a class="btn btn-secondary" href="#agents">Explore 14 Agents</a>
         <a class="btn btn-ghost" href="https://github.com/overkazaf/rift">
           <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
           Star on GitHub
         </a>
       </div>
-      <p class="hero-note">macOS first · Linux builds · <a href="https://ko-fi.com/john5555555555">Support on Ko‑fi</a></p>
+      <p class="hero-note">macOS first · Linux builds · Open source MIT · <a href="https://ko-fi.com/john5555555555">Support on Ko‑fi</a></p>
     </div>
 
-    <!-- Animated terminal demo. Final state is the static fallback (no JS / reduced motion). -->
-    <figure class="term" aria-label="Animated demo of the Rift terminal">
-      <div class="term-bar" aria-hidden="true">
-        <span class="tl r"></span><span class="tl y"></span><span class="tl g"></span>
-        <span class="term-title">rift — ~/code/rift</span>
+    <!-- Key Metrics Strip -->
+    <div class="metrics-strip" role="list" aria-label="Core engineering metrics">
+      <div class="metric-card" role="listitem">
+        <span class="metric-val"><span class="accent-g">0.2</span> ms</span>
+        <span class="metric-label">Keystroke frame time</span>
+        <span class="metric-sub">120×40 · 0.5 ms scroll · 2.1 ms repaint</span>
       </div>
-      <div class="term-body" id="demo">
-        <div class="blk ok" data-step>
-          <p class="line"><span class="ps">❯</span> <span class="nl" data-type># find the 10 largest files</span></p>
-          <p class="hint" data-step>✦ generated from <code>#</code> — review, then Enter to run</p>
-          <p class="line" data-step><span class="ps">❯</span> <span data-type data-fast>du -ah . | sort -rh | head -n 10</span></p>
-          <div class="out" data-step>
-            <p><span class="sz">812M</span> ./target</p>
-            <p><span class="sz">604M</span> ./target/release</p>
-            <p><span class="sz">9.4M</span> ./recordings</p>
-            <p class="more">…</p>
+      <div class="metric-card" role="listitem">
+        <span class="metric-val"><span class="accent-c">0</span> /sec</span>
+        <span class="metric-label">Idle PTY wakeups</span>
+        <span class="metric-sub">Event-driven self-pipe poll(−1)</span>
+      </div>
+      <div class="metric-card" role="listitem">
+        <span class="metric-val"><span class="accent-m">14</span> + ∞</span>
+        <span class="metric-label">Built-in coding agents</span>
+        <span class="metric-sub">Includes agy &amp; pi + custom TOML</span>
+      </div>
+      <div class="metric-card" role="listitem">
+        <span class="metric-val"><span class="accent-y">1,220+</span></span>
+        <span class="metric-label">Automated tests passing</span>
+        <span class="metric-sub">GPU, PTY, UX, agents &amp; security</span>
+      </div>
+    </div>
+
+    <!-- Hero Visual Stage: Real Screenshot + Interactive Demo Toggle -->
+    <div class="hero-stage">
+      <div class="stage-bar">
+        <div class="stage-dots">
+          <span class="tl r" aria-hidden="true"></span>
+          <span class="tl y" aria-hidden="true"></span>
+          <span class="tl g" aria-hidden="true"></span>
+          <span class="stage-title">rift — ~/code/rift · wgpu metal</span>
+        </div>
+        <div class="stage-switch" role="tablist" aria-label="Hero showcase view" data-stage-tabs>
+          <button role="tab" id="stage-tab-shot" aria-controls="stage-panel-shot" aria-selected="true" type="button">Live Workbench</button>
+          <button role="tab" id="stage-tab-demo" aria-controls="stage-panel-demo" aria-selected="false" tabindex="-1" type="button">Interactive Block Demo</button>
+        </div>
+      </div>
+
+      <div class="stage-shot-wrap" role="tabpanel" id="stage-panel-shot" aria-labelledby="stage-tab-shot">
+        <button
+          class="stage-shot-btn"
+          type="button"
+          data-lightbox
+          data-title="Rift Workbench — Command Blocks, Inline Fix &amp; Docked AI Chat"
+          data-caption="GPU-first wgpu rendering with OSC 133 command blocks, exit-code gutters, inline AI fix suggestion bar, and the streaming AI chat sidebar."
+          aria-label="Zoom Rift Workbench hero screenshot"
+        >
+          <img src="screenshots/hero.png" width="1600" height="1000" alt="Rift GPU-first terminal workbench showing command blocks with exit-code gutters, a failed cargo build with inline AI fix suggestion, and the docked AI chat sidebar">
+          <span class="zoom-pill" aria-hidden="true">⤢ Click to inspect</span>
+        </button>
+      </div>
+
+      <div class="term-demo-wrap" role="tabpanel" id="stage-panel-demo" aria-labelledby="stage-tab-demo" hidden>
+        <div id="demo" aria-label="Animated demo of Rift command blocks and inline AI fix">
+          <div class="blk ok" data-step>
+            <p class="line"><span class="ps">❯</span> <span class="nl" data-type># find the 10 largest files</span></p>
+            <p class="hint" data-step>✦ generated from <code>#</code> — typed back into prompt for review, never auto-run</p>
+            <p class="line" data-step><span class="ps">❯</span> <span data-type data-fast>du -ah . | sort -rh | head -n 10</span></p>
+            <div class="out" data-step>
+              <p><span class="sz">812M</span> ./target</p>
+              <p><span class="sz">604M</span> ./target/release</p>
+              <p><span class="sz">9.4M</span> ./recordings</p>
+              <p class="more">…</p>
+            </div>
+            <p class="chips" data-step><span class="chip chip-ok">✓ 0</span><span class="chip">0.42s</span></p>
           </div>
-          <p class="chips" data-step><span class="chip chip-ok">✓ 0</span><span class="chip">0.42s</span></p>
-        </div>
-        <div class="blk fail" data-step>
-          <p class="line"><span class="ps">❯</span> <span data-type>cargo build</span></p>
-          <div class="out" data-step>
-            <p><span class="err">error[E0432]</span>: unresolved import <code>serde</code></p>
-            <p class="dim">&nbsp;--&gt; src/config/mod.rs:3:5</p>
+          <div class="blk fail" data-step>
+            <p class="line"><span class="ps">❯</span> <span data-type>cargo build --release</span></p>
+            <div class="out" data-step>
+              <p><span class="err">error[E0432]</span>: unresolved import <code>serde</code></p>
+              <p class="dim">&nbsp;--&gt; src/config/mod.rs:3:5</p>
+            </div>
+            <p class="chips" data-step><span class="chip chip-fail">✗ 101</span><span class="chip">3.1s</span></p>
           </div>
-          <p class="chips" data-step><span class="chip chip-fail">✗ 101</span><span class="chip">3.1s</span></p>
+          <div class="fix" data-step>
+            <span class="fix-tag">⚡ Inline Fix</span>
+            <code>cargo add serde --features derive</code>
+            <span class="kbd-hint"><kbd>Tab</kbd> accept · <kbd>Esc</kbd> dismiss</span>
+          </div>
+          <p class="line"><span class="ps">❯</span> <span class="cursor" aria-hidden="true"></span></p>
         </div>
-        <div class="fix" data-step>
-          <span class="fix-tag">⚡ Fix</span>
-          <code>cargo add serde --features derive</code>
-          <span class="kbd-hint"><kbd>Tab</kbd> accept · <kbd>Esc</kbd> dismiss</span>
+        <button class="replay-btn" id="replay" type="button" hidden>↻ Replay demo</button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ───────────────────────── 14 AGENTS & MISSION CONTROL ───────────────────────── -->
+<section id="agents" class="section-alt" aria-labelledby="agents-title">
+  <div class="wrap">
+    <div class="section-head">
+      <p class="kicker">AI Agent Mission Control</p>
+      <h2 id="agents-title">14 first-class coding agents, one unified command center.</h2>
+      <p class="section-lede">Every built-in agent and custom TOML entry compiles to the same declarative <code>AgentSpec</code>: automatic process/title detection, approval prompt matching, prompt delivery, clean restart sequences, adaptive idle polling (100&nbsp;ms → 1000&nbsp;ms), and worktree orchestration.</p>
+    </div>
+
+    <!-- Filter + Search Bar -->
+    <div class="agent-toolbar">
+      <div class="filter-pills" role="group" aria-label="Filter coding agents by category">
+        <button class="pill-btn" type="button" data-agent-filter="all" aria-pressed="true">All 14</button>
+        <button class="pill-btn" type="button" data-agent-filter="new" aria-pressed="false">New (8)</button>
+        <button class="pill-btn" type="button" data-agent-filter="frontier" aria-pressed="false">Frontier</button>
+        <button class="pill-btn" type="button" data-agent-filter="open" aria-pressed="false">Open &amp; Local</button>
+        <button class="pill-btn" type="button" data-agent-filter="ide" aria-pressed="false">IDE &amp; Cloud</button>
+      </div>
+      <div class="agent-search-wrap">
+        <label class="sr-only" for="agent-search">Search coding agents</label>
+        <input class="agent-search" id="agent-search" type="search" placeholder="Filter name, binary, flag…" autocomplete="off">
+        <span class="agent-count" id="agent-count" aria-live="polite">Showing 14 of 14 agents</span>
+      </div>
+    </div>
+
+    <!-- 14-Agent Matrix -->
+    <div class="agent-grid" id="agent-grid">
+      <article class="agent-card" data-tags="frontier" data-search="claude code claude-code anthropic positional ctrl-c hooks">
+        <div class="agent-card-head">
+          <span class="agent-glyph" style="--chip-bg:#d97757" aria-hidden="true">C</span>
+          <div class="agent-name-wrap">
+            <h3 class="agent-name">Claude Code</h3>
+            <span class="agent-bin">claude</span>
+          </div>
         </div>
-        <p class="line prompt-idle"><span class="ps">❯</span> <span class="cursor" aria-hidden="true"></span></p>
+        <p class="agent-desc">Full tool-use, edit, plan, and trust approval detection with native hook events and <code>.claude/local</code> auto-discovery.</p>
+        <div class="agent-meta">
+          <span class="meta-tag">positional</span>
+          <span class="meta-tag">2×Ctrl+C</span>
+          <span class="meta-tag">hooks</span>
+        </div>
+      </article>
+
+      <article class="agent-card" data-tags="frontier" data-search="codex openai codex-cli positional ctrl-c notify">
+        <div class="agent-card-head">
+          <span class="agent-glyph" style="--chip-bg:#10a37f" aria-hidden="true">X</span>
+          <div class="agent-name-wrap">
+            <h3 class="agent-name">Codex</h3>
+            <span class="agent-bin">codex</span>
+          </div>
+        </div>
+        <p class="agent-desc">Tracks command/edit confirmations, folder trust dialogs, and <code>codex notify</code> agent events across tabs.</p>
+        <div class="agent-meta">
+          <span class="meta-tag">positional</span>
+          <span class="meta-tag">2×Ctrl+C</span>
+          <span class="meta-tag">notify</span>
+        </div>
+      </article>
+
+      <article class="agent-card" data-tags="frontier" data-search="gemini cli google -i flag ctrl-c">
+        <div class="agent-card-head">
+          <span class="agent-glyph" style="--chip-bg:#4285f4" aria-hidden="true">G</span>
+          <div class="agent-name-wrap">
+            <h3 class="agent-name">Gemini CLI</h3>
+            <span class="agent-bin">gemini</span>
+          </div>
+        </div>
+        <p class="agent-desc">Launches interactive workflows with <code>-i</code>, parses execution &amp; edit approvals, and matches <code>✦ Gemini</code> titles.</p>
+        <div class="agent-meta">
+          <span class="meta-tag">flag: -i</span>
+          <span class="meta-tag">2×Ctrl+C</span>
+        </div>
+      </article>
+
+      <article class="agent-card featured" data-tags="frontier new" data-search="antigravity agy google -i double-ctrl-d ctrl-d hookEventName camelCase">
+        <div class="agent-card-head">
+          <span class="agent-glyph" style="--chip-bg:#6366f1" aria-hidden="true">V</span>
+          <div class="agent-name-wrap">
+            <h3 class="agent-name">Antigravity <span class="badge badge-new">New</span></h3>
+            <span class="agent-bin">agy</span>
+          </div>
+        </div>
+        <p class="agent-desc">First-class support for <code>-i</code> interactive prompts, <code>DoubleCtrlD</code> clean restart, camelCase <code>hookEventName</code> hooks, and <code>.agy/bin</code> lookup.</p>
+        <div class="agent-meta">
+          <span class="meta-tag">flag: -i</span>
+          <span class="meta-tag">2×Ctrl+D</span>
+          <span class="meta-tag">hookEventName</span>
+        </div>
+      </article>
+
+      <article class="agent-card featured" data-tags="open new" data-search="pi pi-coding-agent positional ctrl-c spinner footer cost tokens">
+        <div class="agent-card-head">
+          <span class="agent-glyph" style="--chip-bg:#eb6f92" aria-hidden="true">P</span>
+          <div class="agent-name-wrap">
+            <h3 class="agent-name">pi <span class="badge badge-new">New</span></h3>
+            <span class="agent-bin">pi</span>
+          </div>
+        </div>
+        <p class="agent-desc">Detects <code>π - </code> titles, <code>Working…</code> spinner state, and live <code>↑in ↓out $cost pct%/ctx</code> footer metrics with positional prompt delivery.</p>
+        <div class="agent-meta">
+          <span class="meta-tag">positional</span>
+          <span class="meta-tag">2×Ctrl+C</span>
+          <span class="meta-tag">footer metrics</span>
+        </div>
+      </article>
+
+      <article class="agent-card" data-tags="open" data-search="opencode open-code positional ctrl-c">
+        <div class="agent-card-head">
+          <span class="agent-glyph" style="--chip-bg:#6e7485" aria-hidden="true">O</span>
+          <div class="agent-name-wrap">
+            <h3 class="agent-name">opencode</h3>
+            <span class="agent-bin">opencode</span>
+          </div>
+        </div>
+        <p class="agent-desc">Recognises <code>oc | </code> titles, permission prompts, and <code>.opencode/bin</code> installations with positional prompt launch.</p>
+        <div class="agent-meta">
+          <span class="meta-tag">positional</span>
+          <span class="meta-tag">2×Ctrl+C</span>
+        </div>
+      </article>
+
+      <article class="agent-card" data-tags="open" data-search="aider aider-chat python typed tui ctrl-c">
+        <div class="agent-card-head">
+          <span class="agent-glyph" style="--chip-bg:#54be64" aria-hidden="true">A</span>
+          <div class="agent-name-wrap">
+            <h3 class="agent-name">Aider</h3>
+            <span class="agent-bin">aider</span>
+          </div>
+        </div>
+        <p class="agent-desc">Detects both standalone binary and <code>python -m aider</code>, typing workflow prompts directly once the TUI settles idle.</p>
+        <div class="agent-meta">
+          <span class="meta-tag">typed TUI</span>
+          <span class="meta-tag">2×Ctrl+C</span>
+          <span class="meta-tag">python -m</span>
+        </div>
+      </article>
+
+      <article class="agent-card" data-tags="ide" data-search="cursor cli cursor-agent positional ctrl-c">
+        <div class="agent-card-head">
+          <span class="agent-glyph" style="--chip-bg:#828cff" aria-hidden="true">U</span>
+          <div class="agent-name-wrap">
+            <h3 class="agent-name">Cursor CLI</h3>
+            <span class="agent-bin">cursor-agent</span>
+          </div>
+        </div>
+        <p class="agent-desc">Auto-discovers <code>.cursor/bin</code>, matches run-once and allowlist prompts, and launches tasks positionally.</p>
+        <div class="agent-meta">
+          <span class="meta-tag">positional</span>
+          <span class="meta-tag">2×Ctrl+C</span>
+        </div>
+      </article>
+
+      <article class="agent-card" data-tags="open new" data-search="goose block-goose auto ctrl-c">
+        <div class="agent-card-head">
+          <span class="agent-glyph" style="--chip-bg:#d98207" aria-hidden="true">S</span>
+          <div class="agent-name-wrap">
+            <h3 class="agent-name">Goose <span class="badge badge-new">New</span></h3>
+            <span class="agent-bin">goose</span>
+          </div>
+        </div>
+        <p class="agent-desc">Detects Goose sessions and tool approval prompts, with automatic <code>--help</code> prompt delivery and <code>.goose/bin</code> search.</p>
+        <div class="agent-meta">
+          <span class="meta-tag">auto delivery</span>
+          <span class="meta-tag">2×Ctrl+C</span>
+        </div>
+      </article>
+
+      <article class="agent-card" data-tags="frontier new" data-search="amp sourcegraph auto ctrl-c">
+        <div class="agent-card-head">
+          <span class="agent-glyph" style="--chip-bg:#f34f29" aria-hidden="true">M</span>
+          <div class="agent-name-wrap">
+            <h3 class="agent-name">Amp <span class="badge badge-new">New</span></h3>
+            <span class="agent-bin">amp</span>
+          </div>
+        </div>
+        <p class="agent-desc">Tracks <code>@sourcegraph/amp</code> sessions, tool-call approvals, and <code>.amp/bin</code> binaries across panes.</p>
+        <div class="agent-meta">
+          <span class="meta-tag">auto delivery</span>
+          <span class="meta-tag">2×Ctrl+C</span>
+        </div>
+      </article>
+
+      <article class="agent-card" data-tags="frontier new" data-search="droid factory auto ctrl-c">
+        <div class="agent-card-head">
+          <span class="agent-glyph" style="--chip-bg:#ef6c00" aria-hidden="true">D</span>
+          <div class="agent-name-wrap">
+            <h3 class="agent-name">Droid <span class="badge badge-new">New</span></h3>
+            <span class="agent-bin">droid</span>
+          </div>
+        </div>
+        <p class="agent-desc">Recognises Factory CLI (<code>@factory/cli</code>) and <code>.factory/bin</code> installations with approval card routing.</p>
+        <div class="agent-meta">
+          <span class="meta-tag">auto delivery</span>
+          <span class="meta-tag">2×Ctrl+C</span>
+        </div>
+      </article>
+
+      <article class="agent-card" data-tags="ide new" data-search="kiro cli aws kiro-cli auto ctrl-c">
+        <div class="agent-card-head">
+          <span class="agent-glyph" style="--chip-bg:#9046ff" aria-hidden="true">K</span>
+          <div class="agent-name-wrap">
+            <h3 class="agent-name">Kiro CLI <span class="badge badge-new">New</span></h3>
+            <span class="agent-bin">kiro-cli</span>
+          </div>
+        </div>
+        <p class="agent-desc">Supports <code>kiro-cli</code> / <code>kiro</code>, tool-trust prompts, and <code>.kiro/bin</code> discovery with worktree launch.</p>
+        <div class="agent-meta">
+          <span class="meta-tag">auto delivery</span>
+          <span class="meta-tag">2×Ctrl+C</span>
+        </div>
+      </article>
+
+      <article class="agent-card" data-tags="ide new" data-search="copilot cli github gh-copilot auto ctrl-c">
+        <div class="agent-card-head">
+          <span class="agent-glyph" style="--chip-bg:#5a626d" aria-hidden="true">H</span>
+          <div class="agent-name-wrap">
+            <h3 class="agent-name">Copilot CLI <span class="badge badge-new">New</span></h3>
+            <span class="agent-bin">copilot</span>
+          </div>
+        </div>
+        <p class="agent-desc">Detects <code>@github/copilot</code> sessions and tool-execution confirmations straight in Mission Control.</p>
+        <div class="agent-meta">
+          <span class="meta-tag">auto delivery</span>
+          <span class="meta-tag">2×Ctrl+C</span>
+        </div>
+      </article>
+
+      <article class="agent-card" data-tags="open new" data-search="qwen code qwen-code -i flag ctrl-c">
+        <div class="agent-card-head">
+          <span class="agent-glyph" style="--chip-bg:#7c3aed" aria-hidden="true">Q</span>
+          <div class="agent-name-wrap">
+            <h3 class="agent-name">Qwen Code <span class="badge badge-new">New</span></h3>
+            <span class="agent-bin">qwen</span>
+          </div>
+        </div>
+        <p class="agent-desc">Launches interactive workflows via <code>-i</code>, tracks <code>@qwen-code/qwen-code</code> execution prompts, and joins Best-of-N runs.</p>
+        <div class="agent-meta">
+          <span class="meta-tag">flag: -i</span>
+          <span class="meta-tag">2×Ctrl+C</span>
+        </div>
+      </article>
+    </div>
+
+    <div class="agent-empty" id="agent-empty" hidden>
+      No built-in agents match that filter. Add any custom CLI via <code>[agents.custom.&lt;slug&gt;]</code> below.
+    </div>
+
+    <!-- 4 Refreshed Agent Screenshots -->
+    <div class="shot-grid-2">
+      <article class="shot-card">
+        <button
+          class="shot-trigger"
+          type="button"
+          data-lightbox
+          data-title="Mission Control Dock (Cmd+Shift+;)"
+          data-caption="Live cards for Claude Code (risky git push --force with 1 Approve / 2 Always / 3 Deny), Antigravity (agy working on gemini-2.5-pro), and pi (done with live ↑1.8k ↓420 $0.064 18.5%/200k metrics)."
+        >
+          <img src="screenshots/mission-control.png" width="1600" height="1000" loading="lazy" alt="Mission Control dock showing Claude Code waiting on risky git push --force alongside Antigravity (agy) working and pi done with live token and cost metrics">
+          <span class="zoom-pill" aria-hidden="true">⤢ Zoom</span>
+        </button>
+        <div class="shot-body">
+          <div class="shot-head">
+            <h3>Mission Control Dock</h3>
+            <kbd>⌘⇧;</kbd>
+          </div>
+          <p>Monitor Claude Code, Antigravity (<code>agy</code>), <code>pi</code>, and all 14 agents across tabs. Approve with <kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd>, review checkpoints (<kbd>⌘⇧J</kbd>), or jump to the next blocked agent with <kbd>⌘⇧.</kbd>.</p>
+        </div>
+      </article>
+
+      <article class="shot-card">
+        <button
+          class="shot-trigger"
+          type="button"
+          data-lightbox
+          data-title="Autopilot &amp; Approval Policy Log"
+          data-caption="Autopilot countdown on Claude Code alongside Antigravity (agy) and pi cards, paired with the Policy Log spanning claude, agy, pi, codex, opencode, and qwen."
+        >
+          <img src="screenshots/autopilot.png" width="1600" height="1000" loading="lazy" alt="Autopilot countdown on Claude Code alongside Antigravity (agy) and pi cards, with the Policy Log overlay">
+          <span class="zoom-pill" aria-hidden="true">⤢ Zoom</span>
+        </button>
+        <div class="shot-body">
+          <div class="shot-head">
+            <h3>Autopilot &amp; Policy Log</h3>
+            <span class="badge">opt-in</span>
+          </div>
+          <p>Auto-answer routine prompts via <code>~/.config/rift/policy.toml</code> or trusted repo <code>.rift/policy.toml</code> after a cancellable countdown. <strong>Critical commands are never auto-approved.</strong></p>
+        </div>
+      </article>
+
+      <article class="shot-card">
+        <button
+          class="shot-trigger"
+          type="button"
+          data-lightbox
+          data-title="Best-of-4 Worktree Comparison"
+          data-caption="Side-by-side Best-of-4 candidate comparison across Claude Code, Codex, Antigravity (agy), and pi with files changed, test status, duration, cost, diff view, and Merge / Discard / Ask AI actions."
+        >
+          <img src="screenshots/workflow-compare.png" width="1600" height="1000" loading="lazy" alt="Best-of-4 candidate comparison across Claude Code, Codex, Antigravity (agy), and pi with test status, cost, and diff view">
+          <span class="zoom-pill" aria-hidden="true">⤢ Zoom</span>
+        </button>
+        <div class="shot-body">
+          <div class="shot-head">
+            <h3>Best-of-N Worktrees</h3>
+            <span class="badge badge-magenta">parallel</span>
+          </div>
+          <p>Race 2–4 agents (Claude Code, Codex, <code>agy</code>, <code>pi</code>…) in isolated git worktrees. Compare diffs, tests, time, and cost side by side — merge the winner and discard the rest in one click.</p>
+        </div>
+      </article>
+
+      <article class="shot-card">
+        <button
+          class="shot-trigger"
+          type="button"
+          data-lightbox
+          data-title="Persistent Task Queues &amp; Review Loops"
+          data-caption="Per-agent Task Queue overlay for Antigravity (agy) listing 3 queued tasks over Mission Control, dispatching automatically on idle with restart persistence."
+        >
+          <img src="screenshots/workflow-queue.png" width="1600" height="1000" loading="lazy" alt="Task queue overlay for Antigravity (agy) listing three queued tasks over the Mission Control dock">
+          <span class="zoom-pill" aria-hidden="true">⤢ Zoom</span>
+        </button>
+        <div class="shot-body">
+          <div class="shot-head">
+            <h3>Task Queues &amp; Workflows</h3>
+            <span class="badge">persistent</span>
+          </div>
+          <p>Queue follow-up prompts for any agent (including <code>agy</code> and <code>pi</code>) after a 3-second cancellable idle countdown. Includes <strong>Write &amp; Review</strong>, <strong>Fix Failing Tests</strong>, and custom <code>workflows.toml</code>.</p>
+        </div>
+      </article>
+    </div>
+
+    <!-- Custom Agent TOML Snippet -->
+    <div class="custom-agent-box">
+      <div>
+        <p class="kicker">Extensible Registry</p>
+        <h3>Bring your own CLI agent in 10 lines of TOML</h3>
+        <p>User-defined <code>[agents.custom.&lt;slug&gt;]</code> blocks compile into the exact same <code>AgentSpec</code> as built-ins — complete with quote-aware array parsing, command-palette launch, worktree workflows, approval detection, and custom brand chips.</p>
+        <ul class="ticks">
+          <li><code>delivery</code>: <code>"auto"</code>, <code>"positional"</code>, <code>"typed"</code>, or <code>"flag:-i"</code></li>
+          <li><code>exit</code>: <code>"ctrl-c"</code>, <code>"ctrl-d"</code>, or <code>"slash-exit"</code></li>
+          <li>Built-in MCP server: <code>claude mcp add rift -- rift mcp</code></li>
+        </ul>
       </div>
-      <figcaption class="sr-only">A natural-language comment “# find the 10 largest files” becomes a du/sort command; its block finishes with a green exit-0 chip. A failed cargo build block shows exit 101 and an inline “Fix” suggestion that Tab accepts.</figcaption>
-    </figure>
+      <div class="code">
+        <div class="code-label">
+          <span>~/.config/rift/config.toml</span>
+          <button class="copy" type="button" data-copy="cfg-custom-agent">Copy</button>
+        </div>
+<pre id="cfg-custom-agent"><code><span class="k">[agents.custom.myagent]</span>
+name     = <span class="s">"My Coding Agent"</span>
+binary   = <span class="s">"myagent"</span>
+args     = [<span class="s">"--model"</span>, <span class="s">"sonnet"</span>]
+delivery = <span class="s">"flag:-i"</span>         <span class="c"># auto | positional | typed | flag:&lt;opt&gt;</span>
+exit     = <span class="s">"ctrl-d"</span>          <span class="c"># ctrl-c | ctrl-d | slash-exit</span>
+glyph    = <span class="s">"M"</span>
+color    = [<span class="n">0</span>, <span class="n">229</span>, <span class="n">255</span>]
+approval_patterns = [<span class="s">"apply patch?"</span>, <span class="s">"run shell command?"</span>]</code></pre>
+      </div>
+    </div>
   </div>
-  <button class="replay" id="replay" type="button" hidden>↻ Replay demo</button>
 </section>
 
-<!-- ───────────────────────── WHY ───────────────────────── -->
-<section class="why" aria-labelledby="why-title">
+<!-- ───────────────────────── PERFORMANCE ARCHITECTURE ───────────────────────── -->
+<section id="performance" aria-labelledby="perf-title">
   <div class="wrap">
-    <h2 id="why-title" class="sr-only">Why Rift</h2>
-    <ul class="pillars">
-      <li>
-        <h3><span class="k">01</span> Native &amp; fast</h3>
-        <p>Pure Rust, GPU-optional rendering with damage tracking — a keystroke frame dropped from ~42&nbsp;ms to ~6&nbsp;ms. IME, CJK and Nerd Font fallback built in.</p>
-      </li>
-      <li>
-        <h3><span class="k">02</span> Understands your screen</h3>
-        <p>Shell integration turns output into command blocks. AI gets the selection, the block or the screen as context — and never runs anything without you.</p>
-      </li>
-      <li>
-        <h3><span class="k">03</span> Yours, locally</h3>
-        <p>No account, no telemetry. Bring your own key (DeepSeek, OpenAI-compatible) or run fully offline with Ollama.</p>
-      </li>
-    </ul>
+    <div class="section-head">
+      <p class="kicker">Performance Architecture</p>
+      <h2 id="perf-title">Engineered for sub-millisecond keystrokes and zero idle burn.</h2>
+      <p class="section-lede">Rift ships with <code>wgpu</code> GPU rendering enabled by default, skips CPU diffing and texture uploads on terminal-only frames, and sleeps completely at <code>0</code> wakeups per second when nothing is changing.</p>
+    </div>
+
+    <div class="perf-layout">
+      <!-- Real Benchmark Visualization -->
+      <div class="bench-panel">
+        <div class="bench-header">
+          <h3>Measured Frame Times (<code>audit::perf::render_frame_times</code>)</h3>
+          <div class="bench-legend" aria-label="Benchmark series legend">
+            <span class="legend-item"><span class="legend-swatch sw-key"></span>Keystroke</span>
+            <span class="legend-item"><span class="legend-swatch sw-scr"></span>Scroll (3 lines)</span>
+            <span class="legend-item"><span class="legend-swatch sw-ful"></span>Full repaint</span>
+          </div>
+        </div>
+
+        <div class="bench-rows">
+          <div class="bench-row">
+            <div class="bench-res">
+              <strong>120 × 40</strong>
+              <span>1200 × 720</span>
+            </div>
+            <div class="bench-bars">
+              <div class="bar-line">
+                <span class="bar-label">Keystroke</span>
+                <div class="bar-track" aria-hidden="true"><div class="bar-fill bar-key" style="width:1.2%"></div></div>
+                <span class="bar-ms">0.2 ms</span>
+              </div>
+              <div class="bar-line">
+                <span class="bar-label">Scroll (3L)</span>
+                <div class="bar-track" aria-hidden="true"><div class="bar-fill bar-scr" style="width:3%"></div></div>
+                <span class="bar-ms">0.5 ms</span>
+              </div>
+              <div class="bar-line">
+                <span class="bar-label">Full repaint</span>
+                <div class="bar-track" aria-hidden="true"><div class="bar-fill bar-ful" style="width:12.6%"></div></div>
+                <span class="bar-ms">2.1 ms</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="bench-row">
+            <div class="bench-res">
+              <strong>200 × 60</strong>
+              <span>2000 × 1080</span>
+            </div>
+            <div class="bench-bars">
+              <div class="bar-line">
+                <span class="bar-label">Keystroke</span>
+                <div class="bar-track" aria-hidden="true"><div class="bar-fill bar-key" style="width:6.6%"></div></div>
+                <span class="bar-ms">1.1 ms</span>
+              </div>
+              <div class="bar-line">
+                <span class="bar-label">Scroll (3L)</span>
+                <div class="bar-track" aria-hidden="true"><div class="bar-fill bar-scr" style="width:9.6%"></div></div>
+                <span class="bar-ms">1.6 ms</span>
+              </div>
+              <div class="bar-line">
+                <span class="bar-label">Full repaint</span>
+                <div class="bar-track" aria-hidden="true"><div class="bar-fill bar-ful" style="width:32.5%"></div></div>
+                <span class="bar-ms">5.4 ms</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="bench-row">
+            <div class="bench-res">
+              <strong>400 × 100</strong>
+              <span>4000 × 1800</span>
+            </div>
+            <div class="bench-bars">
+              <div class="bar-line">
+                <span class="bar-label">Keystroke</span>
+                <div class="bar-track" aria-hidden="true"><div class="bar-fill bar-key" style="width:24.7%"></div></div>
+                <span class="bar-ms">4.1 ms</span>
+              </div>
+              <div class="bar-line">
+                <span class="bar-label">Scroll (3L)</span>
+                <div class="bar-track" aria-hidden="true"><div class="bar-fill bar-scr" style="width:44%"></div></div>
+                <span class="bar-ms">7.3 ms</span>
+              </div>
+              <div class="bar-line">
+                <span class="bar-label">Full repaint</span>
+                <div class="bar-track" aria-hidden="true"><div class="bar-fill bar-ful" style="width:99.4%"></div></div>
+                <span class="bar-ms">16.5 ms</span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <p class="bench-foot">Bars scaled to a 16.6&nbsp;ms (60&nbsp;fps) budget; center line marks 8.3&nbsp;ms (120&nbsp;fps). Measured on the software reference path — the default <code>wgpu</code> GPU path avoids pixel-buffer copies and UI uploads altogether on terminal-only frames.</p>
+      </div>
+
+      <!-- 6 Architecture Cards -->
+      <div class="arch-grid">
+        <article class="arch-card">
+          <span class="arch-num">01 / GPU-FIRST</span>
+          <h3>Zero-Upload Terminal Fast Path</h3>
+          <p><code>default = ["gpu"]</code> with clean CPU fallback. <code>render_terminal_only</code> + <code>render_scene_opt(ui: None)</code> skips UI diffing &amp; texture uploads when only cells update. Vertical scroll-shift reuses GPU row slots with zero per-frame OS thread spawning.</p>
+        </article>
+
+        <article class="arch-card">
+          <span class="arch-num">02 / MULTI-WINDOW</span>
+          <h3>SharedGpuDevice &amp; Bounded Caches</h3>
+          <p>Process-wide <code>SharedGpuDevice</code> shares wgpu device, queue, sampler, and pipelines across every OS window. Two-generation <code>FxHash</code> caches bound glyph, wide-glyph, GID, and tile memory while background threads prewarm system fallback fonts.</p>
+        </article>
+
+        <article class="arch-card">
+          <span class="arch-num">03 / ZERO IDLE</span>
+          <h3>Self-Pipe Event-Driven PTY</h3>
+          <p>Replaces periodic polling with <code>poll(timeout = -1)</code> plus an <code>O_NONBLOCK|FD_CLOEXEC</code> shutdown self-pipe: <strong>0 idle wakeups/sec</strong>, &lt;1&nbsp;ms teardown, bounded <code>Vec&lt;u8&gt;</code> read buffer pool, and automatic <code>/bin/sh</code> fallback on invalid <code>$SHELL</code>.</p>
+        </article>
+
+        <article class="arch-card">
+          <span class="arch-num">04 / RESIZE</span>
+          <h3>Lazy Inactive-Tab Reflow</h3>
+          <p>Window resizes reflow only the active tab synchronously and defer hidden tabs until switched. Hoisted scratch vectors and a single-row fast path eliminate allocator thrashing across 20+ open tabs.</p>
+        </article>
+
+        <article class="arch-card">
+          <span class="arch-num">05 / PARSER &amp; GRID</span>
+          <h3>SWAR ASCII &amp; Clock-LRU Extras</h3>
+          <p>Branchless <code>u64</code> SWAR scanning accelerates ASCII log floods. Global cell extras use <code>RwLock</code> + atomic second-chance Clock-LRU (removing the 65k cap), paired with lock-free per-terminal <code>local_extras</code>, a 12-class scrollback row pool, and an O(1) <code>ImageStore</code> row bitmask.</p>
+        </article>
+
+        <article class="arch-card">
+          <span class="arch-num">06 / MEMORY</span>
+          <h3>16 MiB Structural-Sharing TimeWarp</h3>
+          <p>Screen rewind shares unchanged rows via <code>Arc&lt;[Cell]&gt;</code> deduplication under a strict 16&nbsp;MiB memory ceiling, keeping instant time travel responsive without ballooning resident memory.</p>
+        </article>
+      </div>
+    </div>
   </div>
 </section>
 
-<!-- ───────────────────────── FEATURES ───────────────────────── -->
-<section id="features" class="features" aria-labelledby="features-title">
+<!-- ───────────────────────── COMMERCIAL UX & INTERACTIVE GALLERY ───────────────────────── -->
+<section id="gallery" class="section-alt" aria-labelledby="gallery-title">
   <div class="wrap">
-    <p class="kicker">// features</p>
-    <h2 id="features-title">A terminal that knows where each command starts and ends.</h2>
+    <div class="section-head">
+      <p class="kicker">Commercial UX &amp; UI Showcase</p>
+      <h2 id="gallery-title">Every pixel tuned for daily engineering work.</h2>
+      <p class="section-lede">Browse all 15 refreshed and newly added UI views below — click any screenshot to inspect full-size with keyboard navigation (<kbd>←</kbd> <kbd>→</kbd> <kbd>Esc</kbd>).</p>
+    </div>
 
-    <article class="feat">
-      <div class="feat-copy">
-        <h3>Command blocks</h3>
-        <p>Every command and its output become a block, powered by OSC&nbsp;133 hooks that Rift injects into zsh, bash and fish automatically — your rc files are never touched.</p>
-        <ul class="ticks">
-          <li>Exit-code gutter plus duration and exit chips</li>
-          <li>Hover toolbar: copy command, copy output, ask AI, rerun, fold</li>
-          <li>Fold long output; jump between blocks with <kbd>⌘⇧↑</kbd> / <kbd>⌘⇧↓</kbd></li>
-        </ul>
-      </div>
-      <img class="shot" src="screenshots/blocks.png" width="1600" height="1000" loading="lazy" alt="Command blocks in Rift: a green gutter for successful commands, a red one for a failed command, duration and exit-code chips, and a hover toolbar with copy, ask AI, rerun and fold buttons">
-    </article>
+    <!-- Category Filter Tabs -->
+    <div class="gallery-tabs" role="tablist" aria-label="Screenshot gallery categories" data-gallery-tabs>
+      <button class="pill-btn" role="tab" id="gtab-all" aria-selected="true" data-filter="all" type="button">All (15)</button>
+      <button class="pill-btn" role="tab" id="gtab-ux" aria-selected="false" tabindex="-1" data-filter="ux" type="button">Terminal &amp; UX (6)</button>
+      <button class="pill-btn" role="tab" id="gtab-ai" aria-selected="false" tabindex="-1" data-filter="ai" type="button">AI Workbench (5)</button>
+      <button class="pill-btn" role="tab" id="gtab-tools" aria-selected="false" tabindex="-1" data-filter="tools" type="button">Tools &amp; Effects (4)</button>
+    </div>
 
-    <article class="feat flip">
-      <div class="feat-copy">
-        <h3>AI chat, docked <span class="badge">preview</span></h3>
-        <p>A streaming chat sidebar that lives beside your panes, not in a browser tab. Works with any OpenAI-compatible API (DeepSeek, OpenAI…) or a local Ollama model.</p>
-        <ul class="ticks">
-          <li>Toggle with <kbd>⌘⇧A</kbd></li>
-          <li>Markdown answers with CJK-aware wrapping</li>
-          <li>Suggested commands are inserted, never auto-executed</li>
-        </ul>
-      </div>
-      <img class="shot" src="screenshots/ai-chat.png" width="1600" height="1000" loading="lazy" alt="The AI chat sidebar docked to the right of the terminal, streaming an answer about a build error">
-    </article>
+    <!-- Interactive 15-Screenshot Grid -->
+    <div class="gallery-grid" id="gallery-grid">
+      <article class="shot-card" data-cat="ux">
+        <button class="shot-trigger" type="button" data-lightbox data-title="Rift Full Workbench" data-caption="Command blocks with exit gutters, inline AI fix suggestion, and docked streaming AI chat rendered via the default wgpu pipeline.">
+          <img src="screenshots/hero.png" width="1600" height="1000" loading="lazy" alt="Rift workbench with command blocks, inline AI fix bar, and AI chat sidebar">
+          <span class="zoom-pill" aria-hidden="true">⤢ Zoom</span>
+        </button>
+        <div class="shot-body">
+          <div class="shot-head">
+            <h3>Workbench Overview</h3>
+            <span class="badge">wgpu</span>
+          </div>
+          <p>Default GPU-first presentation combining structured command blocks, inline fixes, and a docked streaming sidebar.</p>
+        </div>
+      </article>
 
-    <div class="feat-grid">
-      <article class="card">
-        <img class="shot" src="screenshots/cmdk.png" width="1600" height="1000" loading="lazy" alt="Cmd+K popover anchored to a selected command block, asking the AI what the output means">
-        <h3><kbd>⌘K</kbd> Ask about this <span class="badge">preview</span></h3>
-        <p>A popover anchored to whatever “this” is: your selection, the hovered block, the last block or the whole screen.</p>
+      <article class="shot-card" data-cat="ux">
+        <button class="shot-trigger" type="button" data-lightbox data-title="OSC 133 Command Blocks" data-caption="Automatic zsh, bash, and fish hooks without touching rc files. Includes exit-code gutters, duration chips, folding, and ExecPreview-protected rerun.">
+          <img src="screenshots/blocks.png" width="1600" height="1000" loading="lazy" alt="Command blocks with green and red gutters, duration chips, and hover toolbar">
+          <span class="zoom-pill" aria-hidden="true">⤢ Zoom</span>
+        </button>
+        <div class="shot-body">
+          <div class="shot-head">
+            <h3>Command Blocks</h3>
+            <kbd>⌘⇧↑↓</kbd>
+          </div>
+          <p>Zero-touch OSC 133 hooks for zsh, bash, and fish. Copy, fold, ask AI, or safely rerun blocks through <code>ExecPreview</code>.</p>
+        </div>
       </article>
-      <article class="card">
-        <img class="shot" src="screenshots/fix-suggestion.png" width="1600" height="1000" loading="lazy" alt="A failed cargo build block with an inline fix suggestion bar below it reading Tab to accept">
-        <h3>Inline fixes <span class="badge">preview</span></h3>
-        <p>When a command fails, Rift proposes a corrected one right at the prompt. <kbd>Tab</kbd> accepts, <kbd>Esc</kbd> dismisses.</p>
+
+      <article class="shot-card" data-cat="ux">
+        <button class="shot-trigger" type="button" data-lightbox data-title="Recursive Splits &amp; Overflow Tab Bar" data-caption="Geometric focus navigation, zoom, equalize, swap, drag-resize, scrollable overflow tab bar with inline rename and right-click menu, plus CWD-inheriting Cmd+T tabs.">
+          <img src="screenshots/splits.png" width="1600" height="1000" loading="lazy" alt="Recursive split panes across tabs with focused pane highlight">
+          <span class="zoom-pill" aria-hidden="true">⤢ Zoom</span>
+        </button>
+        <div class="shot-body">
+          <div class="shot-head">
+            <h3>Splits, Tabs &amp; Sessions</h3>
+            <kbd>⌘D</kbd>
+          </div>
+          <p>Recursive splits, scrollable overflow tab bar with inline rename, <kbd>⌘1</kbd>…<kbd>⌘9</kbd> jump, and full multi-window session restore.</p>
+        </div>
       </article>
-      <article class="card">
-        <img class="shot" src="screenshots/nl-command.png" width="1600" height="1000" loading="lazy" alt="Typing # find the 10 largest files at the prompt and getting a generated du and sort command back">
-        <h3><code>#</code> natural language <span class="badge">preview</span></h3>
-        <p>Type <code># what you want</code> and press Enter. The line becomes a real command, typed back into your prompt for review.</p>
+
+      <article class="shot-card" data-cat="ux">
+        <button class="shot-trigger" type="button" data-lightbox data-title="Frecency Command Palette (Cmd+Shift+P / Cmd+P)" data-caption="Fuzzy command launcher ranked by frecency with parameterized prefixes: theme, font, open, ssh, cd, > shell, ? ask, and New Agent.">
+          <img src="screenshots/palette.png" width="1600" height="1000" loading="lazy" alt="Command palette overlay with categorized fuzzy matches and Recent section">
+          <span class="zoom-pill" aria-hidden="true">⤢ Zoom</span>
+        </button>
+        <div class="shot-body">
+          <div class="shot-head">
+            <h3>Command Palette</h3>
+            <kbd>⌘⇧P</kbd>
+          </div>
+          <p>Frecency-ranked fuzzy search with parameterized actions (<code>theme</code>, <code>font</code>, <code>ssh</code>, <code>cd</code>, <code>&gt;</code>, <code>?</code>) and instant agent launch.</p>
+        </div>
       </article>
-      <article class="card">
-        <img class="shot" src="screenshots/preview-accept.png" width="1600" height="1000" loading="lazy" alt="Preview-Then-Accept modal flagging curl piped into sh as critical, requiring a typed yes">
-        <h3>Preview-Then-Accept</h3>
-        <p><code>rm -rf</code> on important paths, <code>curl | sh</code>, <code>git reset --hard</code>, force pushes and friends are intercepted before they run, with a real impact analysis. Critical ones need a typed “yes”.</p>
+
+      <article class="shot-card" data-cat="ux">
+        <button class="shot-trigger" type="button" data-lightbox data-title="Regex &amp; Case-Sensitive Find (Cmd+F)" data-caption="Upgraded Find bar anchored below the tab bar with Aa case sensitivity and .* regex toggles active ((WARN|ERROR|429), 4/6) and live scrollback match highlights.">
+          <img src="screenshots/search-regex.png" width="1600" height="1000" loading="lazy" alt="Upgraded Find bar with Aa and .* regex toggles active matching (WARN|ERROR|429) across scrollback">
+          <span class="zoom-pill" aria-hidden="true">⤢ Zoom</span>
+        </button>
+        <div class="shot-body">
+          <div class="shot-head">
+            <h3>Regex Find Bar <span class="badge badge-new">New</span></h3>
+            <kbd>⌘F</kbd>
+          </div>
+          <p>Binary-search scrollback find with clickable <code>Aa</code> &amp; <code>.*</code> regex toggles, live match counts, IME preedit, and seeded selection.</p>
+        </div>
+      </article>
+
+      <article class="shot-card" data-cat="ux">
+        <button class="shot-trigger" type="button" data-lightbox data-title="Live-Synced Preferences &amp; Topmost Toast (Cmd+,)" data-caption="Live-synced Preferences panel (Look | Term | FX | AI | Keys | About) alongside a topmost severity Toast badge (Saved config.toml · rift v0.5.0 (wgpu GPU)).">
+          <img src="screenshots/preferences.png" width="1600" height="1000" loading="lazy" alt="Live-synced Preferences panel with Look, Term, FX, AI, Keys, and About tabs and topmost Saved config.toml toast notification">
+          <span class="zoom-pill" aria-hidden="true">⤢ Zoom</span>
+        </button>
+        <div class="shot-body">
+          <div class="shot-head">
+            <h3>Live Preferences <span class="badge badge-new">New</span></h3>
+            <kbd>⌘,</kbd>
+          </div>
+          <p>Real-time Look, Term, FX, AI, and Keys controls with topmost Toast feedback that diff-merges into <code>config.toml</code> cleanly.</p>
+        </div>
+      </article>
+
+      <article class="shot-card" data-cat="ai">
+        <button class="shot-trigger" type="button" data-lightbox data-title="Docked Streaming AI Chat (Cmd+Shift+A)" data-caption="Context-aware streaming sidebar beside your panes supporting DeepSeek, OpenAI-compatible APIs, GLM, and offline Ollama with CJK-aware Markdown.">
+          <img src="screenshots/ai-chat.png" width="1600" height="1000" loading="lazy" alt="Streaming AI chat sidebar docked next to a terminal pane">
+          <span class="zoom-pill" aria-hidden="true">⤢ Zoom</span>
+        </button>
+        <div class="shot-body">
+          <div class="shot-head">
+            <h3>Docked AI Chat</h3>
+            <kbd>⌘⇧A</kbd>
+          </div>
+          <p>Streaming sidebar with CJK-aware Markdown. Works with DeepSeek, OpenAI, GLM, or local Ollama — commands insert for review, never auto-run.</p>
+        </div>
+      </article>
+
+      <article class="shot-card" data-cat="ai">
+        <button class="shot-trigger" type="button" data-lightbox data-title="Contextual Ask About This (Cmd+K)" data-caption="Inline popover anchored directly to your selection, hovered block, last command block, or full terminal screen.">
+          <img src="screenshots/cmdk.png" width="1600" height="1000" loading="lazy" alt="Cmd+K popover anchored to a command block asking AI about output">
+          <span class="zoom-pill" aria-hidden="true">⤢ Zoom</span>
+        </button>
+        <div class="shot-body">
+          <div class="shot-head">
+            <h3>Ask About This</h3>
+            <kbd>⌘K</kbd>
+          </div>
+          <p>Popover anchored to your selection, hovered block, or screen so you never copy-paste stack traces into a browser tab.</p>
+        </div>
+      </article>
+
+      <article class="shot-card" data-cat="ai">
+        <button class="shot-trigger" type="button" data-lightbox data-title="Multilingual # Natural Language" data-caption="Type # followed by intent in English, Chinese, Japanese, or Korean and press Enter; Rift types the command back into your prompt for review.">
+          <img src="screenshots/nl-command.png" width="1600" height="1000" loading="lazy" alt="Natural language # prompt translated into a du and sort shell command">
+          <span class="zoom-pill" aria-hidden="true">⤢ Zoom</span>
+        </button>
+        <div class="shot-body">
+          <div class="shot-head">
+            <h3><code>#</code> Natural Language</h3>
+            <span class="badge">CJK + EN</span>
+          </div>
+          <p>Type <code># 找出占空间最大的文件</code> or English intent at the prompt; Rift types the generated command back for you to inspect.</p>
+        </div>
+      </article>
+
+      <article class="shot-card" data-cat="ai">
+        <button class="shot-trigger" type="button" data-lightbox data-title="Inline Fix Suggestions" data-caption="When a command exits non-zero, Rift proposes a corrected command right below the block. Tab accepts into the prompt; Esc dismisses.">
+          <img src="screenshots/fix-suggestion.png" width="1600" height="1000" loading="lazy" alt="Failed cargo build block with inline AI fix suggestion bar">
+          <span class="zoom-pill" aria-hidden="true">⤢ Zoom</span>
+        </button>
+        <div class="shot-body">
+          <div class="shot-head">
+            <h3>Inline Fixes</h3>
+            <kbd>Tab</kbd>
+          </div>
+          <p>Failed commands surface a single-keystroke repair right at the prompt, paired with optional Advisor risk checks and Teaching mode.</p>
+        </div>
+      </article>
+
+      <article class="shot-card" data-cat="ai">
+        <button class="shot-trigger" type="button" data-lightbox data-title="Preview-Then-Accept Danger Guard" data-caption="Intercepts rm -rf on sensitive paths, curl | sh, git reset --hard, and force pushes with real impact analysis. Critical actions require typing yes.">
+          <img src="screenshots/preview-accept.png" width="1600" height="1000" loading="lazy" alt="Preview-Then-Accept security modal flagging curl piped to sh as critical">
+          <span class="zoom-pill" aria-hidden="true">⤢ Zoom</span>
+        </button>
+        <div class="shot-body">
+          <div class="shot-head">
+            <h3>Preview-Then-Accept</h3>
+            <span class="badge badge-magenta">guard</span>
+          </div>
+          <p>Intercepts destructive commands (<code>rm -rf</code>, <code>curl | sh</code>, force push) with PGID-bounded impact analysis before execution.</p>
+        </div>
+      </article>
+
+      <article class="shot-card" data-cat="tools">
+        <button class="shot-trigger" type="button" data-lightbox data-title="Async System HUD (Cmd+Shift+H)" data-caption="Non-blocking heads-up status bar powered by BgTask showing CPU, memory, disk, active-pane git branch, and uptime with UTF-8-safe path shortening.">
+          <img src="screenshots/hud.png" width="1600" height="1000" loading="lazy" alt="System HUD strip displaying CPU, memory, disk, git branch, and uptime">
+          <span class="zoom-pill" aria-hidden="true">⤢ Zoom</span>
+        </button>
+        <div class="shot-body">
+          <div class="shot-head">
+            <h3>Async System HUD</h3>
+            <kbd>⌘⇧H</kbd>
+          </div>
+          <p>Live CPU, RAM, disk, uptime, and active-pane git branch collected asynchronously on <code>BgTask</code> — zero UI stalls.</p>
+        </div>
+      </article>
+
+      <article class="shot-card" data-cat="tools">
+        <button class="shot-trigger" type="button" data-lightbox data-title="Built-in Docked Browser (Cmd+Shift+B)" data-caption="Resizable WebView panel right beside your panes with navigation toolbar and smart URL-or-search bar. Cmd-click terminal links to open inline.">
+          <img src="screenshots/browser.png" width="1600" height="1000" loading="lazy" alt="Embedded WebView browser panel docked beside the terminal">
+          <span class="zoom-pill" aria-hidden="true">⤢ Zoom</span>
+        </button>
+        <div class="shot-body">
+          <div class="shot-head">
+            <h3>Built-in Browser</h3>
+            <kbd>⌘⇧B</kbd>
+          </div>
+          <p>Resizable docked WebView with smart address bar. <kbd>⌘</kbd>-click docs, PRs, or localhost links to preview without leaving Rift.</p>
+        </div>
+      </article>
+
+      <article class="shot-card" data-cat="tools">
+        <button class="shot-trigger" type="button" data-lightbox data-title="GPU Screen Effects &amp; 10 Themes" data-caption="Six built-in GPU shaders (CRT, Glitch, Neon Glow, Matrix Rain, Amber, Hologram) on Ctrl+Shift+1..6 plus rift-neon and 9 curated color themes.">
+          <img src="screenshots/effects-crt.png" width="1600" height="1000" loading="lazy" alt="Rift terminal rendered with CRT scanline and phosphor curvature shader">
+          <span class="zoom-pill" aria-hidden="true">⤢ Zoom</span>
+        </button>
+        <div class="shot-body">
+          <div class="shot-head">
+            <h3>Cyberpunk Shaders</h3>
+            <kbd>⌃⇧1…6</kbd>
+          </div>
+          <p>Six real-time effects — CRT, Glitch, Neon, Matrix, Amber, Hologram — plus flagship <code>rift-neon</code> and 9 bundled themes.</p>
+        </div>
+      </article>
+
+      <article class="shot-card" data-cat="tools">
+        <button class="shot-trigger" type="button" data-lightbox data-title="Interactive Tutorials &amp; .cast Player" data-caption="Built-in recorded walkthroughs that display shortcuts from your active keymap, plus native asciinema .cast playback with Space/arrow/speed controls.">
+          <img src="screenshots/tutorials.png" width="1600" height="1000" loading="lazy" alt="Built-in tutorial player showing Splits demo with key overlay and transport controls">
+          <span class="zoom-pill" aria-hidden="true">⤢ Zoom</span>
+        </button>
+        <div class="shot-body">
+          <div class="shot-head">
+            <h3>Tutorials &amp; Replay</h3>
+            <span class="badge">.cast</span>
+          </div>
+          <p>Keymap-aware guided demos (<code>rift --demo list</code>) and sandboxed asciinema <code>.cast</code> replay that never touches your shell.</p>
+        </div>
       </article>
     </div>
 
-    <div class="sub-ai">
-      <h3>More AI, all optional</h3>
-      <ul class="pill-list">
-        <li><strong>Advisor</strong> — a second-opinion risk review of suggested commands</li>
-        <li><strong>Teaching mode</strong> — explains a command on demand, before you run it</li>
-        <li><strong>Observer</strong> — local-only workflow insights, opt-in, never records arguments</li>
-      </ul>
-    </div>
-
-    <article class="feat">
-      <div class="feat-copy">
-        <h3>Splits, tabs &amp; windows</h3>
-        <p>Recursive splits with geometric focus, zoom, equalize, swap and drag-resize. Tabs rename and reorder. Open as many windows as you like — each has its own tabs, panes and docks. Quit and come back to every window, with the same tabs, split layouts, working directories and positions.</p>
-        <ul class="ticks">
-          <li><kbd>⌘D</kbd> split right · <kbd>⌘⇧D</kbd> split down · <kbd>⌘⇧↩</kbd> zoom</li>
-          <li><kbd>⌥⌘</kbd>+arrows to move focus by geometry</li>
-          <li><kbd>⌘N</kbd> new window, opened in the focused pane's directory</li>
-          <li>Session restore: all windows, tabs, layouts, cwd</li>
-        </ul>
+    <!-- Commercial UX Polish Strip -->
+    <div class="ux-strip" aria-label="Commercial UX details">
+      <div class="ux-tile">
+        <h3>CJK / IME Inline Preedit</h3>
+        <p>Full Chinese, Japanese, and Korean composition with clause underlines and live caret anchoring across terminal, Find, and overlays.</p>
       </div>
-      <img class="shot" src="screenshots/splits.png" width="1600" height="1000" loading="lazy" alt="Rift with four split panes in two tabs, the focused pane highlighted with a magenta border">
-    </article>
+      <div class="ux-tile">
+        <h3>Multi-Monitor DPI &amp; Drag-and-Drop</h3>
+        <p><code>ScaleFactorChanged</code> rebuilds fonts and GPU atlases cleanly across displays. Dropping files shell-quotes paths into the hovered pane.</p>
+      </div>
+      <div class="ux-tile">
+        <h3>Mouse 1000 / 1002 / 1003</h3>
+        <p>Stateful SGR &amp; X10 mouse tracking with modifiers and wheel-under-cursor routing for tmux, Neovim, Helix, and TUIs.</p>
+      </div>
+      <div class="ux-tile">
+        <h3>Native <code>NSPasteboard</code> Clipboard</h3>
+        <p>Direct macOS AppKit clipboard plus Wayland/xsel support, OSC 52 read-blocking by default, and size-capped write notifications.</p>
+      </div>
+      <div class="ux-tile">
+        <h3>Unified Modal Stack &amp; Toasts</h3>
+        <p>Zero ghost modals or leaked mouse clicks. Dedicated topmost severity-coded <code>ToastManager</code> (<code>Info</code> / <code>Success</code> / <code>Warning</code> / <code>Danger</code>) with exact expiry wakeups.</p>
+      </div>
+      <div class="ux-tile">
+        <h3>Commercial Shortcuts &amp; Safe Quit</h3>
+        <p>Muscle-memory defaults (<kbd>⌘T</kbd>, <kbd>⌘,</kbd>, <kbd>⌘1</kbd>…<kbd>⌘9</kbd>, <kbd>⌘⇧P</kbd>) plus <kbd>⌘Q</kbd> running-process confirmation and automatic session save.</p>
+      </div>
+    </div>
+  </div>
+</section>
 
-    <div class="feat-grid">
-      <article class="card">
-        <img class="shot" src="screenshots/palette.png" width="1600" height="1000" loading="lazy" alt="Command palette with fuzzy matches grouped by category and a Recent section on top">
-        <h3><kbd>⌘P</kbd> Command palette</h3>
-        <p>Fuzzy search with frecency ranking, plus parameterized commands: <code>theme</code>, <code>font</code>, <code>open</code>, <code>ssh</code>, <code>cd</code>, <code>&gt;</code> shell, <code>?</code> ask.</p>
+<!-- ───────────────────────── HARDENED CORE & 32 ASYNC DEV TOOLS ───────────────────────── -->
+<section id="core" aria-labelledby="core-title">
+  <div class="wrap">
+    <div class="section-head">
+      <p class="kicker">Hardened Core &amp; Async Dev Tools</p>
+      <h2 id="core-title">32 built-in dev tools that never block your UI thread.</h2>
+      <p class="section-lede">Every external command, SSH channel, plugin call, and config save is architected for failure isolation, strict bounds, and local-first security.</p>
+    </div>
+
+    <div class="core-grid">
+      <article class="core-card">
+        <h3>PGID-Timeout Async Runner</h3>
+        <p><code>bg_cmd.rs</code> spawns dev-tool subprocesses in dedicated Unix process groups (<code>process_group(0)</code>) with 2&nbsp;MiB/64&nbsp;KiB drain caps, single-flight dedup, <code>kill_group</code> teardown on timeout, and active-pane CWD/PID plumbing across Git, CI/CD, Docker, Ports, Process Tree, Network, System Info, HUD, and File Manager.</p>
       </article>
-      <article class="card">
-        <img class="shot" src="screenshots/browser.png" width="1600" height="1000" loading="lazy" alt="Built-in browser panel docked beside the terminal with back, forward, reload and an address bar">
-        <h3>Built-in browser</h3>
-        <p>A resizable docked web panel with a real toolbar and smart URL-or-search address bar. <kbd>⌘</kbd>-click a link to open it inside Rift.</p>
+
+      <article class="core-card">
+        <h3>SSH Agent Auth &amp; Backpressure</h3>
+        <p>Native <code>SSH_AUTH_SOCK</code> authentication via <code>russh</code> (with clean key-file fallback), verified <code>known_hosts</code> checks, and bounded async Tokio channels so <code>Ctrl+C</code>, resize, and keepalives never deadlock under flood output.</p>
       </article>
-      <article class="card">
-        <img class="shot" src="screenshots/effects-crt.png" width="1600" height="1000" loading="lazy" alt="Rift with the CRT effect: curved screen, scanlines and soft phosphor glow">
-        <h3>Cyber identity</h3>
-        <p>Six effects — CRT, Neon Glow, Matrix Rain, Hologram, Glitch, Amber — plus the flagship <code>rift-neon</code> theme and nine more.</p>
+
+      <article class="core-card">
+        <h3>WASM Plugin Sandboxing</h3>
+        <p>Checked guest memory bounds, capped output &amp; log buffers (64&nbsp;KiB / 256 messages), and <code>wasmtime</code> fuel metering (10M fuel per call) guarantee runaway plugins can never panic or freeze the terminal.</p>
       </article>
-      <article class="card">
-        <img class="shot" src="screenshots/hud.png" width="1600" height="1000" loading="lazy" alt="HUD strip showing CPU, memory, disk, git branch and uptime">
-        <h3>HUD &amp; power tools</h3>
-        <p>A heads-up status strip and a toolbox you would otherwise install separately.</p>
+
+      <article class="core-card">
+        <h3>MCP Server Hardening</h3>
+        <p>Zero-window safe request handling prevents panics when all macOS windows are closed. Socket binding avoids process-wide <code>umask</code> mutations via <code>0700</code> private staging and atomic <code>0600</code> socket placement.</p>
+      </article>
+
+      <article class="core-card">
+        <h3>Zsh Un-Metafy, Fish &amp; Atomic JSON</h3>
+        <p>Smart history (<kbd>⌘Y</kbd>) decodes raw-byte <code>~/.zsh_history</code> metafy escapes (<code>0x83</code> XOR <code>0x20</code>) plus Fish <code>fish_history</code>. Configs, sessions, snippets, and SSH hosts write via PID+counter temp files + <code>fsync</code> + atomic rename.</p>
+      </article>
+
+      <article class="core-card">
+        <h3>Local-First Privacy &amp; <code>0600</code> Audit</h3>
+        <p>No accounts, no telemetry, one-time cloud AI consent gate, secret redaction before prompts, <code>0600</code> rotated audit logs, strict <code>http://</code>/<code>https://</code> URL opener validation, and instant <kbd>⌘⇧M</kbd> on-screen secret masking.</p>
       </article>
     </div>
 
-    <div class="toolbox">
-      <h3>The toolbox</h3>
+    <div class="toolbox-wrap">
+      <h3>Built-in Developer Toolbox</h3>
       <ul class="tags">
-        <li>SSH manager</li><li>Time Warp (rewind the screen)</li><li>Git panel</li><li>Docker panel</li>
-        <li>CI/CD panel</li><li>Port dashboard</li><li>Regex playground</li><li>History search <kbd>⌘Y</kbd></li>
-        <li>asciinema recording</li><li>Secret masking</li><li>Inline images (Kitty protocol)</li><li>Broadcast input</li>
-        <li>Compare pane output</li><li>File manager</li><li>Command heatmap</li><li>Audit log</li>
-      </ul>
-      <h3>The core</h3>
-      <ul class="tags">
-        <li>Damage-tracked rendering</li><li>Optional wgpu GPU path</li><li>IME (Chinese input)</li><li>Nerd Font / Powerline / CJK fallback</li>
-        <li>Shell integration (OSC 133 / OSC 7)</li><li>Smooth scrolling</li><li>Rich selection</li><li>Context menu</li>
-      </ul>
-    </div>
-  </div>
-</section>
-
-<!-- ───────────────────────── AGENTS ───────────────────────── -->
-<section id="agents" class="features" aria-labelledby="agents-title">
-  <div class="wrap">
-    <p class="kicker">// agents · shipped in 0.4.0</p>
-    <h2 id="agents-title">Mission control for your AI coding agents.</h2>
-
-    <article class="feat">
-      <div class="feat-copy">
-        <h3>Mission Control dock</h3>
-        <p>Run Claude Code, Codex CLI, Gemini CLI, opencode, Aider or Cursor CLI in any pane. Rift notices them, tracks what each one is doing across every tab, and tells you when one needs you.</p>
-        <ul class="ticks">
-          <li>One card per agent: repo and branch, state, model, tokens, cost, context use and a turn timeline</li>
-          <li>Answer approval prompts right on the card with <kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> — the agent's own options; risky commands are flagged, critical ones need a second press</li>
-          <li>Interrupt, reply, broadcast, review or restart without switching panes</li>
-          <li><kbd>⌘⇧;</kbd> toggle the dock · <kbd>⌘⇧.</kbd> jump to the next agent that needs you</li>
-        </ul>
-      </div>
-      <img class="shot" src="screenshots/mission-control.png" width="1600" height="1000" loading="lazy" alt="The Mission Control dock on the left with cards for Claude Code, Codex and Gemini CLI; the Claude Code card needs you and shows a risky git push --force request with Approve, Always and Deny buttons">
-    </article>
-
-    <article class="feat flip">
-      <div class="feat-copy">
-        <h3>Autopilot &amp; approval policy</h3>
-        <p>Stop babysitting routine prompts. With autopilot on, Rift answers an agent's prompt when your policy says it's routine — after a short, visible countdown you can cancel with <kbd>Esc</kbd>. It's off by default, per agent or for all of them.</p>
-        <ul class="ticks">
-          <li>Rules in <code>~/.config/rift/policy.toml</code>, plus a repo's <code>.rift/policy.toml</code> once you trust it</li>
-          <li><strong>Critical commands are never auto-approved.</strong> From an agent's pane they're answered No and you're notified; from an MCP client you get the critical confirm dialog, with Deny as the default</li>
-          <li>Protected paths and anything outside the repo always ask</li>
-          <li>Every automatic decision lands in a policy log you can read</li>
-        </ul>
-      </div>
-      <img class="shot" src="screenshots/autopilot.png" width="1600" height="1000" loading="lazy" alt="Autopilot counting down to approve cargo test on a Claude Code card, with the Policy Log overlay listing approved and denied requests and the rule that decided each">
-    </article>
-
-    <div class="feat-grid">
-      <article class="card">
-        <img class="shot" src="screenshots/workflow-compare.png" width="1600" height="1000" loading="lazy" alt="Compare candidates view for a best-of-3 run: Claude Code, Codex and Gemini CLI cards with files changed, test results, duration and cost, a diff below, and Merge, Discard others and Ask AI to judge buttons">
-        <h3>Best of N</h3>
-        <p>Give one task to 2–4 agents, each in its own git worktree. Compare diffs, test results, time and cost side by side, then merge the winner and discard the rest.</p>
-      </article>
-      <article class="card">
-        <img class="shot" src="screenshots/workflow-queue.png" width="1600" height="1000" loading="lazy" alt="Task queue overlay for a Claude Code agent with three queued tasks and keys to add, edit, remove, reorder and pause">
-        <h3>Task queues</h3>
-        <p>Line up the next tasks for an agent. Each one is sent when the agent goes idle, after a 3-second countdown you can cancel. Queues survive a restart.</p>
-      </article>
-    </div>
-
-    <div class="sub-ai">
-      <h3>More for agents</h3>
-      <ul class="pill-list">
-        <li><strong>Write &amp; Review</strong> — a second agent reviews every turn; forward its verdict with <kbd>f</kbd></li>
-        <li><strong>Fix failing tests</strong> — loops test failures back to the agent until they pass</li>
-        <li><strong>workflows.toml</strong> — your own templates with <code>{task}</code>, <code>{branch}</code>, <code>{cwd}</code></li>
-        <li><strong>Change review</strong> — per-turn checkpoints, diff and one-click revert with <kbd>⌘⇧J</kbd>; never touches your index or branches</li>
-        <li><strong>MCP server</strong> — <code>claude mcp add rift -- rift mcp</code>; agents read your panes and run commands only with your approval</li>
-        <li><strong>New Agent</strong> — start one in a fresh git worktree, or a 2×2 grid of them</li>
+        <li>Git Panel (async + CWD)</li>
+        <li>Docker Panel (async)</li>
+        <li>CI/CD Runs (gh / glab)</li>
+        <li>Port Dashboard (SIGTERM)</li>
+        <li>SSH Manager &amp; Tunnels</li>
+        <li>Process Tree (active PID)</li>
+        <li>Network Monitor</li>
+        <li>System Info</li>
+        <li>System HUD</li>
+        <li>File Manager (active CWD)</li>
+        <li>Time Warp (16 MiB)</li>
+        <li>Regex Find &amp; Playground</li>
+        <li>History Search (zsh + fish)</li>
+        <li>Snippets Library</li>
+        <li>asciinema Recorder</li>
+        <li>Broadcast Input</li>
+        <li>Compare Pane Output</li>
+        <li>Kitty Inline Images</li>
+        <li>Secret Masking</li>
+        <li>Command Heatmap</li>
+        <li>Redacted Audit Log</li>
+        <li>MCP Server</li>
+        <li>Change Review Checkpoints</li>
+        <li>Preview-Then-Accept</li>
       </ul>
     </div>
   </div>
 </section>
 
 <!-- ───────────────────────── COMPARE ───────────────────────── -->
-<section id="compare" class="compare" aria-labelledby="compare-title">
+<section id="compare" class="section-alt" aria-labelledby="compare-title">
   <div class="wrap">
-    <p class="kicker">// compare</p>
-    <h2 id="compare-title">Why Rift?</h2>
-    <p class="section-lede">Honest comparison. Rift is young; the others are excellent and far more mature. Pick Rift if the combination below is what you want.</p>
+    <div class="section-head">
+      <p class="kicker">Honest Comparison</p>
+      <h2 id="compare-title">Where Rift fits in your stack.</h2>
+      <p class="section-lede">Ghostty, Warp, and iTerm2 are outstanding, battle-tested terminals. Choose Rift when you want GPU-first native Rust speed combined with 14-agent Mission Control, local-first AI, and built-in async dev tools — with zero account walls.</p>
+    </div>
+
     <div class="table-scroll" role="region" aria-labelledby="compare-title" tabindex="0">
       <table class="cmp">
         <thead>
-          <tr><th scope="col">Feature</th><th scope="col" class="us">Rift</th><th scope="col">Ghostty</th><th scope="col">Warp</th><th scope="col">iTerm2</th></tr>
+          <tr>
+            <th scope="col">Capability</th>
+            <th scope="col" class="us">Rift</th>
+            <th scope="col">Ghostty</th>
+            <th scope="col">Warp</th>
+            <th scope="col">iTerm2</th>
+          </tr>
         </thead>
         <tbody>
           <tr><th scope="row">Open source</th><td class="us"><span class="y">✓</span> MIT</td><td><span class="y">✓</span> MIT</td><td><span class="n">✗</span></td><td><span class="y">✓</span> GPL</td></tr>
-          <tr><th scope="row">Native app</th><td class="us"><span class="y">✓</span> Rust</td><td><span class="y">✓</span> Zig</td><td><span class="y">✓</span> Rust</td><td><span class="y">✓</span> Obj‑C</td></tr>
-          <tr><th scope="row">GPU rendering</th><td class="us"><span class="p">◐</span> optional (wgpu)</td><td><span class="y">✓</span></td><td><span class="y">✓</span></td><td><span class="y">✓</span> Metal</td></tr>
-          <tr><th scope="row">No account required</th><td class="us"><span class="y">✓</span></td><td><span class="y">✓</span></td><td><span class="p">◐</span> for AI features</td><td><span class="y">✓</span></td></tr>
-          <tr><th scope="row">Command blocks</th><td class="us"><span class="y">✓</span></td><td><span class="n">✗</span></td><td><span class="y">✓</span></td><td><span class="p">◐</span> marks</td></tr>
-          <tr><th scope="row">Built-in AI chat / NL → command</th><td class="us"><span class="p">◐</span> preview</td><td><span class="n">✗</span></td><td><span class="y">✓</span></td><td><span class="p">◐</span> plugin</td></tr>
-          <tr><th scope="row">Bring your own key / local models</th><td class="us"><span class="y">✓</span> incl. Ollama</td><td>—</td><td><span class="p">◐</span></td><td><span class="p">◐</span> plugin</td></tr>
-          <tr><th scope="row">Dangerous-command preview</th><td class="us"><span class="y">✓</span></td><td><span class="n">✗</span></td><td><span class="n">✗</span></td><td><span class="n">✗</span></td></tr>
-          <tr><th scope="row">AI agent mission control</th><td class="us"><span class="y">✓</span> dock + autopilot</td><td><span class="n">✗</span></td><td><span class="p">◐</span> own agents</td><td><span class="n">✗</span></td></tr>
-          <tr><th scope="row">Built-in browser panel</th><td class="us"><span class="y">✓</span></td><td><span class="n">✗</span></td><td><span class="n">✗</span></td><td><span class="p">◐</span></td></tr>
-          <tr><th scope="row">Screen effects / shaders</th><td class="us"><span class="y">✓</span> 6 built in</td><td><span class="y">✓</span> custom shaders</td><td><span class="n">✗</span></td><td><span class="n">✗</span></td></tr>
+          <tr><th scope="row">Native implementation</th><td class="us"><span class="y">✓</span> Rust</td><td><span class="y">✓</span> Zig</td><td><span class="y">✓</span> Rust</td><td><span class="y">✓</span> Obj‑C</td></tr>
+          <tr><th scope="row">GPU rendering</th><td class="us"><span class="y">✓</span> default (wgpu + CPU fallback)</td><td><span class="y">✓</span></td><td><span class="y">✓</span></td><td><span class="y">✓</span> Metal</td></tr>
+          <tr><th scope="row">No account required</th><td class="us"><span class="y">✓</span> Local-first</td><td><span class="y">✓</span></td><td><span class="p">◐</span> for AI features</td><td><span class="y">✓</span></td></tr>
+          <tr><th scope="row">AI agent Mission Control</th><td class="us"><span class="y">✓</span> 14 built-in + custom TOML</td><td><span class="n">✗</span></td><td><span class="p">◐</span> own agents</td><td><span class="n">✗</span></td></tr>
+          <tr><th scope="row">Command blocks (OSC 133)</th><td class="us"><span class="y">✓</span></td><td><span class="n">✗</span></td><td><span class="y">✓</span></td><td><span class="p">◐</span> marks</td></tr>
+          <tr><th scope="row">BYOK / Offline Ollama AI</th><td class="us"><span class="y">✓</span> DeepSeek, OpenAI, GLM, Ollama</td><td>—</td><td><span class="p">◐</span></td><td><span class="p">◐</span> plugin</td></tr>
+          <tr><th scope="row">Dangerous-command preview</th><td class="us"><span class="y">✓</span> Preview-Then-Accept</td><td><span class="n">✗</span></td><td><span class="n">✗</span></td><td><span class="n">✗</span></td></tr>
+          <tr><th scope="row">Built-in async dev tools</th><td class="us"><span class="y">✓</span> 32 tools + WebView browser</td><td><span class="n">✗</span></td><td><span class="n">✗</span></td><td><span class="p">◐</span></td></tr>
+          <tr><th scope="row">Screen effects / shaders</th><td class="us"><span class="y">✓</span> 6 built-in</td><td><span class="y">✓</span> custom shaders</td><td><span class="n">✗</span></td><td><span class="n">✗</span></td></tr>
           <tr><th scope="row">Platforms</th><td class="us">macOS, Linux</td><td>macOS, Linux</td><td>macOS, Linux, Windows</td><td>macOS</td></tr>
-          <tr><th scope="row">Maturity</th><td class="us">Early (v0.5)</td><td>Stable</td><td>Stable</td><td>Very mature</td></tr>
         </tbody>
       </table>
     </div>
-    <p class="fine">✓ yes · ◐ partial / in progress · ✗ no. Based on our reading of each project's public docs as of 2026; things move fast — <a href="https://github.com/overkazaf/rift/issues">corrections welcome</a>.</p>
+    <p class="fine">✓ yes · ◐ partial · ✗ no. Based on public documentation as of 2026 — <a href="https://github.com/overkazaf/rift/issues">corrections welcome</a>.</p>
   </div>
 </section>
 
 <!-- ───────────────────────── SHORTCUTS ───────────────────────── -->
-<section id="shortcuts" class="shortcuts" aria-labelledby="shortcuts-title">
+<section id="shortcuts" aria-labelledby="shortcuts-title">
   <div class="wrap">
-    <p class="kicker">// shortcuts</p>
-    <h2 id="shortcuts-title">Keyboard cheat sheet</h2>
-    <p class="section-lede">macOS bindings shown. On Linux, <kbd>⌘⇧</kbd> shortcuts use <kbd>Ctrl+Shift</kbd>.</p>
+    <div class="section-head">
+      <p class="kicker">Keyboard Reference</p>
+      <h2 id="shortcuts-title">Commercial-grade shortcuts, fully rebindable.</h2>
+      <p class="section-lede">macOS bindings shown below. On Linux, <code>mod</code> maps to <kbd>Ctrl</kbd> (e.g. <kbd>Ctrl+Shift+P</kbd>, <kbd>Ctrl+Shift+T</kbd>, <kbd>Alt+1</kbd>…<kbd>9</kbd>) so bare readline/editor chords pass straight through. Override any action under <code>[keybindings]</code> or run <code>rift --list-keybindings</code>.</p>
+    </div>
+
     <div class="kb-grid">
       <div class="kb">
-        <h3>Essentials</h3>
+        <h3>Essentials &amp; AI</h3>
         <dl>
-          <dt><kbd>⌘P</kbd></dt><dd>Command palette</dd>
+          <dt><kbd>⌘⇧P</kbd> <kbd>⌘P</kbd></dt><dd>Command palette</dd>
+          <dt><kbd>⌘,</kbd></dt><dd>Preferences</dd>
+          <dt><kbd>⌘F</kbd></dt><dd>Find (<code>Aa</code> / <code>.*</code> regex)</dd>
           <dt><kbd>⌘K</kbd></dt><dd>Ask AI about this</dd>
           <dt><kbd>⌘⇧A</kbd></dt><dd>AI chat sidebar</dd>
           <dt><kbd>⌘⇧;</kbd></dt><dd>Agent Mission Control</dd>
-          <dt><kbd>⌘⇧.</kbd></dt><dd>Next agent that needs you</dd>
-          <dt><kbd>Tab</kbd></dt><dd>Accept fix suggestion</dd>
+          <dt><kbd>⌘⇧.</kbd></dt><dd>Next agent needing you</dd>
+          <dt><kbd>Tab</kbd></dt><dd>Accept inline fix</dd>
           <dt><kbd>⌘Y</kbd></dt><dd>History search</dd>
-          <dt><kbd>⌘F</kbd></dt><dd>Find in scrollback</dd>
-          <dt><kbd>⌘.</kbd></dt><dd>Autocomplete (<kbd>⌃Space</kbd> at a shell prompt)</dd>
-          <dt><kbd>⌘,</kbd></dt><dd>Preferences</dd>
+          <dt><kbd>⌘.</kbd></dt><dd>Autocomplete</dd>
         </dl>
       </div>
+
       <div class="kb">
-        <h3>Blocks</h3>
+        <h3>Windows, Tabs &amp; Blocks</h3>
         <dl>
-          <dt><kbd>⌘⇧↑</kbd> <kbd>⌘⇧↓</kbd></dt><dd>Previous / next block</dd>
-          <dt><kbd>⌘⇧C</kbd></dt><dd>Copy block output</dd>
-          <dt><kbd>⌘C</kbd></dt><dd>Copy selected block / selection</dd>
-        </dl>
-        <h3>Windows &amp; tabs</h3>
-        <dl>
+          <dt><kbd>⌘T</kbd></dt><dd>New tab (inherits CWD)</dd>
+          <dt><kbd>⌘1</kbd>…<kbd>⌘9</kbd></dt><dd>Jump to tab 1–9</dd>
+          <dt><kbd>⌘⇧[</kbd> <kbd>⌘⇧]</kbd></dt><dd>Prev / next tab</dd>
+          <dt><kbd>⌘⇧W</kbd></dt><dd>Close tab</dd>
           <dt><kbd>⌘N</kbd></dt><dd>New window</dd>
           <dt><kbd>⌥⌘W</kbd></dt><dd>Close window</dd>
-          <dt><kbd>⌘⇧T</kbd></dt><dd>New tab</dd>
-          <dt><kbd>⌘⇧W</kbd></dt><dd>Close tab</dd>
-          <dt><kbd>⌘⇧[</kbd> <kbd>⌘⇧]</kbd></dt><dd>Previous / next tab</dd>
-          <dt><kbd>⌃Tab</kbd></dt><dd>Cycle tabs</dd>
+          <dt><kbd>⌘Q</kbd></dt><dd>Safe quit (confirms procs)</dd>
+          <dt><kbd>⌥⌘K</kbd></dt><dd>Clear scrollback</dd>
+          <dt><kbd>⌘⇧↑</kbd> <kbd>⌘⇧↓</kbd></dt><dd>Prev / next block</dd>
         </dl>
       </div>
+
       <div class="kb">
-        <h3>Panes</h3>
+        <h3>Panes &amp; Zoom</h3>
         <dl>
           <dt><kbd>⌘D</kbd></dt><dd>Split right</dd>
           <dt><kbd>⌘⇧D</kbd></dt><dd>Split down</dd>
           <dt><kbd>⌘W</kbd></dt><dd>Close pane</dd>
           <dt><kbd>⌘⇧↩</kbd></dt><dd>Zoom pane</dd>
-          <dt><kbd>⌃⌘=</kbd></dt><dd>Equalize</dd>
-          <dt><kbd>⌘[</kbd> <kbd>⌘]</kbd></dt><dd>Previous / next pane</dd>
-          <dt><kbd>⌥⌘</kbd>+arrow</dt><dd>Focus pane in direction</dd>
-          <dt><kbd>⌃⌘</kbd>+arrow</dt><dd>Resize pane</dd>
-          <dt><kbd>⇧⌃⌘</kbd>+arrow</dt><dd>Swap pane</dd>
+          <dt><kbd>⌃⌘=</kbd></dt><dd>Equalize panes</dd>
+          <dt><kbd>⌘[</kbd> <kbd>⌘]</kbd></dt><dd>Prev / next pane</dd>
+          <dt><kbd>⌥⌘</kbd>+arrows</dt><dd>Focus pane by direction</dd>
+          <dt><kbd>⌃⌘</kbd>+arrows</dt><dd>Resize pane</dd>
+          <dt><kbd>⇧⌃⌘</kbd>+arrows</dt><dd>Swap pane</dd>
+          <dt><kbd>⌘=</kbd> <kbd>⌘-</kbd> <kbd>⌘0</kbd></dt><dd>Font zoom in / out / reset</dd>
         </dl>
       </div>
+
       <div class="kb">
-        <h3>Tools</h3>
+        <h3>Async Dev Tools</h3>
         <dl>
-          <dt><kbd>⌘⇧B</kbd></dt><dd>Browser panel</dd>
+          <dt><kbd>⌘⇧B</kbd></dt><dd>Built-in browser</dd>
           <dt><kbd>⌘⇧J</kbd></dt><dd>Change review</dd>
-          <dt><kbd>⌘⇧S</kbd></dt><dd>SSH manager</dd>
-          <dt><kbd>⌘⇧H</kbd></dt><dd>HUD</dd>
-          <dt><kbd>⌃⇧Z</kbd></dt><dd>Time Warp</dd>
           <dt><kbd>⌘⇧G</kbd></dt><dd>Git panel</dd>
           <dt><kbd>⌘⇧O</kbd></dt><dd>Docker panel</dd>
-          <dt><kbd>⌘⇧R</kbd></dt><dd>Record session</dd>
+          <dt><kbd>⌘⇧I</kbd></dt><dd>CI/CD panel</dd>
+          <dt><kbd>⌘⇧S</kbd></dt><dd>SSH manager</dd>
+          <dt><kbd>⌘⇧H</kbd></dt><dd>System HUD</dd>
+          <dt><kbd>⌘⇧Z</kbd></dt><dd>Time Warp</dd>
+          <dt><kbd>⌘⇧M</kbd></dt><dd>Secret masking</dd>
           <dt><kbd>⌃⇧1</kbd>…<kbd>6</kbd></dt><dd>Effects (<kbd>⌃⇧0</kbd> off)</dd>
         </dl>
       </div>
     </div>
-    <p class="fine">Full list: <a href="https://github.com/overkazaf/rift#keyboard-shortcuts">README → Keyboard shortcuts</a>, or search anything in <kbd>⌘P</kbd>.</p>
+    <p class="fine">Complete list: <code>rift --list-keybindings</code> or <a href="https://github.com/overkazaf/rift#keyboard-shortcuts">README → Keyboard shortcuts</a>.</p>
   </div>
 </section>
 
-<!-- ───────────────────────── INSTALL ───────────────────────── -->
-<section id="install" class="install" aria-labelledby="install-title">
+<!-- ───────────────────────── INSTALL & QUICKSTART ───────────────────────── -->
+<section id="install" class="section-alt" aria-labelledby="install-title">
   <div class="wrap two-col">
     <div>
-      <p class="kicker">// install</p>
-      <h2 id="install-title">Quickstart</h2>
-      <p>Download <code>Rift-0.5.0-macos.dmg</code> (or the Linux <code>.tar.gz</code>) from <a href="https://github.com/overkazaf/rift/releases">GitHub Releases</a>, or build from source with a stable Rust toolchain.</p>
+      <p class="kicker">Install &amp; Quickstart</p>
+      <h2 id="install-title">Build in one command or install <code>Rift.app</code>.</h2>
+      <p>Grab prebuilt binaries from <a href="https://github.com/overkazaf/rift/releases">GitHub Releases</a> (self-upgrade anytime with <code>rift upgrade</code>), or compile from source with a stable Rust toolchain.</p>
       <ol class="steps">
-        <li>Clone and build with GPU rendering and the built-in browser.</li>
-        <li>Run it. Shell integration for zsh, bash and fish is injected automatically.</li>
-        <li>On macOS, optionally wrap it into <code>Rift.app</code>.</li>
+        <li><code>gpu</code> is enabled by default — plain <code>cargo build --release</code> gives you the full <code>wgpu</code> pipeline.</li>
+        <li>Add <code>--features gpu,webview</code> to include the built-in browser panel, or <code>--no-default-features</code> for pure CPU softbuffer.</li>
+        <li>On macOS, run <code>./scripts/bundle_macos.sh --install</code> to build, verify WebKit &amp; version, and install <code>/Applications/Rift.app</code>.</li>
       </ol>
-      <p class="fine">Feature flags: <code>gpu</code> (wgpu renderer + GPU effects), <code>webview</code> (built-in browser; uses the system WebView — WebKitGTK on Linux), <code>plugins</code> (experimental WASM plugins).</p>
+
+      <table class="flag-table" aria-label="Cargo feature flags">
+        <thead>
+          <tr><th>Feature</th><th>Default</th><th>What it adds</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>gpu</code></td><td><span class="y">Yes</span></td><td><code>wgpu</code> glyph-atlas renderer, ligatures, GPU shaders</td></tr>
+          <tr><td><code>webview</code></td><td>No</td><td>Docked browser panel (WKWebView / WebKitGTK)</td></tr>
+          <tr><td><code>plugins</code></td><td>No</td><td>Sandboxed WASM plugin host (<code>wasmtime</code> + fuel)</td></tr>
+        </tbody>
+      </table>
     </div>
+
     <div class="code-stack">
       <div class="code">
-        <button class="copy" type="button" data-copy="build">Copy</button>
-<pre id="build"><code><span class="c"># build from source</span>
+        <div class="code-label">
+          <span>Full build (GPU + Built-in Browser)</span>
+          <button class="copy" type="button" data-copy="cmd-full">Copy</button>
+        </div>
+<pre id="cmd-full"><code><span class="c"># clone &amp; build with wgpu renderer + embedded WebView browser</span>
 git clone https://github.com/overkazaf/rift.git
 cd rift
 cargo build --release --features gpu,webview
 ./target/release/rift</code></pre>
       </div>
+
       <div class="code">
-        <button class="copy" type="button" data-copy="bundle">Copy</button>
-<pre id="bundle"><code><span class="c"># macOS: create target/Rift.app</span>
+        <div class="code-label">
+          <span>Default GPU vs. Pure CPU builds</span>
+          <button class="copy" type="button" data-copy="cmd-variants">Copy</button>
+        </div>
+<pre id="cmd-variants"><code><span class="c"># default build (wgpu GPU enabled out of the box)</span>
+cargo build --release
+
+<span class="c"># pure CPU softbuffer build (no GPU dependency)</span>
+cargo build --release --no-default-features</code></pre>
+      </div>
+
+      <div class="code">
+        <div class="code-label">
+          <span>macOS App Bundle</span>
+          <button class="copy" type="button" data-copy="cmd-macos">Copy</button>
+        </div>
+<pre id="cmd-macos"><code><span class="c"># create target/Rift.app</span>
 ./scripts/bundle_macos.sh
-open target/Rift.app</code></pre>
+
+<span class="c"># build + install directly to /Applications/Rift.app</span>
+./scripts/bundle_macos.sh --install</code></pre>
       </div>
     </div>
   </div>
 </section>
 
-<!-- ───────────────────────── AI SETUP ───────────────────────── -->
-<section id="ai-setup" class="ai-setup" aria-labelledby="ai-title">
+<!-- ───────────────────────── AI & AGENT CONFIG ───────────────────────── -->
+<section id="ai-setup" aria-labelledby="ai-title">
   <div class="wrap two-col">
     <div>
-      <p class="kicker">// ai setup</p>
-      <h2 id="ai-title">Bring your own model</h2>
-      <p>Edit <code>~/.config/rift/config.toml</code>. Any OpenAI-compatible endpoint works; Ollama runs entirely on your machine.</p>
-      <p>If <code>api_key</code> is omitted, Rift reads <code>$DEEPSEEK_API_KEY</code> or <code>$OPENAI_API_KEY</code> from the environment — so the key never has to live in a file.</p>
-      <p class="fine">Turn individual features off under <code>[ai]</code>, or from the AI menu / palette at any time.</p>
+      <p class="kicker">AI &amp; Agent Config</p>
+      <h2 id="ai-title">Bring your own model — or run 100% offline.</h2>
+      <p>Edit <code>~/.config/rift/config.toml</code> (or tweak live in <kbd>⌘,</kbd> Preferences). Any OpenAI-compatible API works, and Ollama runs completely locally with zero network egress.</p>
+      <p>Omit <code>api_key</code> to read from environment variables (<code>$DEEPSEEK_API_KEY</code>, <code>$OPENAI_API_KEY</code>, <code>$ZHIPUAI_API_KEY</code>). Cloud AI stays off until you explicitly accept a one-time consent prompt, and secrets are redacted before leaving your machine.</p>
+      <p class="fine">Route Fix, <code>#</code> NL, and Chat to different providers under <code>[ai]</code> (<code>fix_provider</code>, <code>nl_provider</code>, <code>chat_provider</code>).</p>
     </div>
+
     <div class="code-stack">
-      <div class="tabs" role="tablist" aria-label="AI provider">
-        <button role="tab" id="t-ds" aria-controls="p-ds" aria-selected="true">DeepSeek</button>
-        <button role="tab" id="t-oa" aria-controls="p-oa" aria-selected="false" tabindex="-1">OpenAI</button>
-        <button role="tab" id="t-ol" aria-controls="p-ol" aria-selected="false" tabindex="-1">Ollama (local)</button>
+      <div class="tabs" role="tablist" aria-label="AI provider configuration">
+        <button role="tab" id="t-ds" aria-controls="p-ds" aria-selected="true" type="button">DeepSeek</button>
+        <button role="tab" id="t-oa" aria-controls="p-oa" aria-selected="false" tabindex="-1" type="button">OpenAI</button>
+        <button role="tab" id="t-gl" aria-controls="p-gl" aria-selected="false" tabindex="-1" type="button">GLM (智谱)</button>
+        <button role="tab" id="t-ol" aria-controls="p-ol" aria-selected="false" tabindex="-1" type="button">Ollama (local)</button>
       </div>
-      <div class="code" role="tabpanel" id="p-ds" aria-labelledby="t-ds">
-        <button class="copy" type="button" data-copy="cfg-ds">Copy</button>
-<pre id="cfg-ds"><code>[llm]
-provider = "openai"          <span class="c"># any OpenAI-compatible API</span>
-model    = "deepseek-chat"
-api_url  = "https://api.deepseek.com"
-<span class="c"># api_key from $DEEPSEEK_API_KEY</span>
 
-[ai]
-auto_fix = true              <span class="c"># inline fix on failed commands</span>
-nl_hash  = true              <span class="c"># "# ..." at the prompt → command</span></code></pre>
+      <div class="code" role="tabpanel" id="p-ds" aria-labelledby="t-ds">
+        <div class="code-label">
+          <span>~/.config/rift/config.toml · DeepSeek</span>
+          <button class="copy" type="button" data-copy="cfg-ds">Copy</button>
+        </div>
+<pre id="cfg-ds"><code><span class="k">[llm]</span>
+provider = <span class="s">"openai"</span>          <span class="c"># any OpenAI-compatible API</span>
+model    = <span class="s">"deepseek-chat"</span>
+api_url  = <span class="s">"https://api.deepseek.com"</span>
+<span class="c"># reads $DEEPSEEK_API_KEY from env</span>
+
+<span class="k">[ai]</span>
+auto_fix = <span class="n">true</span>              <span class="c"># inline fix on failed commands</span>
+nl_hash  = <span class="n">true</span>              <span class="c"># "# ..." at prompt → command</span></code></pre>
       </div>
+
       <div class="code" role="tabpanel" id="p-oa" aria-labelledby="t-oa" hidden>
-        <button class="copy" type="button" data-copy="cfg-oa">Copy</button>
-<pre id="cfg-oa"><code>[llm]
-provider = "openai"
-model    = "gpt-4o-mini"
-api_url  = "https://api.openai.com"
-<span class="c"># api_key from $OPENAI_API_KEY</span></code></pre>
+        <div class="code-label">
+          <span>~/.config/rift/config.toml · OpenAI</span>
+          <button class="copy" type="button" data-copy="cfg-oa">Copy</button>
+        </div>
+<pre id="cfg-oa"><code><span class="k">[llm]</span>
+provider = <span class="s">"openai"</span>
+model    = <span class="s">"gpt-4o-mini"</span>
+api_url  = <span class="s">"https://api.openai.com"</span>
+<span class="c"># reads $OPENAI_API_KEY from env</span></code></pre>
       </div>
+
+      <div class="code" role="tabpanel" id="p-gl" aria-labelledby="t-gl" hidden>
+        <div class="code-label">
+          <span>~/.config/rift/config.toml · GLM</span>
+          <button class="copy" type="button" data-copy="cfg-gl">Copy</button>
+        </div>
+<pre id="cfg-gl"><code><span class="k">[llm]</span>
+provider = <span class="s">"glm"</span>
+model    = <span class="s">"glm-4.6"</span>
+api_url  = <span class="s">"https://open.bigmodel.cn"</span>
+<span class="c"># reads $ZHIPUAI_API_KEY from env</span></code></pre>
+      </div>
+
       <div class="code" role="tabpanel" id="p-ol" aria-labelledby="t-ol" hidden>
-        <button class="copy" type="button" data-copy="cfg-ol">Copy</button>
-<pre id="cfg-ol"><code>[llm]
-provider = "ollama"          <span class="c"># fully local, no key</span>
-model    = "llama3.2"
-api_url  = "http://localhost:11434"</code></pre>
+        <div class="code-label">
+          <span>~/.config/rift/config.toml · Offline Ollama</span>
+          <button class="copy" type="button" data-copy="cfg-ol">Copy</button>
+        </div>
+<pre id="cfg-ol"><code><span class="k">[llm]</span>
+provider = <span class="s">"ollama"</span>          <span class="c"># 100% local, no API key</span>
+model    = <span class="s">"llama3.2"</span>
+api_url  = <span class="s">"http://localhost:11434"</span></code></pre>
       </div>
     </div>
-  </div>
-</section>
-
-<!-- ───────────────────────── PRIVACY ───────────────────────── -->
-<section id="privacy" class="privacy" aria-labelledby="privacy-title">
-  <div class="wrap">
-    <p class="kicker">// privacy</p>
-    <h2 id="privacy-title">Local-first, by design</h2>
-    <ul class="privacy-list">
-      <li><strong>No account, no telemetry.</strong> Rift doesn't phone home.</li>
-      <li><strong>Your key, your provider.</strong> AI requests go straight from your machine to the endpoint you configure — or nowhere, with Ollama.</li>
-      <li><strong>Context only when you ask.</strong> Screen or block text is sent only for the AI action you trigger (and for auto-fix on failed commands, which you can turn off).</li>
-      <li><strong>Observer stays home.</strong> Opt-in, stored under <code>~/.config/rift/observer/</code>, skips sensitive commands and never records arguments.</li>
-      <li><strong>Consent first.</strong> Cloud AI stays off until you answer a one-time prompt; a key in your environment alone never enables it, and secrets are redacted before anything is sent.</li>
-      <li><strong>Clipboard is yours.</strong> Programs can't read it: OSC 52 reads are blocked by default, and writes are size-capped and announced.</li>
-      <li><strong>SSH host keys are checked.</strong> Hosts are verified against <code>~/.ssh/known_hosts</code>; unknown hosts ask first and changed keys are flagged.</li>
-      <li><strong>Secret masking.</strong> API keys and tokens on screen can be masked with <kbd>⌘⇧M</kbd>.</li>
-    </ul>
   </div>
 </section>
 
 <!-- ───────────────────────── FAQ ───────────────────────── -->
-<section id="faq" class="faq" aria-labelledby="faq-title">
+<section id="faq" class="section-alt faq" aria-labelledby="faq-title">
   <div class="wrap">
-    <p class="kicker">// faq</p>
-    <h2 id="faq-title">FAQ</h2>
-    <details>
-      <summary>Is Rift ready to be my daily driver?</summary>
-      <p>The terminal core — rendering, splits, tabs, blocks, shell integration, session restore — is the most solid part of Rift. The AI features are in active development and marked <em>preview</em>. Expect rough edges and please file issues.</p>
-    </details>
-    <details>
-      <summary>Do I need an AI key to use it?</summary>
-      <p>No. Without a model configured, Rift is simply a fast terminal with blocks and tools. Add Ollama for fully offline AI, or a DeepSeek/OpenAI key when you want it.</p>
-    </details>
-    <details>
-      <summary>Will AI ever run a command on its own?</summary>
-      <p>Rift's own AI never does: generated and suggested commands are typed into your prompt for review, and you press Enter. Dangerous commands additionally go through Preview-Then-Accept. For coding agents, autopilot can answer routine prompts for you — but only if you turn it on, only when your policy approves the request, and never for critical commands.</p>
-    </details>
-    <details>
-      <summary>Which coding agents does Mission Control support?</summary>
-      <p>Claude Code, Codex CLI, Gemini CLI, opencode, Aider and Cursor CLI are detected automatically. For exact state tracking, point Claude Code hooks or Codex <code>notify</code> at <code>rift agent-event</code> — see the <a href="https://github.com/overkazaf/rift#mission-control-for-ai-agents">README</a>.</p>
-    </details>
-    <details>
-      <summary>Does it modify my <code>.zshrc</code> / <code>.bashrc</code>?</summary>
-      <p>No. Hooks are injected at launch (<code>ZDOTDIR</code> for zsh, <code>--rcfile</code> for bash, <code>--init-command</code> for fish) and your own config is sourced first.</p>
-    </details>
-    <details>
-      <summary>Which platforms are supported?</summary>
-      <p>macOS is the primary target. Linux builds; it gets less testing today. Windows is not supported yet.</p>
-    </details>
-    <details>
-      <summary>Nerd Font icons show as blank boxes.</summary>
-      <p>Rift falls back through Nerd Font, Powerline and CJK fonts it finds on your system. If icons are still missing, set <code>font_family = "MesloLGS NF"</code> (or another Nerd Font) under <code>[general]</code>.</p>
-    </details>
-    <details>
-      <summary>Why are effects on <kbd>⌃⇧</kbd> and not <kbd>⌘⇧</kbd>?</summary>
-      <p>macOS reserves <kbd>⌘⇧3</kbd>–<kbd>⌘⇧5</kbd> for screenshots, so effects live on <kbd>⌃⇧1</kbd>–<kbd>⌃⇧6</kbd> and in View → Effects.</p>
-    </details>
+    <div class="section-head">
+      <p class="kicker">FAQ</p>
+      <h2 id="faq-title">Common questions.</h2>
+    </div>
+
+    <div class="faq-list">
+      <details>
+        <summary>Is GPU rendering enabled by default?</summary>
+        <p>Yes. <code>default = ["gpu"]</code> enables the <code>wgpu</code> pipeline out of the box (Metal on macOS, Vulkan/DX12 on Linux). If GPU initialization fails or you compile with <code>--no-default-features</code>, Rift falls back cleanly to its damage-tracked CPU renderer.</p>
+      </details>
+
+      <details>
+        <summary>Do I need an AI API key to use Rift?</summary>
+        <p>No. Without an <code>[llm]</code> section, Rift is a fast GPU-first terminal with command blocks, 14-agent Mission Control, splits, and 32 async dev tools. Add Ollama for offline AI or your own API key whenever you want.</p>
+      </details>
+
+      <details>
+        <summary>Which coding agents work with Mission Control?</summary>
+        <p>14 agents ship built-in: Claude Code, Codex, Gemini CLI, Antigravity (<code>agy</code>), <code>pi</code>, opencode, Aider, Cursor CLI, Goose, Amp, Droid, Kiro CLI, Copilot CLI, and Qwen Code — plus unlimited custom agents via <code>[agents.custom.&lt;slug&gt;]</code>.</p>
+      </details>
+
+      <details>
+        <summary>Will Rift ever auto-execute AI commands?</summary>
+        <p>Rift's own AI never executes commands for you: generated commands and fixes are typed into your prompt for review, and destructive commands hit Preview-Then-Accept. Agent autopilot is opt-in per agent/policy and never auto-approves critical actions.</p>
+      </details>
+
+      <details>
+        <summary>Does shell integration edit my <code>.zshrc</code> or <code>.bashrc</code>?</summary>
+        <p>Never. OSC 133 and OSC 7 hooks are injected transparently at launch (<code>ZDOTDIR</code> for zsh, <code>--rcfile</code> for bash, <code>--init-command</code> for fish) while sourcing your existing shell config first.</p>
+      </details>
+
+      <details>
+        <summary>How does Rift handle macOS &amp; Linux shortcuts?</summary>
+        <p>macOS uses native <kbd>⌘</kbd> chords (<kbd>⌘T</kbd>, <kbd>⌘,</kbd>, <kbd>⌘1</kbd>…<kbd>⌘9</kbd>, <kbd>⌘⇧P</kbd>, <kbd>⌘Q</kbd>); Linux uses <kbd>Ctrl+Shift</kbd> / <kbd>Alt+1..9</kbd> so shell and Vim/Emacs bindings stay untouched. Screen effects live on <kbd>⌃⇧1</kbd>…<kbd>6</kbd> so macOS screenshot chords never conflict.</p>
+      </details>
+    </div>
   </div>
 </section>
 
 <!-- ───────────────────────── SUPPORT ───────────────────────── -->
 <section class="support" aria-labelledby="support-title">
-  <div class="wrap support-inner">
-    <div>
-      <h2 id="support-title">Built by one person, in the open.</h2>
-      <p>If Rift saves you time, a star helps people find it and a coffee keeps the AI bills paid.</p>
-    </div>
-    <div class="cta">
-      <a class="btn btn-primary" href="https://ko-fi.com/john5555555555">☕ Support on Ko‑fi</a>
-      <a class="btn btn-ghost" href="https://github.com/overkazaf/rift">★ Star on GitHub</a>
+  <div class="wrap">
+    <div class="support-inner">
+      <div>
+        <h2 id="support-title">Open source, crafted in Rust, built in the open.</h2>
+        <p>Star Rift on GitHub to follow releases, open an issue with feedback, or buy a coffee on Ko‑fi.</p>
+      </div>
+      <div class="cta">
+        <a class="btn btn-primary" href="https://github.com/overkazaf/rift">★ Star on GitHub</a>
+        <a class="btn btn-ghost" href="https://ko-fi.com/john5555555555">☕ Support on Ko‑fi</a>
+      </div>
     </div>
   </div>
 </section>
@@ -575,9 +1325,33 @@ api_url  = "http://localhost:11434"</code></pre>
 
 <footer class="footer">
   <div class="wrap footer-inner">
-    <p><img src="favicon.png" alt="" width="20" height="20"> <strong>Rift</strong> by <a href="https://github.com/overkazaf">@overkazaf</a></p>
-    <p><a href="https://github.com/overkazaf/rift">GitHub</a> · <a href="https://ko-fi.com/john5555555555">Ko‑fi</a> · <a href="https://github.com/overkazaf/rift/blob/master/LICENSE">MIT License</a></p>
+    <p><img src="favicon.png" alt="" width="20" height="20"> <strong>Rift</strong> by <a href="https://github.com/overkazaf">@overkazaf</a> · v0.5.0</p>
+    <p><a href="https://github.com/overkazaf/rift">GitHub</a> · <a href="https://github.com/overkazaf/rift/releases">Releases</a> · <a href="https://ko-fi.com/john5555555555">Ko‑fi</a> · <a href="https://github.com/overkazaf/rift/blob/master/LICENSE">MIT License</a></p>
   </div>
 </footer>
+
+<!-- ───────────────────────── ACCESSIBLE LIGHTBOX ───────────────────────── -->
+<div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-labelledby="lb-title" hidden>
+  <div class="lb-dialog">
+    <div class="lb-top">
+      <div class="lb-title-wrap">
+        <h2 class="lb-title" id="lb-title">Screenshot</h2>
+        <span class="lb-counter" id="lb-counter">1 / 19</span>
+      </div>
+      <div class="lb-controls">
+        <button class="lb-btn" id="lb-prev" type="button" aria-label="Previous screenshot">←</button>
+        <button class="lb-btn" id="lb-next" type="button" aria-label="Next screenshot">→</button>
+        <button class="lb-btn" id="lb-close" type="button" aria-label="Close lightbox">✕</button>
+      </div>
+    </div>
+    <div class="lb-stage">
+      <img id="lb-img" src="screenshots/hero.png" alt="">
+    </div>
+    <div class="lb-caption">
+      <p id="lb-caption"></p>
+      <span class="lb-keys"><kbd>←</kbd> <kbd>→</kbd> navigate · <kbd>Esc</kbd> close</span>
+    </div>
+  </div>
+</div>
 </body>
 </html>

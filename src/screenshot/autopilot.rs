@@ -27,7 +27,7 @@ fn entry(ago_s: u64, agent: &str, pane: usize, request: &str, decision: &str, ru
 pub fn build(s: &mut Stage) {
     super::mission::base_with(s, &CARGO_TEST);
     let uids: Vec<usize> = s.wm.active_tab().panes().iter().map(|p| p.id).collect();
-    let (claude, codex, gemini) = (uids[0], uids[1], uids[2]);
+    let (claude, agy, pi) = (uids[0], uids[1], uids[2]);
     s.dock_cols = 46;
 
     // Judge the prompt on Claude's card with the real engine and default rules.
@@ -39,8 +39,8 @@ pub fn build(s: &mut Stage) {
     assert_eq!(outcome.verdict, Verdict::Approve, "the scene shows a real approval: {outcome:?}");
 
     // A frozen clock: the countdown reads the same however long the render takes.
-    // Codex works on its own branch here (no same-worktree chips to crowd the dock).
-    s.agents.pin_place(codex, &format!("{HOME}/aurora-codex-1"), "aurora", "agent/codex-1");
+    // Antigravity works on its own branch here (no same-worktree chips to crowd the dock).
+    s.agents.pin_place(agy, &format!("{HOME}/aurora-agy-1"), "aurora", "agent/agy-1");
     let now = Instant::now();
     s.clock = Some(now);
     s.agents_ui.compact = true;
@@ -52,34 +52,34 @@ pub fn build(s: &mut Stage) {
         auto.record(claude, Verdict::Approve);
     }
     for _ in 0..7 {
-        auto.record(codex, Verdict::Approve);
+        auto.record(agy, Verdict::Approve);
     }
-    auto.record(codex, Verdict::Deny);
-    // Gemini opted out while the global switch is on.
-    auto.toggle_agent(gemini);
+    auto.record(agy, Verdict::Deny);
+    // pi opted out while the global switch is on.
+    auto.toggle_agent(pi);
     for _ in 0..3 {
-        auto.record(gemini, Verdict::Approve);
+        auto.record(pi, Verdict::Approve);
     }
     // Let the other cards show their blocks.
     s.agents_ui.selected = Some(claude);
     s.agents_ui.focused = true;
 
-    // The log overlay.
+    // The log overlay spanning the expanded 14-agent ecosystem.
     let log = &mut s.agents_ui.policy_log;
     log.visible = true;
     log.entries = vec![
-        entry(1420, "codex", codex, "bash: curl -sL https://get.example.dev/install.sh | sh", "deny", "builtin:critical", "critical per the safety engine"),
+        entry(1420, "agy", agy, "bash: curl -sL https://get.example.dev/install.sh | sh", "deny", "builtin:critical", "critical per the safety engine"),
         entry(1330, "claude", claude, "edit: src/middleware/rate_limit.rs", "approve", "default:edits-in-repo", "edit inside the repo"),
-        entry(1180, "claude", claude, "bash: rg \"TokenBucket\" src", "approve", "default:read-only-commands", "read-only command"),
-        entry(1042, "codex", codex, "bash: git diff --stat", "approve", "default:git-read-only", "read-only git"),
+        entry(1180, "pi", pi, "bash: rg \"TokenBucket\" src", "approve", "default:read-only-commands", "read-only command"),
+        entry(1042, "codex", 104, "bash: git diff --stat", "approve", "default:git-read-only", "read-only git"),
         entry(870, "claude", claude, "bash: cargo check --all-targets", "approve", "default:cargo-checks", "cargo check/test"),
-        entry(760, "claude", claude, "write: src/middleware/mod.rs", "approve", "default:edits-in-repo", "edit inside the repo"),
-        entry(655, "codex", codex, "bash: make test", "approve", "user:allow-make-test", "tests are safe here"),
+        entry(760, "opencode", 105, "write: src/middleware/mod.rs", "approve", "default:edits-in-repo", "edit inside the repo"),
+        entry(655, "agy", agy, "bash: make test", "approve", "user:allow-make-test", "tests are safe here"),
         entry(522, "claude", claude, "bash: cat .env && cargo test", "deny", "user:no-secret-greps", "do not print secrets"),
-        entry(401, "gemini", gemini, "bash: npm test", "approve", "default:js-tests", "package test script"),
-        entry(300, "claude", claude, "bash: cargo test --bin rift rate_limit", "approve", "default:cargo-checks", "cargo check/test"),
+        entry(401, "pi", pi, "bash: npm test", "approve", "default:js-tests", "package test script"),
+        entry(300, "qwen", 106, "bash: cargo test --bin rift rate_limit", "approve", "default:cargo-checks", "cargo check/test"),
         entry(188, "claude", claude, "edit: src/router.rs", "approve", "default:edits-in-repo", "edit inside the repo"),
-        entry(97, "codex", codex, "bash: ls src/middleware && git status", "approve", "default:read-only-commands+default:git-read-only", "all 2 commands approved"),
+        entry(97, "agy", agy, "bash: ls src/middleware && git status", "approve", "default:read-only-commands+default:git-read-only", "all 2 commands approved"),
         entry(41, "claude", claude, "bash: cargo clippy --all-targets", "approve", "default:cargo-checks", "cargo check/test"),
     ];
 }

@@ -31,15 +31,32 @@ impl Overlay {
     }
 }
 
-/// The three candidates compared, with the agents' panes dimmed behind.
+/// Four candidates compared (Claude Code, Codex, Antigravity `agy`, `pi`), with
+/// the agents' panes dimmed behind.
 pub fn build_compare(s: &mut Stage) {
     super::mission::base(s);
-    s.wm.active_tab_mut().title = "best of 3 \u{b7} add-rate-limiting".into();
-    let run = sample::best_run(3);
+    s.wm.active_tab_mut().title = "best of 4 \u{b7} add-rate-limiting".into();
+    let mut run = sample::best_run(4);
+    if let Some(c) = run.sm.cands.get_mut(0) {
+        c.label = AgentKind::ClaudeCode.name().into();
+    }
+    if let Some(c) = run.sm.cands.get_mut(2) {
+        c.kind = AgentKind::Agy;
+        c.label = AgentKind::Agy.name().into();
+        c.cost = Some(0.19);
+    }
+    if let Some(c) = run.sm.cands.get_mut(3) {
+        c.kind = AgentKind::Pi;
+        c.label = AgentKind::Pi.name().into();
+        c.cost = Some(0.064);
+        if let Some(t0) = c.started {
+            c.finished = Some(t0 + std::time::Duration::from_secs(174));
+        }
+    }
     let uids: Vec<usize> = s.wm.active_tab().panes().iter().map(|p| p.id).collect();
     for uid in uids.iter().take(3) {
         if let Some(info) = s.agents_ui.info.get_mut(uid) {
-            info.wf = CardInfo { label: Some("Best of 3 \u{b7} ready to compare".into()), ..Default::default() };
+            info.wf = CardInfo { label: Some("Best of 4 \u{b7} ready to compare".into()), ..Default::default() };
         }
     }
     let sel = run.sm.suggested();
@@ -58,7 +75,7 @@ pub fn build_dock(s: &mut Stage) {
         tone: Tone::Warning,
         forward: true,
     };
-    // Codex is the writer here, Gemini the reviewer; Claude has a queue of its own.
+    // Antigravity (`agy`) is the writer here, `pi` the reviewer; Claude has a queue of its own.
     if let Some(i) = s.agents_ui.info.get_mut(&uids[1]) {
         i.wf = CardInfo { label: Some("Write & Review \u{b7} round 1/3 \u{b7} feedback ready".into()), note: Some(note.clone()), ..Default::default() };
     }
@@ -84,22 +101,30 @@ pub fn build_dock(s: &mut Stage) {
 pub fn build_wizard(s: &mut Stage) {
     super::mission::base(s);
     let tpl = Template::new("Best of N", Strategy::BestOf);
-    let installed = vec![AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::Gemini];
+    let installed = vec![
+        AgentKind::ClaudeCode,
+        AgentKind::Agy,
+        AgentKind::Pi,
+        AgentKind::Codex,
+        AgentKind::Gemini,
+        AgentKind::OpenCode,
+        AgentKind::QwenCode,
+    ];
     let mut w = Wizard::new(tpl, installed, AgentKind::ClaudeCode, "aurora \u{b7} main".into(), true, "cargo test");
     w.task.set_text("add rate limiting to /v1/orders: 60 requests per minute per API key,\nanswer 429 with a Retry-After header, and cover it with a test");
-    w.kinds = vec![AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::Gemini];
+    w.kinds = vec![AgentKind::ClaudeCode, AgentKind::Agy, AgentKind::Pi];
     w.field = 1;
     s.workflow = Some(Overlay::Wizard(Box::new(w)));
 }
 
 pub fn build_queue(s: &mut Stage) {
     super::mission::base(s);
-    let uid = s.wm.active_tab().panes()[0].id;
+    let uid = s.wm.active_tab().panes()[1].id;
     let mut q = TaskQueue::default();
-    q.push("add a test for the 429 path");
-    q.push("document the new limits in docs/api.md\nmention the Retry-After header");
-    q.push("bump the version and update the changelog");
-    let mut ed = QueueEditor::new(uid, "Claude Code \u{b7} aurora/feat/rate-limit".into());
+    q.push("add a test for the 429 Retry-After path");
+    q.push("document the new limits in docs/api.md\nmention per-key token bucket quotas");
+    q.push("bump the version and update CHANGELOG.md");
+    let mut ed = QueueEditor::new(uid, "Antigravity (agy) \u{b7} aurora/feat/rate-limit".into());
     ed.sel = 1;
     s.workflow = Some(Overlay::Queue(Box::new(ed), q));
 }

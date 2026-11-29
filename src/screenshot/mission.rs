@@ -1,7 +1,8 @@
 //! Scene "mission-control": the agent dock as a control console. Three
-//! scripted agent panes (Claude Code waiting on a risky `git push`, Codex
-//! working, Gemini done) and the dock beside them, fed through the real
-//! parsers (`agents::prompt`, `agents::metrics`) exactly like the app does.
+//! scripted agent panes (Claude Code waiting on a risky `git push`, Antigravity
+//! (`agy`) working, and `pi` coding agent done with live `↑in ↓out $cost pct%/ctx`
+//! metrics) and the dock beside them, fed through the real parsers
+//! (`agents::prompt`, `agents::metrics`) exactly like the app does.
 
 use std::time::{Duration, Instant};
 
@@ -89,15 +90,15 @@ fn claude(s: &mut Stage, idx: usize, ask: &Ask) {
     s.pane(idx).feed(&pin_bottom(rows, &block));
 }
 
-fn codex(s: &mut Stage, idx: usize) {
+fn antigravity(s: &mut Stage, idx: usize) {
     let (cols, rows) = (s.pane(idx).terminal.cols, s.pane(idx).terminal.rows);
     let mut sc = Script::new();
-    sc.out("{bold}>_ OpenAI Codex{0} {dim}(v0.46.0){0}");
+    sc.out("{bblue}\u{2726}{0} {bold}Antigravity{0} {dim}(agy v0.9.2){0}");
     sc.out("");
-    sc.out("{dim}model:{0}     gpt-5-codex medium");
+    sc.out("{dim}model:{0}     gemini-2.5-pro");
     sc.out("{dim}directory:{0} ~/dev/aurora/web");
     sc.out("");
-    sc.out("{bold}\u{203a}{0} migrate the settings page to the new form components");
+    sc.out("{bold}\u{203a}{0} migrate settings to live prefs");
     sc.out("");
     sc.out("{bold}\u{2022} Exploring{0}");
     sc.out("  {dim}\u{2514}{0} Read SettingsForm.tsx");
@@ -105,41 +106,47 @@ fn codex(s: &mut Stage, idx: usize) {
     s.feed(idx, &sc);
     let w = cols.saturating_sub(1);
     let footer = {
-        let left = "  \u{23ce} send   \u{2303}C quit";
+        let left = "  \u{23ce} send  ^D quit";
         let right = "74% context left";
         let gap = w.saturating_sub(left.chars().count() + right.chars().count());
-        format!("{{dim}}{left}{}{right}{{0}}", " ".repeat(gap))
+        format!("{{dim}}{left}{}{right}{{0}}", " ".repeat(gap.max(1)))
     };
     let block = vec![
-        "{byellow}\u{25e6} Working{0} {dim}(1m 12s \u{2022} esc to interrupt){0}".to_string(),
+        "{byellow}\u{280b} Working\u{2026}{0} {dim}(1m 12s \u{2022} esc to interrupt){0}".to_string(),
         String::new(),
-        "{bold}\u{203a}{0} {dim}Ask Codex to do anything{0}".to_string(),
+        "{bold}\u{203a}{0} {dim}Ask Antigravity to do anything{0}".to_string(),
         String::new(),
         footer,
     ];
     s.pane(idx).feed(&pin_bottom(rows, &block));
 }
 
-fn gemini(s: &mut Stage, idx: usize) {
+fn pi_agent(s: &mut Stage, idx: usize) {
     let (cols, rows) = (s.pane(idx).terminal.cols, s.pane(idx).terminal.rows);
     let mut sc = Script::new();
-    sc.out("{bblue}>{0} write the changelog entry for 0.4.2");
+    sc.out("{bmagenta}\u{03c0} - aurora/docs{0} {dim}(agent/pi-1){0}");
+    sc.out("{bcyan}>{0} write the changelog for 0.5.0");
     sc.out("");
-    sc.out("{bmagenta}\u{2726}{0} Added a 0.4.2 section to CHANGELOG.md:");
+    sc.out("{bgreen}\u{25cf}{0} Updated CHANGELOG.md:");
     sc.out("  {dim}- rate limiting on /v1/orders{0}");
-    sc.out("  {dim}- fixed refresh-token rotation{0}");
+    sc.out("  {dim}- GPU-first wgpu & 14 agents{0}");
     s.feed(idx, &sc);
-    let left = "~/aurora/docs (main*)";
-    let right = "gemini-2.5-pro (93% context left)";
-    let gap = cols.saturating_sub(left.chars().count() + right.chars().count() + 2);
-    let mut block = vec![format!("{{dim}}{left}{}{right}{{0}}", " ".repeat(gap))];
-    block.insert(0, String::new());
+    // Authentic `pi` footer parsed by `metrics::rule_pi_footer` + `rule_model`.
+    let left = "\u{2191}1.8k \u{2193}420 $0.064 18.5%/200k";
+    let right = "Sonnet 4.5";
+    let gap = cols.saturating_sub(left.chars().count() + right.chars().count() + 1);
+    let footer = if gap >= 1 {
+        format!("{{dim}}{left}{}{right}{{0}}", " ".repeat(gap))
+    } else {
+        format!("{{dim}}\u{2191}1.8k \u{2193}420 $0.06 18%/200k {right}{{0}}")
+    };
+    let block = vec![String::new(), footer];
     // The CLI has quit: the shell prompt follows.
     let at = rows.saturating_sub(2).max(1);
     let mut b = pin_bottom(at, &block);
     b.extend(b"\r\n");
     s.pane(idx).feed(&b);
-    let p = Prompt::new("docs", &format!("{HOME}/aurora/docs")).git("main", "");
+    let p = Prompt::new("docs", &format!("{HOME}/aurora-pi-1")).git("agent/pi-1", "");
     let mut sc = Script::new();
     sc.prompt(&p);
     s.feed(idx, &sc);
@@ -160,17 +167,17 @@ fn ago(now: Instant, secs: u64) -> Instant {
     now.checked_sub(Duration::from_secs(secs)).unwrap_or(now)
 }
 
-/// The default scene: Claude Code waits on a risky command, Codex works, Gemini is done.
+/// The default scene: Claude Code waits on a risky command, Antigravity (`agy`) works, `pi` is done.
 pub fn build(s: &mut Stage) {
     base(s);
 }
 
-/// Reply composer open on the Codex card (marked for broadcast).
+/// Reply composer open on the Antigravity card (marked for broadcast).
 pub fn build_reply(s: &mut Stage) {
     base(s);
-    let codex = s.wm.active_tab().panes()[1].id;
-    s.agents_ui.selected = Some(codex);
-    s.agents_ui.ctl.marked = vec![codex];
+    let agy = s.wm.active_tab().panes()[1].id;
+    s.agents_ui.selected = Some(agy);
+    s.agents_ui.ctl.marked = vec![agy];
     s.agents_ui.ctl.start_compose(false);
     s.agents_ui.ctl.composer.insert_str("also cover the retry path with a test");
 }
@@ -193,7 +200,7 @@ pub(super) fn base_with(s: &mut Stage, ask: &Ask) {
     s.dock_cols = 42;
     s.agents_ui.visible = true;
     s.agents_ui.focused = true;
-    // Left: Claude Code. Right: Codex over Gemini.
+    // Left: Claude Code. Right: Antigravity (`agy`) over `pi`.
     {
         let t = s.wm.active_tab_mut();
         let (cols, rows) = {
@@ -210,30 +217,34 @@ pub(super) fn base_with(s: &mut Stage, ask: &Ask) {
     }
     s.layout();
     claude(s, 0, ask);
-    codex(s, 1);
-    gemini(s, 2);
+    antigravity(s, 1);
+    pi_agent(s, 2);
 
-    // Registry: three agents with different histories.
+    // Registry: three agents with different histories (Claude Code, Antigravity `agy`, `pi`).
     let now = Instant::now();
     let uids: Vec<usize> = s.wm.active_tab().panes().iter().map(|p| p.id).collect();
-    let cmds = [(uids[0], "claude --resume", AgentKind::ClaudeCode), (uids[1], "codex", AgentKind::Codex), (uids[2], "gemini", AgentKind::Gemini)];
+    let cmds = [
+        (uids[0], "claude --resume", AgentKind::ClaudeCode),
+        (uids[1], "agy -i", AgentKind::Agy),
+        (uids[2], "pi", AgentKind::Pi),
+    ];
     let started = [ago(now, 52 * 60), ago(now, 14 * 60), ago(now, 41 * 60)];
     for (i, (uid, cmd, _)) in cmds.iter().enumerate() {
         let obs = PaneObs { uid: *uid, tab_index: 0, osc_seen: true, block_running: true, running_cmd: Some((*cmd).into()), ..Default::default() };
         s.agents.observe_pane(&obs, &mut || Probe::Unknown, started[i]);
     }
     let screens: Vec<Vec<String>> = (0..3).map(|i| crate::agents::runtime::screen_lines(&s.pane(i).terminal)).collect();
-    // Codex: spinner on screen -> working since 7 minutes.
+    // Antigravity: spinner on screen -> working since 7 minutes.
     s.agents.observe_screen(uids[1], &screens[1], 1, ago(now, 7 * 60));
     // Claude: asked for permission 3 minutes ago.
     s.agents.observe_notification(uids[0], "Claude Code", "needs your permission to use Bash", ago(now, 3 * 60));
-    // Gemini: quit 12 minutes ago.
+    // pi: finished cleanly 12 minutes ago.
     let done = PaneObs { uid: uids[2], tab_index: 0, osc_seen: true, block_running: false, last_exit: Some(0), ..Default::default() };
     s.agents.observe_pane(&done, &mut || Probe::Unknown, ago(now, 12 * 60));
-    // Claude and Codex share a checkout; Gemini has its own worktree.
+    // Claude and Antigravity share a checkout; pi has its own worktree.
     s.agents.pin_place(uids[0], &format!("{HOME}/aurora"), "aurora", "feat/rate-limit");
     s.agents.pin_place(uids[1], &format!("{HOME}/aurora"), "aurora", "feat/rate-limit");
-    s.agents.pin_place(uids[2], &format!("{HOME}/aurora-gemini-1"), "aurora", "agent/gemini-1");
+    s.agents.pin_place(uids[2], &format!("{HOME}/aurora-pi-1"), "aurora", "agent/pi-1");
 
     // Per-agent view, produced by the same parsers the app runs.
     for (i, (uid, _, kind)) in cmds.iter().enumerate() {
