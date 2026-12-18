@@ -102,6 +102,35 @@ fn make_shutdown_pipe() -> Result<(File, File), String> {
     Ok((rx, tx))
 }
 
+/// Duplicate `fd` with `FD_CLOEXEC` set atomically so child spawns cannot
+/// inherit the duplicated PTY descriptor.
+#[cfg(unix)]
+fn dup_cloexec(fd: std::os::unix::io::RawFd) -> Result<File, String> {
+    // SAFETY: `fd` is a valid open descriptor owned by the caller; on success
+    // `new_fd` is exclusively owned here and immediately wrapped in `File`.
+    let new_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if new_fd < 0 {
+        return Err(format!("dup fd: {}", std::io::Error::last_os_error()));
+    }
+    Ok(unsafe { File::from_raw_fd(new_fd) })
+}
+
+/// Set `O_NONBLOCK` on an open file description.
+#[cfg(unix)]
+fn set_nonblocking(fd: std::os::unix::io::RawFd) -> Result<(), String> {
+    // SAFETY: fcntl(F_GETFL/F_SETFL) operates only on `fd`'s open file status flags.
+    unsafe {
+        let status = libc::fcntl(fd, libc::F_GETFL);
+        if status < 0 {
+            return Err(format!("fcntl(F_GETFL): {}", std::io::Error::last_os_error()));
+        }
+        if (status & libc::O_NONBLOCK) == 0 && libc::fcntl(fd, libc::F_SETFL, status | libc::O_NONBLOCK) != 0 {
+            return Err(format!("fcntl(F_SETFL, O_NONBLOCK): {}", std::io::Error::last_os_error()));
+        }
+    }
+    Ok(())
+}
+
 /// Called from background threads when new data / state is available.
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
@@ -133,7 +162,9 @@ pub struct Pty {
     wake_pending: Arc<AtomicBool>,
     /// Set by `Drop`: tells the reader/writer threads to exit immediately.
     shutdown: Arc<AtomicBool>,
-    /// Write end of the reader's shutdown self-pipe; written and closed on `Drop`.
+    /// Ensures `hangup()` only signals and spawns its escalation thread once.
+    hung_up: AtomicBool,
+    /// Write end of the reader/writer shutdown self-pipe; written and closed on `Drop`.
     #[cfg(unix)]
     shutdown_tx: Option<File>,
     pid: Option<u32>,
@@ -238,25 +269,19 @@ impl Pty {
         let pid = child.process_id();
         drop(pair.slave);
 
-        // The reader needs a raw fd it owns for its whole life: `try_clone_reader`
-        // hides its fd behind `dyn Read` (no `AsRawFd` through the trait object),
-        // and polling the master's fd number instead would dangle once `Drop`
-        // closes the master - the number could be recycled while we still poll
-        // it. So dup the master fd ourselves: the dup shares the PTY's open file
-        // description, so reads behave exactly like `try_clone_reader`'s, and
-        // the number stays valid until this thread exits and releases it.
+        // The reader and writer each need their own raw fd (dupped with
+        // FD_CLOEXEC) so polling them stays valid until each thread exits, and
+        // O_NONBLOCK lets the writer poll(POLLOUT | shutdown_fd) and exit
+        // cleanly on Drop even under Ctrl+S/XOFF or a full canonical queue
+        // without leaking the master fd or foreground jobs.
         let master_fd = pair.master.as_raw_fd().ok_or("master pty has no raw fd")?;
-        // SAFETY: master_fd is live (owned by pair.master, which outlives the
-        // reader); dup only clones a descriptor-table entry and cannot disturb
-        // the PTY. A failure (e.g. EMFILE) is surfaced, not ignored.
-        let reader_fd = unsafe { libc::dup(master_fd) };
-        if reader_fd < 0 {
-            return Err(format!("dup master fd: {}", std::io::Error::last_os_error()));
-        }
-        let mut reader = unsafe { File::from_raw_fd(reader_fd) };
-        let mut writer = pair.master.take_writer().map_err(|e| format!("take writer: {e}"))?;
+        set_nonblocking(master_fd)?;
+        let mut reader = dup_cloexec(master_fd)?;
+        let mut writer = dup_cloexec(master_fd)?;
         #[cfg(unix)]
         let (shutdown_rx, shutdown_tx) = make_shutdown_pipe()?;
+        #[cfg(unix)]
+        let writer_shutdown_rx = dup_cloexec(shutdown_rx.as_raw_fd())?;
 
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(CHANNEL_CHUNKS);
         let (pool_tx, pool_rx) = mpsc::sync_channel::<Vec<u8>>(CHANNEL_CHUNKS);
@@ -323,7 +348,15 @@ impl Pty {
                         buf.resize(target_len, 0);
                     }
                     match reader.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            if (fds[0].revents & libc::POLLHUP) != 0 && (fds[0].revents & libc::POLLIN) == 0 {
+                                break;
+                            }
+                            continue;
+                        }
+                        Err(_) => break,
                         Ok(n) => {
                             if n == buf.len() && cur_buf_size < READ_CHUNK {
                                 cur_buf_size = (cur_buf_size * 2).min(READ_CHUNK);
@@ -371,20 +404,59 @@ impl Pty {
         let writer_thread = thread::Builder::new()
             .name("pty-writer".into())
             .spawn(move || {
-                // Dropping the `Pty` drops the sender, so `recv` errs once the
-                // queued jobs are drained and the loop exits - the writer then
-                // drops HERE, inside this thread. Its `Drop` writes `\n` + the
-                // VEOF char (portable-pty's UnixMasterWriter), which is the EOF
-                // a foreground reader gets when a pane closes.
-                while let Ok(job) = input_rx.recv() {
+                // Keep `writer_shutdown_rx` alive for the lifetime of this thread.
+                #[cfg(unix)]
+                let writer_shutdown_rx = writer_shutdown_rx;
+                let wfd = writer.as_raw_fd();
+                #[cfg(unix)]
+                let wshut_fd = writer_shutdown_rx.as_raw_fd();
+                // Non-blocking writes + poll(POLLOUT | shutdown_rx): dropping
+                // the `Pty` wakes `poll` even if the child stopped reading
+                // stdin (Ctrl+S / XOFF / full canonical queue), releasing this
+                // thread's dup'd master fd promptly so the kernel delivers EOF
+                // / SIGHUP to the slave side.
+                'outer: while let Ok(job) = input_rx.recv() {
                     if writer_shutdown.load(Ordering::Acquire) {
                         break;
                     }
-                    if writer.write_all(&job).and_then(|_| writer.flush()).is_err() {
-                        break; // EIO: slave closed (child gone). Stay silent;
-                        // the rx side is gone too, so queued jobs free up.
+                    let mut written = 0;
+                    while written < job.len() {
+                        if writer_shutdown.load(Ordering::Acquire) {
+                            break 'outer;
+                        }
+                        match writer.write(&job[written..]) {
+                            Ok(0) => break 'outer,
+                            Ok(n) => {
+                                written += n;
+                                writer_pending.fetch_sub(n, Ordering::Relaxed);
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                let mut fds = [
+                                    libc::pollfd { fd: wfd, events: libc::POLLOUT, revents: 0 },
+                                    libc::pollfd { fd: wshut_fd, events: libc::POLLIN, revents: 0 },
+                                ];
+                                // SAFETY: valid 2-element pollfd array on descriptors owned by this thread.
+                                match unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } {
+                                    -1 => {
+                                        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                                            continue;
+                                        }
+                                        break 'outer;
+                                    }
+                                    0 => continue,
+                                    _ => {}
+                                }
+                                if fds[1].revents != 0 || writer_shutdown.load(Ordering::Acquire) {
+                                    break 'outer;
+                                }
+                                if (fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                                    break 'outer;
+                                }
+                            }
+                            Err(_) => break 'outer,
+                        }
                     }
-                    writer_pending.fetch_sub(job.len(), Ordering::Relaxed);
                 }
             })
             .map_err(|e| format!("writer thread: {e}"))?;
@@ -417,6 +489,7 @@ impl Pty {
             pool_tx,
             wake_pending,
             shutdown,
+            hung_up: AtomicBool::new(false),
             #[cfg(unix)]
             shutdown_tx: Some(shutdown_tx),
             pid,
@@ -467,17 +540,27 @@ impl Pty {
         }
     }
 
-    /// Ask the shell to go away: SIGHUP to its process group now, SIGKILL after
-    /// a grace period if it is still alive. Idempotent; also run from `Drop`.
+    /// Ask the shell (and any distinct foreground job process group) to go away:
+    /// SIGHUP now, SIGKILL after a grace period if still alive. Idempotent
+    /// (guarded by `AtomicBool`); also run from `Drop`.
     pub fn hangup(&self) {
         #[cfg(unix)]
         if let Some(pid) = self.pid.filter(|p| *p > 1) {
             if self.is_reaped() {
                 return;
             }
-            // SAFETY: plain signal syscalls on a pid we spawned; failures (ESRCH) are ignored.
-            // The shell is a session leader (portable-pty setsid), so pgid == pid.
+            if self.hung_up.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let fg_pgid = self.foreground_pgid().filter(|&fg| fg > 1 && fg != pid);
+            // SAFETY: plain signal syscalls on pid/pgid owned by this PTY;
+            // failures (ESRCH) are ignored. The shell is a session leader
+            // (portable-pty setsid), so its pgid == pid; a job-control child
+            // may occupy a separate foreground pgid (`tcgetpgrp`).
             unsafe {
+                if let Some(fg) = fg_pgid {
+                    libc::killpg(fg as libc::pid_t, libc::SIGHUP);
+                }
                 libc::killpg(pid as libc::pid_t, libc::SIGHUP);
             }
             let state = self.state.clone();
@@ -486,6 +569,9 @@ impl Pty {
                 if !state.reaped.load(Ordering::Acquire) {
                     // SAFETY: as above; guarded by `reaped` so a recycled pid is not targeted.
                     unsafe {
+                        if let Some(fg) = fg_pgid {
+                            libc::killpg(fg as libc::pid_t, libc::SIGKILL);
+                        }
                         libc::killpg(pid as libc::pid_t, libc::SIGKILL);
                         libc::kill(pid as libc::pid_t, libc::SIGKILL);
                     }
@@ -797,6 +883,63 @@ mod tests {
         let bogus = CommandBuilder::new("/nonexistent/rift-shell-does-not-exist");
         let pty = Pty::spawn_with_fallback(80, 24, bogus, Arc::new(|| {}), Some("/tmp"), &[])
             .expect("fallback to /bin/sh should succeed");
+        drop(pty);
+    }
+
+    /// Regression: when a child stops reading stdin (Ctrl+S / XOFF / full
+    /// canonical queue) and `pty-writer` is parked waiting for writability,
+    /// dropping the `Pty` must wake `pty-writer` via the shutdown pipe so it
+    /// releases its dup'd master fd and exits promptly instead of leaking.
+    #[test]
+    fn writer_thread_exits_promptly_on_drop_when_blocked_on_unread_stdin() {
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg("exec sleep 30");
+        let mut pty = Pty::spawn_cmd(80, 24, cmd, Arc::new(|| {})).expect("spawn shell");
+        let writer_done = pty.writer_thread.take().expect("writer thread handle");
+
+        let mut block = vec![0u8; 8 * 1024];
+        for (i, b) in block.iter_mut().enumerate() {
+            *b = if i % 64 == 63 { b'\n' } else { b'x' };
+        }
+        // Push enough newline-terminated data to fill the kernel canonical queue
+        // so `pty-writer` blocks in `poll(POLLOUT | shutdown_fd)`.
+        for _ in 0..256 {
+            pty.write(&block);
+        }
+        thread::sleep(Duration::from_millis(50));
+        let t0 = Instant::now();
+        drop(pty);
+        let deadline = t0 + Duration::from_millis(500);
+        while !writer_done.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            writer_done.is_finished(),
+            "pty-writer leaked after Drop while blocked on unread stdin ({:?})",
+            t0.elapsed()
+        );
+    }
+
+    /// `hangup()` is guarded by `AtomicBool` (idempotent) and `Pty::resize`
+    /// forwards non-zero pixel dimensions via `TIOCSWINSZ`.
+    #[test]
+    fn hangup_idempotent_and_resize_sets_pixel_dims() {
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg("echo ready; sleep 5");
+        let pty = Pty::spawn_cmd(80, 24, cmd, Arc::new(|| {})).expect("spawn shell");
+        pty.resize(100, 30, 1000, 600);
+        let fd = pty.master.as_raw_fd().expect("master raw fd");
+        let mut ws = libc::winsize { ws_row: 0, ws_col: 0, ws_xpixel: 0, ws_ypixel: 0 };
+        // SAFETY: TIOCGWINSZ writes a plain `winsize` struct for `fd`.
+        let rc = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) };
+        assert_eq!(rc, 0);
+        assert_eq!((ws.ws_col, ws.ws_row, ws.ws_xpixel, ws.ws_ypixel), (100, 30, 1000, 600));
+        assert!(!pty.hung_up.load(Ordering::Acquire));
+        pty.hangup();
+        assert!(pty.hung_up.load(Ordering::Acquire));
+        pty.hangup(); // second call must be a no-op
         drop(pty);
     }
 }

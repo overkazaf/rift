@@ -220,14 +220,34 @@ impl Terminal {
         }
         if n >= u16::MAX as usize {
             // Table full: forget every stored link and start over.
+            let mut new_ids: Vec<u16> = Vec::new();
             for row in self.grid.iter_mut().chain(self.alt_grid.iter_mut()) {
-                row.iter_mut().for_each(|c| c.set_link(0));
+                for c in row.iter_mut() {
+                    if c.extra_id() != 0 {
+                        c.set_link(0);
+                        let nx = c.extra_id();
+                        if nx != 0 {
+                            new_ids.push(nx);
+                        }
+                    }
+                }
             }
             for row in self.scrollback.iter_mut() {
-                row.iter_mut().for_each(|c| c.set_link(0));
+                for c in row.iter_mut() {
+                    if c.extra_id() != 0 {
+                        c.set_link(0);
+                        let nx = c.extra_id();
+                        if nx != 0 {
+                            new_ids.push(nx);
+                        }
+                    }
+                }
             }
             self.hyperlinks.truncate(1);
             self.local_extras.retain(|_, e| e.link == 0);
+            for id in new_ids {
+                self.sync_local_extra_id(id);
+            }
         }
         self.hyperlinks.push(Hyperlink { id, uri: uri.to_string() });
         self.cur_link = (self.hyperlinks.len() - 1) as u16;
@@ -318,8 +338,8 @@ impl Terminal {
         let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
         match params[0] {
             b"1" => {
-                if let Some(t) = params.get(1) {
-                    self.icon_title = Some(text(t));
+                if params.len() >= 2 {
+                    self.icon_title = Some(text(&params[1..].join(&b';')));
                 }
             }
             b"4" => {
@@ -456,6 +476,7 @@ impl Terminal {
         self.autowrap = true;
         self.reverse_screen = false;
         self.app_cursor_keys = false;
+        self.app_keypad = false;
         self.fg = Color::Default;
         self.bg = Color::Default;
         self.attrs = Attrs::default();
@@ -464,7 +485,7 @@ impl Terminal {
         self.g0_charset = Charset::Ascii;
         self.g1_charset = Charset::Ascii;
         self.active_charset = 0;
-        self.saved = super::SavedCursor::default();
+        *self.active_saved_cursor_mut() = super::SavedCursor::default();
         self.cur_link = 0;
         self.wrap_next = false;
     }

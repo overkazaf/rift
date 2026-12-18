@@ -939,3 +939,274 @@ fn dirty_row_and_scroll_delta_tracking() {
     t.visible_rows_into(&mut buf);
     assert_eq!(buf.len(), t.visible_rows().len());
 }
+
+#[test]
+fn scroll_offset_preserved_on_output_and_evicted_lines_increments() {
+    let mut t = Terminal::new(20, 4);
+    t.set_max_scrollback(10);
+    for i in 0..10 {
+        feed(&mut t, format!("line-{i:02}\r\n").as_bytes());
+    }
+    assert_eq!(t.scrollback.len(), 7);
+    assert_eq!(t.evicted_lines(), 0);
+
+    // Scroll up 4 lines and record what is currently visible.
+    t.scroll_view_up(4);
+    assert_eq!(t.scroll_offset, 4);
+    let before: Vec<String> = t.visible_rows().iter().map(|r| cells_text(r).trim_end().to_string()).collect();
+
+    // New output arrives while scrolled up: scroll_offset increments to keep
+    // the exact same lines pinned on screen (never yanked back to 0).
+    feed(&mut t, b"new-a\r\nnew-b\r\n");
+    assert_eq!(t.scroll_offset, 6);
+    let after: Vec<String> = t.visible_rows().iter().map(|r| cells_text(r).trim_end().to_string()).collect();
+    assert_eq!(before, after, "viewport must stay pinned when scrolled up");
+
+    // Push past max_scrollback (10): evicted_lines increments monotonically,
+    // and scroll_offset keeps climbing until clamped at scrollback.len().
+    for i in 0..5 {
+        feed(&mut t, format!("overflow-{i}\r\n").as_bytes());
+    }
+    assert_eq!(t.scrollback.len(), 10);
+    assert_eq!(t.scroll_offset, 10);
+    assert!(t.evicted_lines() >= 4, "evicted_lines={}", t.evicted_lines());
+
+    // Opting into scroll_on_output snaps back to live bottom on output.
+    t.scroll_to_bottom();
+    assert_eq!(t.scroll_offset, 0);
+    t.scroll_on_output = true;
+    t.scroll_view_up(3);
+    assert_eq!(t.scroll_offset, 3);
+    feed(&mut t, b"snap");
+    assert_eq!(t.scroll_offset, 0);
+}
+
+#[test]
+fn alt_screen_isolates_saved_cursor_scroll_margins_wrap_next_and_scroll_offset() {
+    let mut t = Terminal::new(10, 6);
+    for i in 0..10 {
+        feed(&mut t, format!("main-{i}\r\n").as_bytes());
+    }
+    // Configure main scroll region (rows 2..5 => 1..4), cursor at (3, 4), and scroll up.
+    feed(&mut t, b"\x1b[2;5r\x1b[4;5H\x1b[1;32m");
+    t.scroll_view_up(3);
+    assert_eq!(t.scroll_offset, 3);
+    let epoch0 = t.selection_epoch();
+
+    // Enter alt screen via DECSET 1049.
+    feed(&mut t, b"\x1b[?1049h");
+    assert!(t.is_alt_screen());
+    assert_ne!(t.selection_epoch(), epoch0);
+    assert_eq!(t.scroll_offset, 0, "alt screen must not show main scrollback");
+    assert_eq!((t.scroll_top, t.scroll_bottom), (0, 5), "alt screen resets scroll margins");
+    assert!(!t.wrap_next);
+    // Scrolling up on alt screen must be ignored.
+    t.scroll_view_up(5);
+    assert_eq!(t.scroll_offset, 0);
+
+    // Inside alt screen: mutate scroll margins and overwrite alt saved cursor via DECSC.
+    feed(&mut t, b"\x1b[3;6r\x1b[2;2H\x1b[31m\x1b7\x1b[5;8H");
+    assert_eq!((t.scroll_top, t.scroll_bottom), (2, 5));
+    feed(&mut t, b"\x1b8");
+    assert_eq!((t.cursor_row, t.cursor_col), (1, 1));
+    assert_eq!(t.fg, Color::Indexed(1));
+
+    // Leave alt screen via DECRST 1049: main cursor, color, and scroll margins must be restored intact!
+    let epoch1 = t.selection_epoch();
+    feed(&mut t, b"\x1b[?1049l");
+    assert!(!t.is_alt_screen());
+    assert_ne!(t.selection_epoch(), epoch1);
+    assert_eq!((t.cursor_row, t.cursor_col), (3, 4), "main saved cursor must survive alt DECSC");
+    assert_eq!(t.fg, Color::Indexed(2), "main saved fg must survive alt DECSC");
+    assert!(t.attrs.bold);
+    assert_eq!((t.scroll_top, t.scroll_bottom), (1, 4), "alt scroll margins must not leak to main");
+    assert_eq!(t.scroll_offset, 0);
+}
+
+#[test]
+fn linefeed_and_reverse_index_clear_wrap_next() {
+    let mut t = term(5, 4, "abcde");
+    assert!(t.wrap_next);
+    feed(&mut t, b"\n");
+    assert!(!t.wrap_next);
+    assert_eq!((t.cursor_row, t.cursor_col), (1, 4));
+
+    let mut t = term(5, 4, "\x1b[2;1Habcde");
+    assert!(t.wrap_next);
+    feed(&mut t, b"\x1bM"); // RI
+    assert!(!t.wrap_next);
+    assert_eq!((t.cursor_row, t.cursor_col), (0, 4));
+}
+
+#[test]
+fn erase_display_2_and_clear_buffer_clear_image_store() {
+    let mut t = Terminal::new(20, 5);
+    let id = t.image_store.add_image(1, 2, 2, vec![255u8; 16]);
+    t.image_store.place_image(id, 0, 0, 1, 1);
+    assert!(t.image_store.has_placements());
+    feed(&mut t, b"\x1b[2J");
+    assert!(!t.image_store.has_placements());
+    assert!(t.image_store.get_image(id).is_none());
+
+    let id2 = t.image_store.add_image(2, 2, 2, vec![255u8; 16]);
+    t.image_store.place_image(id2, 0, 0, 1, 1);
+    assert!(t.image_store.has_placements());
+    t.clear_buffer();
+    assert!(!t.image_store.has_placements());
+}
+
+#[test]
+fn simple_resize_and_edit_ops_repair_split_wide_chars() {
+    // Alt screen uses `simple_resize`: shrinking to 3 keeps intact wide char at cols 1..=2,
+    // while shrinking to 2 blanks the severed left half at col 1.
+    let mut t = term(5, 3, "\x1b[?1049ha中b");
+    assert_eq!((t.grid[0][0].c, t.grid[0][1].c, t.grid[0][2].c, t.grid[0][3].c), ('a', '中', '\0', 'b'));
+    t.resize(3, 3);
+    assert_eq!((t.grid[0][0].c, t.grid[0][1].c, t.grid[0][2].c), ('a', '中', '\0'), "intact wide char must survive");
+    t.resize(2, 3);
+    assert_eq!((t.grid[0][0].c, t.grid[0][1].c), ('a', ' '), "severed left half must be blanked");
+
+    // insert_chars splitting a wide char at cursor or right edge leaves no orphans.
+    let mut t = term(5, 2, "a中b");
+    // cursor at col 2 (right half of '中'), insert 1 char
+    feed(&mut t, b"\x1b[1;3H\x1b[1@");
+    assert_eq!(t.grid[0][1].c, ' ', "left half orphaned by insert_chars must be blanked");
+    assert_ne!(t.grid[0][3].c, '\0', "shifted continuation must be blanked");
+
+    // insert_chars pushing only right half of wide char off the right edge
+    let mut t = term(4, 2, "ab中");
+    feed(&mut t, b"\x1b[1;1H\x1b[1@");
+    assert_eq!(t.grid[0][3].c, ' ', "severed wide char at right edge must be blanked");
+
+    // delete_chars on left half of wide char must not orphan '\0' at col 0.
+    let mut t = term(5, 2, "中ab");
+    feed(&mut t, b"\x1b[1;1H\x1b[1P");
+    assert_eq!(t.grid[0][0].c, ' ', "orphaned continuation after delete_chars must be blanked");
+    assert_eq!(t.grid[0][1].c, 'a');
+
+    // erase_chars / erase_line splitting wide char repairs both halves.
+    let mut t = term(5, 2, "a中b");
+    feed(&mut t, b"\x1b[1;3H\x1b[1X"); // erase right half of '中'
+    assert_eq!(t.grid[0][1].c, ' ');
+    assert_eq!(t.grid[0][2].c, ' ');
+    assert_eq!(t.grid[0][3].c, 'b');
+
+    let mut t = term(5, 2, "a中b");
+    feed(&mut t, b"\x1b[1;2H\x1b[1K"); // erase from col 0 through left half of '中'
+    assert_eq!(t.grid[0][1].c, ' ');
+    assert_eq!(t.grid[0][2].c, ' ');
+    assert_eq!(t.grid[0][3].c, 'b');
+}
+
+#[test]
+fn marks_and_frame_top_shift_on_eviction_and_clear() {
+    let mut t = Terminal::new(20, 4);
+    t.set_max_scrollback(5);
+    feed(&mut t, b"l0\r\nl1\r\n\x1b]133;A\x07$ \x1b[?2026hframe\r\n\x1b[?2026l");
+    assert_eq!(t.marks.len(), 1);
+    let mark0 = t.marks[0].line;
+    let ft0 = t.frame_top.expect("frame_top set by sync update");
+    assert_eq!(mark0, 2);
+    assert_eq!(ft0, 2);
+
+    // Push enough lines to evict 2 lines from scrollback.
+    for i in 0..8 {
+        feed(&mut t, format!("p{i}\r\n").as_bytes());
+    }
+    let ev = t.evicted_lines() as usize;
+    assert!(ev >= 2);
+    if mark0 >= ev {
+        assert_eq!(t.marks[0].line, mark0 - ev);
+    } else {
+        assert!(t.marks.is_empty(), "evicted mark should be dropped");
+    }
+
+    // set_max_scrollback also shifts marks and frame_top.
+    let mut t = Terminal::new(20, 4);
+    t.set_max_scrollback(20);
+    for i in 0..10 {
+        feed(&mut t, format!("r{i}\r\n").as_bytes());
+    }
+    feed(&mut t, b"\x1b]133;A\x07\x1b[?2026hX\x1b[?2026l");
+    let ml = t.marks[0].line;
+    let fl = t.frame_top.unwrap();
+    let sb_before = t.scrollback.len();
+    t.set_max_scrollback(2);
+    let dropped = sb_before - 2;
+    assert_eq!(t.marks[0].line, ml - dropped);
+    assert_eq!(t.frame_top, Some(fl - dropped));
+}
+
+#[test]
+fn osc0_osc2_rejoin_semicolons_and_esc_keypad_mode() {
+    let mut t = term(20, 4, "\x1b]2;foo;bar;baz\x07");
+    assert_eq!(t.title.as_deref(), Some("foo;bar;baz"));
+    feed(&mut t, b"\x1b]0;win;icon;title\x1b\\");
+    assert_eq!(t.title.as_deref(), Some("win;icon;title"));
+    assert_eq!(t.icon_title.as_deref(), Some("win;icon;title"));
+
+    assert!(!t.app_keypad());
+    feed(&mut t, b"\x1b=");
+    assert!(t.app_keypad());
+    feed(&mut t, b"\x1b>");
+    assert!(!t.app_keypad());
+    feed(&mut t, b"\x1b=\x1b[!p"); // DECSTR resets app_keypad
+    assert!(!t.app_keypad());
+}
+
+#[test]
+fn apc_handles_can_sub_double_esc_and_shrinks_buffer() {
+    let mut t = Terminal::new(20, 4);
+    // CAN (0x18) aborts an in-flight APC before ST.
+    for &b in b"\x1b_Ga=T,f=32,s=1,v=1,i=11;AAAA\x18\x1b\\" {
+        t.feed_apc_byte(b);
+    }
+    assert!(t.image_store.get_image(11).is_none());
+    assert!(!t.apc_active());
+
+    // SUB (0x1a) also aborts an in-flight APC.
+    for &b in b"\x1b_Ga=T,f=32,s=1,v=1,i=12;AAAA\x1a\x1b\\" {
+        t.feed_apc_byte(b);
+    }
+    assert!(t.image_store.get_image(12).is_none());
+
+    // `ESC ESC _` still introduces a valid APC command.
+    for &b in b"\x1b\x1b_Ga=T,f=32,s=1,v=1,i=13;AAAA\x1b\\" {
+        t.feed_apc_byte(b);
+    }
+    assert!(t.image_store.get_image(13).is_some());
+
+    // Large APC buffer shrinks back after dispatch instead of pinning huge capacity.
+    t.feed_apc_byte(0x1b);
+    t.feed_apc_byte(b'_');
+    for _ in 0..(256 * 1024) {
+        t.feed_apc_byte(b'X');
+    }
+    assert!(t.apc_buffer.capacity() >= 256 * 1024);
+    t.feed_apc_byte(0x1b);
+    t.feed_apc_byte(b'\\');
+    assert!(t.apc_buffer.capacity() <= 64 * 1024, "apc_buffer cap={}", t.apc_buffer.capacity());
+}
+
+#[test]
+fn local_extras_stays_synced_after_clear_cluster_and_direct_cell_mutation() {
+    let mut t = Terminal::new(20, 4);
+    // Wide char with combining mark AND OSC 8 link + underline color.
+    feed(&mut t, b"\x1b]8;;https://rift.dev\x1b\\\x1b[4;58;2;1;2;3m\xe4\xb8\xad\xcc\x81\x1b[0m\x1b]8;;\x1b\\");
+    assert_eq!(t.cell_extra(&t.grid[0][0]).cluster, "\u{301}");
+    assert_ne!(t.cell_extra(&t.grid[0][0]).link, 0);
+
+    // Overwrite right half at col 1: triggers clear_cluster() on col 0, keeping link & ulc!
+    feed(&mut t, b"\x1b[1;2HX");
+    let link0 = {
+        let ex0 = t.cell_extra(&t.grid[0][0]);
+        assert_eq!(ex0.cluster, "");
+        assert_ne!(ex0.link, 0, "clear_cluster must keep link synced in local_extras");
+        assert_eq!(ex0.ulc, Some(Color::Rgb(1, 2, 3)), "clear_cluster must keep ulc synced in local_extras");
+        ex0.link
+    };
+
+    // Direct Cell::set_link mutation outside Terminal still resolves via cell_extra fallback.
+    t.grid[1][0].set_link(link0);
+    assert_eq!(t.cell_extra(&t.grid[1][0]).link, link0);
+}

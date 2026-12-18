@@ -29,19 +29,32 @@ pub fn clamp_rows(v: i64) -> u16 {
     v.clamp(super::ROWS_RANGE.0, super::ROWS_RANGE.1) as u16
 }
 
-/// Persist the settings that changed since the file was last written.
+/// Persist the settings that changed since the file was last written,
+/// returning an error message if reading or writing failed.
 ///
 /// This is a *merge*: only the managed keys whose value differs from what the
 /// existing file already says are edited in place. Comments, ordering, unknown
 /// keys, `[llm]` (including `api_key`) and `[theme.custom]` are left exactly as
 /// the user wrote them, and nothing is written at all when nothing changed.
-pub fn save_config(config: &Config) {
+/// Always enforces `0600` permissions on Unix so secrets are never exposed.
+pub fn try_save_config(config: &Config) -> Result<(), String> {
     let path = config_path();
-    let existing = std::fs::read_to_string(&path).ok();
-    let Some(out) = compute_saved(existing.as_deref(), config) else { return };
-    match super::write_atomic(&path, out.as_bytes()) {
-        Ok(_) => log::info!("Config saved: {}", path.display()),
-        Err(e) => log::error!("Save config failed: {e}"),
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(s) => Some(s),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("read {}: {e}", path.display())),
+    };
+    let Some(out) = compute_saved(existing.as_deref(), config) else { return Ok(()) };
+    super::write_atomic_mode(&path, out.as_bytes(), 0o600)
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    log::info!("Config saved: {}", path.display());
+    Ok(())
+}
+
+/// Like [`try_save_config`], logging errors instead of returning them.
+pub fn save_config(config: &Config) {
+    if let Err(e) = try_save_config(config) {
+        log::error!("Save config failed: {e}");
     }
 }
 
@@ -88,9 +101,19 @@ pub fn compute_saved(existing: Option<&str>, config: &Config) -> Option<String> 
         Some(text) => parse_toml_config(text),
         None => Config::default(),
     };
-    let edits = managed_edits(config, Some(&base));
+    let mut edits = managed_edits(config, Some(&base));
     if edits.is_empty() {
         return None;
+    }
+    // Brand-new config file: explicitly record `theme` so the next launch
+    // doesn't treat the new file as a pre-rift-neon legacy config and fall
+    // back to `LEGACY_THEME` (`catppuccin-mocha`).
+    if existing.is_none() && !edits.iter().any(|e| e.section == "general" && e.key == "theme") {
+        edits.insert(0, Edit {
+            section: "general",
+            key: "theme",
+            literal: quote(&config.theme_name),
+        });
     }
     Some(apply_edits(existing.unwrap_or(""), &edits))
 }
@@ -101,6 +124,23 @@ fn apply_edits(text: &str, edits: &[Edit]) -> String {
         text = set_key(&text, e.section, e.key, &e.literal);
     }
     text
+}
+
+fn option_as_meta_str(m: crate::input::OptionAsMeta) -> &'static str {
+    match m {
+        crate::input::OptionAsMeta::Left => "left",
+        crate::input::OptionAsMeta::Right => "right",
+        crate::input::OptionAsMeta::Both => "both",
+        crate::input::OptionAsMeta::None => "none",
+    }
+}
+
+fn shift_enter_str(m: crate::input::ShiftEnter) -> &'static str {
+    match m {
+        crate::input::ShiftEnter::EscCr => "esc-cr",
+        crate::input::ShiftEnter::CsiU => "csi-u",
+        crate::input::ShiftEnter::Lf => "lf",
+    }
 }
 
 /// The managed settings of `config`; with a `base`, only those that differ.
@@ -141,8 +181,22 @@ fn managed_edits(config: &Config, base: Option<&Config>) -> Vec<Edit> {
     push("general", "startup_animation", config.startup_animation != b.startup_animation, config.startup_animation.to_string());
     push("general", "restore_session", config.restore_session != b.restore_session, config.restore_session.to_string());
     push("general", "check_updates", config.check_updates != b.check_updates, config.check_updates.to_string());
+    let sb = config.scrollback_lines.min(1_000_000);
+    push("general", "scrollback_lines", sb != b.scrollback_lines, sb.to_string());
     push("general", "copy_on_select", config.copy_on_select != b.copy_on_select, config.copy_on_select.to_string());
     push("general", "scroll_on_input", config.scroll_on_input != b.scroll_on_input, config.scroll_on_input.to_string());
+    push(
+        "input",
+        "option_as_meta",
+        config.input.option_as_meta != b.input.option_as_meta,
+        quote(option_as_meta_str(config.input.option_as_meta)),
+    );
+    push(
+        "input",
+        "shift_enter",
+        config.input.shift_enter != b.input.shift_enter,
+        quote(shift_enter_str(config.input.shift_enter)),
+    );
     push("ai", "auto_fix", config.ai_auto_fix != b.ai_auto_fix, config.ai_auto_fix.to_string());
     push("ai", "nl_hash", config.ai_nl_hash != b.ai_nl_hash, config.ai_nl_hash.to_string());
     if config.ai_consent != Consent::Unset {
@@ -173,9 +227,14 @@ fn managed_edits(config: &Config, base: Option<&Config>) -> Vec<Edit> {
     edits
 }
 
-/// Keys the loader also accepts at the top level of the file.
-fn accepts_top_level(key: &str) -> bool {
-    matches!(key, "effect" | "effect_intensity" | "startup_animation")
+/// Alternate sections the loader also checks for a given key so edits update
+/// existing keys in place instead of leaving a shadowed duplicate behind.
+fn fallback_sections(section: &str, key: &str) -> &'static [&'static str] {
+    match (section, key) {
+        ("general", "effect" | "effect_intensity" | "startup_animation" | "scrollback_lines" | "copy_on_select" | "scroll_on_input") => &[""],
+        ("input", "option_as_meta" | "shift_enter") => &["general", ""],
+        _ => &[],
+    }
 }
 
 /// Byte index of the `#` that starts a trailing comment (outside any string).
@@ -250,9 +309,14 @@ fn set_key(text: &str, section: &str, key: &str, literal: &str) -> String {
     let mut lines: Vec<String> = text.lines().map(String::from).collect();
 
     let mut loc = locate(&lines, section, key);
-    if loc.as_ref().is_none_or(|l| l.2.is_none()) && accepts_top_level(key) {
-        if let Some(top) = locate(&lines, "", key) {
-            if top.2.is_some() { loc = Some(top); }
+    if loc.as_ref().is_none_or(|l| l.2.is_none()) {
+        for &alt in fallback_sections(section, key) {
+            if let Some(found) = locate(&lines, alt, key) {
+                if found.2.is_some() {
+                    loc = Some(found);
+                    break;
+                }
+            }
         }
     }
 
@@ -274,8 +338,8 @@ fn set_key(text: &str, section: &str, key: &str, literal: &str) -> String {
         Some((start, end, None)) => {
             // After the last key/value line of the section (or its header).
             let mut at = start;
-            for j in start..end {
-                if line_key(&lines[j]).is_some() { at = j + 1; }
+            for (j, line) in lines.iter().enumerate().take(end).skip(start) {
+                if line_key(line).is_some() { at = j + 1; }
             }
             lines.insert(at, format!("{key} = {literal}"));
         }
@@ -1280,5 +1344,41 @@ binary = "fake-agy"
         // resolve_api_key may fill a key but must never flip `enabled`.
         l.resolve_api_key();
         assert!(!l.enabled);
+    }
+
+    #[test]
+    fn first_save_for_new_user_emits_theme_preserving_rift_neon() {
+        let mut c = Config::default();
+        assert_eq!(c.theme_name, "rift-neon");
+        c.font_size = 18.0;
+        let out = compute_saved(None, &c).expect("should emit diff");
+        assert!(out.contains("theme = \"rift-neon\""), "new config must emit theme:\n{out}");
+        let back = parse_toml_config(&out);
+        assert_eq!(back.theme_name, "rift-neon", "next launch must keep rift-neon, not LEGACY_THEME");
+        assert_eq!(back.font_size, 18.0);
+        // Second save with no further edits is a no-op.
+        assert!(compute_saved(Some(&out), &c).is_none());
+    }
+
+    #[test]
+    fn scrollback_option_as_meta_and_shift_enter_persist_in_managed_edits() {
+        use crate::input::{OptionAsMeta, ShiftEnter};
+        let mut c = Config {
+            scrollback_lines: 50_000,
+            ..Config::default()
+        };
+        c.input.option_as_meta = OptionAsMeta::Both;
+        c.input.shift_enter = ShiftEnter::CsiU;
+
+        let out = compute_saved(None, &c).expect("should emit diff");
+        assert!(out.contains("scrollback_lines = 50000"), "{out}");
+        assert!(out.contains("option_as_meta = \"both\""), "{out}");
+        assert!(out.contains("shift_enter = \"csi-u\""), "{out}");
+
+        let back = parse_toml_config(&out);
+        assert_eq!(back.scrollback_lines, 50_000);
+        assert_eq!(back.input.option_as_meta, OptionAsMeta::Both);
+        assert_eq!(back.input.shift_enter, ShiftEnter::CsiU);
+        assert!(compute_saved(Some(&out), &c).is_none(), "second save must be a no-op");
     }
 }

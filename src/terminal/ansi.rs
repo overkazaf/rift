@@ -267,6 +267,8 @@ impl Perform for AnsiHandler<'_> {
         match byte {
             b'7' => self.terminal.save_cursor(),
             b'8' => self.terminal.restore_cursor(),
+            b'=' => self.terminal.app_keypad = true,  // DECKPAM
+            b'>' => self.terminal.app_keypad = false, // DECKPNM
             b'D' => self.terminal.linefeed(),
             b'E' => {
                 self.terminal.carriage_return();
@@ -284,7 +286,9 @@ impl Perform for AnsiHandler<'_> {
         match params[0] {
             b"0" | b"2" => {
                 if params.len() >= 2 {
-                    if let Ok(title) = std::str::from_utf8(params[1]) {
+                    // Titles may legitimately contain ';' — rejoin params[1..].
+                    let joined = params[1..].join(&b';');
+                    if let Ok(title) = std::str::from_utf8(&joined) {
                         self.terminal.title = Some(title.to_string());
                         if params[0] == b"0" {
                             self.terminal.icon_title = Some(title.to_string());
@@ -365,9 +369,11 @@ impl AnsiHandler<'_> {
                 }
                 1049 => {
                     if on {
-                        t.save_cursor();
-                        t.enter_alt_screen();
-                    } else {
+                        if !t.using_alt_screen {
+                            t.save_cursor();
+                            t.enter_alt_screen();
+                        }
+                    } else if t.using_alt_screen {
                         t.exit_alt_screen();
                         t.restore_cursor();
                     }

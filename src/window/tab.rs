@@ -164,6 +164,23 @@ impl MinSize {
         Self { w: MIN_COLS * cell_w.max(1), h: MIN_ROWS * cell_h.max(1) }
     }
 
+    /// Minimum split-pane pixel size including worst-case divider `pane_inset`
+    /// (both edges of an interior split pane lose `pane_inset` px).
+    #[allow(dead_code)]
+    pub fn from_cells_with_inset(cell_w: usize, cell_h: usize, pane_inset: usize) -> Self {
+        Self::from_cells(cell_w, cell_h).with_inset(pane_inset)
+    }
+
+    /// Inflate minimum dimensions to reserve room for `pane_inset` on both sides.
+    #[allow(dead_code)]
+    pub fn with_inset(self, pane_inset: usize) -> Self {
+        let extra = pane_inset.saturating_mul(2);
+        Self {
+            w: self.w.saturating_add(extra),
+            h: self.h.saturating_add(extra),
+        }
+    }
+
     fn along(&self, dir: SplitDir) -> usize {
         match dir {
             SplitDir::Horizontal => self.w,
@@ -231,18 +248,38 @@ fn split_rects(area: PaneRect, dir: SplitDir, ratio: f32) -> (PaneRect, PaneRect
 }
 
 /// Clamp `ratio` so that the first child keeps at least `m1` and the second at
-/// least `m2` pixels of a `total`-pixel extent. Falls back to a centred split
-/// when both minimums cannot be honoured.
+/// least `m2` pixels of a `total`-pixel extent. Falls back proportionally to
+/// `m1 / (m1 + m2)` when both minimums cannot be honoured, instead of snapping
+/// asymmetric subtrees to `0.5`.
 pub fn clamp_ratio(ratio: f32, total: usize, m1: usize, m2: usize) -> f32 {
     if total == 0 {
         return 0.5;
     }
+    let avail = total.saturating_sub(BORDER);
+    let sum = m1.saturating_add(m2);
+    if sum > avail {
+        if sum == 0 {
+            return 0.5;
+        }
+        return (m1 as f32 / sum as f32).clamp(MIN_RATIO, MAX_RATIO);
+    }
     let t = total as f32;
-    // +0.5 so float truncation in `split_rects` never lands one pixel short.
-    let lo = ((m1 as f32 + 0.5) / t).max(MIN_RATIO);
-    let hi = ((total.saturating_sub(BORDER + m2)) as f32 / t).min(MAX_RATIO);
+    let w1_max = avail - m2;
+    // Smallest ratio whose float product `t * lo` won't truncate below `m1` in `split_rects`.
+    let mut lo = (m1 as f32) / t;
+    while ((t * lo) as usize) < m1 && lo < 1.0 {
+        lo = f32::from_bits(lo.to_bits() + 1);
+    }
+    let lo = lo.max(MIN_RATIO);
+    let hi = (w1_max as f32 / t).min(MAX_RATIO);
     if lo > hi {
-        return 0.5;
+        if m1 == w1_max && lo <= MAX_RATIO {
+            return lo;
+        }
+        if sum == 0 {
+            return 0.5;
+        }
+        return (m1 as f32 / sum as f32).clamp(MIN_RATIO, MAX_RATIO);
     }
     ratio.clamp(lo, hi)
 }
@@ -453,12 +490,37 @@ impl<T> PaneNode<T> {
     }
 
     /// Minimum extent this subtree needs along `dir`.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn min_extent(&self, dir: SplitDir, min: MinSize) -> usize {
+        self.min_extent_with_inset(dir, min, false, false, 0)
+    }
+
+    /// Minimum extent this subtree needs along `dir`, accounting for divider
+    /// `pane_inset` trimmed from edges touching a split divider.
+    fn min_extent_with_inset(
+        &self,
+        dir: SplitDir,
+        min: MinSize,
+        has_before: bool,
+        has_after: bool,
+        pane_inset: usize,
+    ) -> usize {
         match self {
-            PaneNode::Leaf(_) => min.along(dir),
+            PaneNode::Leaf(_) => {
+                let inset = (if has_before { pane_inset } else { 0 })
+                    .saturating_add(if has_after { pane_inset } else { 0 });
+                min.along(dir).saturating_add(inset)
+            }
             PaneNode::Split { dir: d, first, second, .. } => {
-                let (a, b) = (first.min_extent(dir, min), second.min_extent(dir, min));
-                if *d == dir { a + BORDER + b } else { a.max(b) }
+                if *d == dir {
+                    let a = first.min_extent_with_inset(dir, min, has_before, true, pane_inset);
+                    let b = second.min_extent_with_inset(dir, min, true, has_after, pane_inset);
+                    a.saturating_add(BORDER).saturating_add(b)
+                } else {
+                    let a = first.min_extent_with_inset(dir, min, has_before, has_after, pane_inset);
+                    let b = second.min_extent_with_inset(dir, min, has_before, has_after, pane_inset);
+                    a.max(b)
+                }
             }
             PaneNode::Empty => 0,
         }
@@ -488,6 +550,7 @@ impl<T> PaneNode<T> {
     }
 
     /// Set the ratio of border `target` (pre-order) to `value`.
+    #[allow(dead_code)]
     fn set_ratio_at(&mut self, target: usize, idx: &mut usize, value: f32) -> bool {
         let PaneNode::Split { ratio, first, second, .. } = self else {
             return false;
@@ -500,9 +563,66 @@ impl<T> PaneNode<T> {
         first.set_ratio_at(target, idx, value) || second.set_ratio_at(target, idx, value)
     }
 
+    /// Equalize border `target` (pre-order) by subtree `row_weight`, clamping
+    /// to minimum subtree sizes (including `pane_inset`) when `layout` is known.
+    fn equalize_border_at(
+        &mut self,
+        target: usize,
+        idx: &mut usize,
+        layout: Option<(PaneRect, PaneRect, MinSize, usize)>,
+    ) -> bool {
+        let PaneNode::Split { dir, ratio, first, second } = self else {
+            return false;
+        };
+        if *idx == target {
+            let (a, b) = (first.row_weight(*dir), second.row_weight(*dir));
+            let mut r = if a + b > 0 { a as f32 / (a + b) as f32 } else { 0.5 };
+            if let Some((area, outer, min, inset)) = layout {
+                let total = extent(area, *dir);
+                let (before, after) = match dir {
+                    SplitDir::Horizontal => (area.x > outer.x, area.right() < outer.right()),
+                    SplitDir::Vertical => (area.y > outer.y, area.bottom() < outer.bottom()),
+                };
+                let m1 = first.min_extent_with_inset(*dir, min, before, true, inset);
+                let m2 = second.min_extent_with_inset(*dir, min, true, after, inset);
+                r = clamp_ratio(r, total, m1, m2);
+            }
+            *ratio = r;
+            return true;
+        }
+        *idx += 1;
+        match layout {
+            Some((area, outer, min, inset)) => {
+                let (a, b) = split_rects(area, *dir, *ratio);
+                first.equalize_border_at(target, idx, Some((a, outer, min, inset)))
+                    || second.equalize_border_at(target, idx, Some((b, outer, min, inset)))
+            }
+            None => {
+                first.equalize_border_at(target, idx, None)
+                    || second.equalize_border_at(target, idx, None)
+            }
+        }
+    }
+
     /// Move the divider of border `target` (pre-order) under the mouse,
     /// honouring the minimum pane size.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn set_ratio(&mut self, area: PaneRect, target: usize, idx: &mut usize, mx: usize, my: usize, min: MinSize) -> bool {
+        self.set_ratio_with_inset(area, area, target, idx, mx, my, min, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn set_ratio_with_inset(
+        &mut self,
+        area: PaneRect,
+        outer: PaneRect,
+        target: usize,
+        idx: &mut usize,
+        mx: usize,
+        my: usize,
+        min: MinSize,
+        pane_inset: usize,
+    ) -> bool {
         let PaneNode::Split { dir, ratio, first, second } = self else {
             return false;
         };
@@ -512,27 +632,49 @@ impl<T> PaneNode<T> {
                 SplitDir::Horizontal => (mx.saturating_sub(area.x)) as f32 / total.max(1) as f32,
                 SplitDir::Vertical => (my.saturating_sub(area.y)) as f32 / total.max(1) as f32,
             };
-            let (m1, m2) = (first.min_extent(*dir, min), second.min_extent(*dir, min));
+            let (before, after) = match dir {
+                SplitDir::Horizontal => (area.x > outer.x, area.right() < outer.right()),
+                SplitDir::Vertical => (area.y > outer.y, area.bottom() < outer.bottom()),
+            };
+            let m1 = first.min_extent_with_inset(*dir, min, before, true, pane_inset);
+            let m2 = second.min_extent_with_inset(*dir, min, true, after, pane_inset);
             *ratio = clamp_ratio(r, total, m1, m2);
             return true;
         }
         *idx += 1;
         let (a, b) = split_rects(area, *dir, *ratio);
-        first.set_ratio(a, target, idx, mx, my, min) || second.set_ratio(b, target, idx, mx, my, min)
+        first.set_ratio_with_inset(a, outer, target, idx, mx, my, min, pane_inset)
+            || second.set_ratio_with_inset(b, outer, target, idx, mx, my, min, pane_inset)
     }
 
     /// Nudge the nearest ancestor divider of orientation `want` that sits
     /// above leaf `target` by `delta` (positive = right/down).
+    #[cfg_attr(not(test), allow(dead_code))]
     fn nudge_ancestor(&mut self, area: PaneRect, target: usize, base: usize, want: SplitDir, delta: f32, min: MinSize) -> bool {
+        self.nudge_ancestor_with_inset(area, area, target, base, want, delta, min, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nudge_ancestor_with_inset(
+        &mut self,
+        area: PaneRect,
+        outer: PaneRect,
+        target: usize,
+        base: usize,
+        want: SplitDir,
+        delta: f32,
+        min: MinSize,
+        pane_inset: usize,
+    ) -> bool {
         let PaneNode::Split { dir, ratio, first, second } = self else {
             return false;
         };
         let (a, b) = split_rects(area, *dir, *ratio);
         let fc = first.count();
         let handled = if target < base + fc {
-            first.nudge_ancestor(a, target, base, want, delta, min)
+            first.nudge_ancestor_with_inset(a, outer, target, base, want, delta, min, pane_inset)
         } else {
-            second.nudge_ancestor(b, target, base + fc, want, delta, min)
+            second.nudge_ancestor_with_inset(b, outer, target, base + fc, want, delta, min, pane_inset)
         };
         if handled {
             return true;
@@ -541,7 +683,12 @@ impl<T> PaneNode<T> {
             return false;
         }
         let total = extent(area, *dir);
-        let (m1, m2) = (first.min_extent(*dir, min), second.min_extent(*dir, min));
+        let (before, after) = match dir {
+            SplitDir::Horizontal => (area.x > outer.x, area.right() < outer.right()),
+            SplitDir::Vertical => (area.y > outer.y, area.bottom() < outer.bottom()),
+        };
+        let m1 = first.min_extent_with_inset(*dir, min, before, true, pane_inset);
+        let m2 = second.min_extent_with_inset(*dir, min, true, after, pane_inset);
         *ratio = clamp_ratio(*ratio + delta, total, m1, m2);
         true
     }
@@ -599,29 +746,59 @@ pub struct SplitBorder {
 }
 
 impl SplitBorder {
-    fn hit(&self, x: usize, y: usize, tolerance: usize) -> bool {
+    fn dist(&self, x: usize, y: usize, tolerance: usize) -> Option<usize> {
         match self.dir {
             SplitDir::Horizontal => {
-                x.abs_diff(self.pos) <= tolerance && y >= self.area.y && y < self.area.y + self.area.height
+                let d = x.abs_diff(self.pos);
+                (d <= tolerance && y >= self.area.y && y < self.area.y + self.area.height).then_some(d)
             }
             SplitDir::Vertical => {
-                y.abs_diff(self.pos) <= tolerance && x >= self.area.x && x < self.area.x + self.area.width
+                let d = y.abs_diff(self.pos);
+                (d <= tolerance && x >= self.area.x && x < self.area.x + self.area.width).then_some(d)
             }
         }
     }
 }
 
-/// Pre-order index of the divider under (x, y).
+/// Pre-order index of the closest divider under (x, y) within `tolerance`
+/// (breaking ties by pre-order index).
 pub fn border_hit(borders: &[SplitBorder], x: usize, y: usize, tolerance: usize) -> Option<(usize, SplitDir)> {
-    borders.iter().enumerate().find(|(_, b)| b.hit(x, y, tolerance)).map(|(i, b)| (i, b.dir))
+    borders
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| b.dist(x, y, tolerance).map(|d| (d, i, b.dir)))
+        .min_by_key(|&(d, i, _)| (d, i))
+        .map(|(_, i, dir)| (i, dir))
 }
 
 /// Can `rect` be split in half along `dir` and leave both halves >= `min`?
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn can_split_rect(rect: PaneRect, dir: SplitDir, min: MinSize) -> bool {
+    can_split_rect_with_inset(rect, rect, dir, min, 0)
+}
+
+/// Can `rect` (inside outer content `area`) be split in half along `dir` and
+/// leave both halves >= `min` even after [`inset_at_dividers`] trims `pane_inset`
+/// on every divider edge?
+pub fn can_split_rect_with_inset(
+    rect: PaneRect,
+    area: PaneRect,
+    dir: SplitDir,
+    min: MinSize,
+    pane_inset: usize,
+) -> bool {
     let (a, b) = split_rects(rect, dir, 0.5);
     match dir {
-        SplitDir::Horizontal => a.width >= min.w && b.width >= min.w,
-        SplitDir::Vertical => a.height >= min.h && b.height >= min.h,
+        SplitDir::Horizontal => {
+            let inset_a = (if a.x > area.x { pane_inset } else { 0 }).saturating_add(pane_inset);
+            let inset_b = pane_inset.saturating_add(if b.right() < area.right() { pane_inset } else { 0 });
+            a.width >= min.w.saturating_add(inset_a) && b.width >= min.w.saturating_add(inset_b)
+        }
+        SplitDir::Vertical => {
+            let inset_a = (if a.y > area.y { pane_inset } else { 0 }).saturating_add(pane_inset);
+            let inset_b = pane_inset.saturating_add(if b.bottom() < area.bottom() { pane_inset } else { 0 });
+            a.height >= min.h.saturating_add(inset_a) && b.height >= min.h.saturating_add(inset_b)
+        }
     }
 }
 
@@ -635,6 +812,10 @@ pub struct Tab {
     /// Deferred content area for an inactive tab whose resize/reflow was
     /// postponed while another tab was visible (flushed on tab switch).
     pub pending_area: Option<PaneRect>,
+    /// Last `(area, cell_width, cell_height, pane_inset)` passed to `resize_to`,
+    /// used to immediately re-sync pane sizes on unzoom (e.g. `focus_pane`) and
+    /// clamp single-border equalization.
+    last_layout: Option<(PaneRect, usize, usize, usize)>,
 }
 
 impl Tab {
@@ -646,13 +827,17 @@ impl Tab {
             active: 0,
             zoomed: false,
             pending_area: None,
+            last_layout: None,
         }
     }
 
     /// Resize every pane in this tab to fit `area` (honouring zoom and divider
     /// `pane_inset`) and clear any deferred `pending_area`.
     pub fn resize_to(&mut self, cell_width: usize, cell_height: usize, area: PaneRect, pane_inset: usize) {
+        let cw = cell_width.max(1);
+        let ch = cell_height.max(1);
         self.pending_area = None;
+        self.last_layout = Some((area, cw, ch, pane_inset));
         let mut layouts: Vec<(usize, PaneRect)> = {
             let mut l: Vec<(usize, PaneRect, bool)> = self.tree_layouts(area).into_iter().map(|(i, r)| (i, r, false)).collect();
             inset_at_dividers(&mut l, area, pane_inset);
@@ -665,9 +850,11 @@ impl Tab {
             }
         }
         for (pane, (_, rect)) in self.panes_mut().into_iter().zip(layouts) {
-            let cols = (rect.width / cell_width.max(1)).clamp(1, crate::terminal::MAX_COLS);
-            let rows = (rect.height / cell_height.max(1)).clamp(1, crate::terminal::MAX_ROWS);
-            pane.resize(cols, rows);
+            let cols = (rect.width / cw).clamp(1, crate::terminal::MAX_COLS);
+            let rows = (rect.height / ch).clamp(1, crate::terminal::MAX_ROWS);
+            let px_w = cols.saturating_mul(cw).min(u16::MAX as usize) as u16;
+            let px_h = rows.saturating_mul(ch).min(u16::MAX as usize) as u16;
+            pane.resize_with_pixels(cols, rows, px_w, px_h);
         }
     }
 
@@ -748,11 +935,59 @@ impl Tab {
     }
 
     /// Would splitting the active pane along `dir` keep both halves above the minimum?
+    #[allow(dead_code)] // public backwards-compatible helper used by audit/tests
     pub fn can_split(&self, area: PaneRect, dir: SplitDir, min: MinSize) -> bool {
+        let inset = self.last_layout.map_or(0, |l| l.3);
+        self.can_split_pane_with_inset(self.active, area, dir, min, inset)
+    }
+
+    /// Would splitting the active pane along `dir` keep both halves above `min`
+    /// even after `pane_inset` is trimmed on divider edges?
+    pub fn can_split_with_inset(&self, area: PaneRect, dir: SplitDir, min: MinSize, pane_inset: usize) -> bool {
+        self.can_split_pane_with_inset(self.active, area, dir, min, pane_inset)
+    }
+
+    /// Would splitting leaf `pane_idx` along `dir` keep both halves above `min`
+    /// (accounting for `pane_inset`)?
+    pub fn can_split_pane_with_inset(
+        &self,
+        pane_idx: usize,
+        area: PaneRect,
+        dir: SplitDir,
+        min: MinSize,
+        pane_inset: usize,
+    ) -> bool {
         self.tree_layouts(area)
             .into_iter()
-            .find(|(i, _)| *i == self.active)
-            .map_or(false, |(_, r)| can_split_rect(r, dir, min))
+            .find(|(i, _)| *i == pane_idx)
+            .is_some_and(|(_, r)| can_split_rect_with_inset(r, area, dir, min, pane_inset))
+    }
+
+    /// Compute the unzoomed post-split cell dimensions `(cols, rows)` for a new
+    /// sibling pane created by splitting `pane_idx` along `dir`.
+    pub(super) fn split_half_dims(
+        &self,
+        pane_idx: usize,
+        area: PaneRect,
+        dir: SplitDir,
+        cell: (usize, usize),
+        pane_inset: usize,
+    ) -> Option<(usize, usize)> {
+        let (cw, ch) = cell;
+        if cw == 0 || ch == 0 {
+            return None;
+        }
+        let (_, r) = self.tree_layouts(area).into_iter().find(|(i, _)| *i == pane_idx)?;
+        let (_, b) = split_rects(r, dir, 0.5);
+        let left = if b.x > area.x { pane_inset } else { 0 };
+        let right = if b.right() < area.right() { pane_inset } else { 0 };
+        let top = if b.y > area.y { pane_inset } else { 0 };
+        let bottom = if b.bottom() < area.bottom() { pane_inset } else { 0 };
+        let w = if left + right < b.width { b.width - left - right } else { b.width };
+        let h = if top + bottom < b.height { b.height - top - bottom } else { b.height };
+        let cols = (w / cw).clamp(1, crate::terminal::MAX_COLS);
+        let rows = (h / ch).clamp(1, crate::terminal::MAX_ROWS);
+        Some((cols, rows))
     }
 
     /// Split the active pane; the new pane takes focus. Unzooms first.
@@ -785,9 +1020,22 @@ impl Tab {
         false
     }
 
+    /// Focus pane `idx`. When switching to another pane while zoomed, unzooms
+    /// and immediately resizes all panes from the last known layout so terminal
+    /// and PTY dimensions stay synchronized.
     pub fn focus_pane(&mut self, idx: usize) {
         if idx < self.pane_count() {
+            let switched = idx != self.active;
+            let was_zoomed = switched && self.is_zoomed();
+            if switched {
+                self.zoomed = false;
+            }
             self.active = idx;
+            if was_zoomed {
+                if let Some((area, cw, ch, inset)) = self.last_layout {
+                    self.resize_to(cw, ch, area, inset);
+                }
+            }
         }
     }
 
@@ -835,24 +1083,50 @@ impl Tab {
     }
 
     /// Grow/shrink the active pane by moving the nearest ancestor divider of
-    /// the matching orientation one step toward `dir`.
+    /// the matching orientation one step toward `dir`. Only unzooms when a
+    /// matching ancestor divider actually exists.
     pub fn resize_dir(&mut self, area: PaneRect, dir: Direction, min: MinSize) -> bool {
-        self.zoomed = false;
+        let inset = self.last_layout.map_or(0, |l| l.3);
+        self.resize_dir_with_inset(area, dir, min, inset)
+    }
+
+    pub fn resize_dir_with_inset(&mut self, area: PaneRect, dir: Direction, min: MinSize, pane_inset: usize) -> bool {
         let delta = match dir {
             Direction::Right | Direction::Down => RESIZE_STEP,
             Direction::Left | Direction::Up => -RESIZE_STEP,
         };
         let active = self.active;
-        self.root.nudge_ancestor(area, active, 0, dir.axis(), delta, min)
+        if self.root.nudge_ancestor_with_inset(area, area, active, 0, dir.axis(), delta, min, pane_inset) {
+            self.zoomed = false;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn equalize(&mut self) {
         self.root.equalize();
     }
 
-    /// Reset one divider (pre-order index) to 0.5.
+    /// Equalize one divider (pre-order index) weighted by subtree `row_weight`,
+    /// clamped to minimum pane sizes when layout context is known.
     pub fn equalize_border(&mut self, border_idx: usize) -> bool {
-        self.root.set_ratio_at(border_idx, &mut 0, 0.5)
+        let layout = self.last_layout.map(|(area, cw, ch, inset)| {
+            (area, area, MinSize::from_cells(cw, ch), inset)
+        });
+        self.root.equalize_border_at(border_idx, &mut 0, layout)
+    }
+
+    /// Equalize one divider with explicit area, minimum size, and `pane_inset` clamping.
+    #[allow(dead_code)]
+    pub fn equalize_border_clamped(
+        &mut self,
+        area: PaneRect,
+        border_idx: usize,
+        min: MinSize,
+        pane_inset: usize,
+    ) -> bool {
+        self.root.equalize_border_at(border_idx, &mut 0, Some((area, area, min, pane_inset)))
     }
 
     pub fn display_title(&self) -> &str {
@@ -866,7 +1140,20 @@ impl Tab {
 
     /// Move divider `border_idx` so it sits under the mouse.
     pub fn drag_border(&mut self, area: PaneRect, border_idx: usize, x: usize, y: usize, min: MinSize) -> bool {
-        self.root.set_ratio(area, border_idx, &mut 0, x, y, min)
+        let inset = self.last_layout.map_or(0, |l| l.3);
+        self.drag_border_with_inset(area, border_idx, x, y, min, inset)
+    }
+
+    pub fn drag_border_with_inset(
+        &mut self,
+        area: PaneRect,
+        border_idx: usize,
+        x: usize,
+        y: usize,
+        min: MinSize,
+        pane_inset: usize,
+    ) -> bool {
+        self.root.set_ratio_with_inset(area, area, border_idx, &mut 0, x, y, min, pane_inset)
     }
 
     /// Index of the pane under (x, y), if any.
@@ -1122,5 +1409,66 @@ mod tests {
         m.collect(&mut out);
         assert_eq!(out.into_iter().copied().collect::<Vec<_>>(), vec![0u32, 10, 20]);
         assert_eq!(ratio_of(&m), 0.5);
+    }
+
+    #[test]
+    fn clamp_ratio_exact_fit_and_proportional_asymmetric_fallback() {
+        // Exact asymmetric fit: m1=20, m2=41, BORDER=1, total=62.
+        // Previously +0.5 made lo > hi and snapped to 0.5, crushing the 2-pane side.
+        let r = clamp_ratio(0.9, 62, 20, 41);
+        let (a, b) = split_rects(area(62, 40), SplitDir::Horizontal, r);
+        assert_eq!((a.width, b.width), (20, 41), "exact fit must give 20 and 41, got {a:?} {b:?}");
+
+        // Impossible asymmetric fit (m1=20, m2=41, total=50): proportional 20/61, NOT 0.5.
+        let r = clamp_ratio(0.9, 50, 20, 41);
+        let expected = 20.0 / 61.0;
+        assert!((r - expected).abs() < 1e-5, "expected proportional {expected}, got {r}");
+    }
+
+    #[test]
+    fn min_size_and_can_split_account_for_pane_inset() {
+        let outer = area(50, 40);
+        // Without inset: 50 splits into 25 and 24 (>= 20).
+        assert!(can_split_rect_with_inset(outer, outer, SplitDir::Horizontal, MIN, 0));
+        // With 10px divider inset: each half loses 10px at the new divider (15 and 14 < 20) -> refused!
+        assert!(!can_split_rect_with_inset(outer, outer, SplitDir::Horizontal, MIN, 10));
+        // 61px with 10px inset: halves 30 and 30 -> after 10px inset each has 20 >= MIN.w -> allowed!
+        let big = area(61, 40);
+        assert!(can_split_rect_with_inset(big, big, SplitDir::Horizontal, MIN, 10));
+        assert_eq!(MinSize::from_cells_with_inset(10, 20, 5), MinSize { w: 210, h: 110 });
+    }
+
+    #[test]
+    fn equalize_border_weights_and_clamps_nested_subtrees() {
+        // 1 pane on left | 2 panes side-by-side on right: weight is 1/3, not 0.5.
+        let a = area(92, 40);
+        let mut t = h(0.8, leaf(0), h(0.5, leaf(1), leaf(2)));
+        assert!(t.equalize_border_at(0, &mut 0, Some((a, a, MIN, 0))));
+        assert!((ratio_of(&t) - 1.0 / 3.0).abs() < 0.02, "got {}", ratio_of(&t));
+        let rs = rects(&t, a);
+        assert!(rs.iter().all(|(_, r)| r.width >= MIN.w), "equalize crushed subtree: {rs:?}");
+
+        // Tight area (62px = 20 + 1 + 41): equalizing still clamps so right 2-pane subtree stays >= 41px!
+        let tight = area(62, 40);
+        let mut t2 = h(0.8, leaf(0), h(0.5, leaf(1), leaf(2)));
+        assert!(t2.equalize_border_at(0, &mut 0, Some((tight, tight, MIN, 0))));
+        let rs2 = rects(&t2, tight);
+        assert_eq!(rs2[0].1.width, 20);
+        assert_eq!(rs2[1].1.width, 20);
+        assert_eq!(rs2[2].1.width, 20);
+    }
+
+    #[test]
+    fn border_hit_picks_closest_divider_at_t_junction() {
+        let a = area(101, 51);
+        // Root horizontal divider at x=50; inner vertical divider at y=25 across x=0..50.
+        let t = h(0.5, v(0.5, leaf(0), leaf(1)), leaf(2));
+        let mut b = Vec::new();
+        t.borders(a, &mut b);
+        // Point (45, 25) is within tolerance=12 of BOTH x=50 (dist 5) and y=25 (dist 0).
+        // Closest border (inner vertical at dist 0) must win over pre-order ancestor!
+        assert_eq!(border_hit(&b, 45, 25, 12), Some((1, SplitDir::Vertical)));
+        // Point (49, 20) is dist 1 from x=50 and dist 5 from y=25 -> root horizontal wins.
+        assert_eq!(border_hit(&b, 49, 20, 12), Some((0, SplitDir::Horizontal)));
     }
 }

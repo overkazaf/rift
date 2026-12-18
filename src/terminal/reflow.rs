@@ -31,12 +31,13 @@ fn cell_is_blank(c: &Cell) -> bool {
 }
 
 fn simple_resize_row(r: &mut Vec<Cell>, cols: usize) {
+    // Check BEFORE truncating whether `r[cols]` was the right half of a wide
+    // char whose left half sits at `cols - 1`; if so, blank the severed left half.
+    let split_wide = cols > 0 && r.get(cols).is_some_and(|c| c.c == '\0' && !c.is_spacer());
     r.truncate(cols);
     r.resize(cols, Cell::default());
-    if let Some(l) = r.last_mut() {
-        if l.c == '\0' && !l.is_spacer() {
-            *l = Cell::default();
-        }
+    if split_wide {
+        r[cols - 1] = Cell::default();
     }
 }
 
@@ -46,14 +47,7 @@ fn simple_resize(grid: &mut Vec<Vec<Cell>>, cols: usize, rows: usize) {
         grid.push(blank_row(cols));
     }
     for r in grid.iter_mut() {
-        r.truncate(cols);
-        r.resize(cols, Cell::default());
-        if let Some(l) = r.last_mut() {
-            // A wide cluster cut in half at the edge.
-            if l.c == '\0' && !l.is_spacer() {
-                *l = Cell::default();
-            }
-        }
+        simple_resize_row(r, cols);
     }
 }
 
@@ -63,6 +57,7 @@ fn wrap_units(
     units: &[(Cell, usize)],
     cols: usize,
     cursor_unit: Option<usize>,
+    cleared_extras: &mut Vec<u16>,
 ) -> (Vec<Vec<Cell>>, Option<(usize, usize)>) {
     let mut rows: Vec<Vec<Cell>> = Vec::new();
     let mut cur: Vec<Cell> = Vec::with_capacity(cols);
@@ -95,6 +90,10 @@ fn wrap_units(
             let mut c2 = cell;
             c2.c = '\0';
             c2.clear_cluster();
+            let cx = c2.extra_id();
+            if cx != 0 && cx != cell.extra_id() {
+                cleared_extras.push(cx);
+            }
             cur.push(c2);
         }
         cur_w += w;
@@ -139,13 +138,17 @@ impl Terminal {
 
         if cols != old_cols {
             self.wrap_next = false;
+            self.invalidate_selection();
         }
         self.cols = cols;
         self.rows = rows;
         self.scroll_top = 0;
         self.scroll_bottom = rows - 1;
+        self.main_scroll_region = (0, rows - 1);
         self.saved.row = self.saved.row.min(rows - 1);
         self.saved.col = self.saved.col.min(cols - 1);
+        self.saved_alt.row = self.saved_alt.row.min(rows - 1);
+        self.saved_alt.col = self.saved_alt.col.min(cols - 1);
         self.alt_cursor = (self.alt_cursor.0.min(rows - 1), self.alt_cursor.1.min(cols - 1));
         self.tab_stops.resize(cols, false);
         for i in old_cols.min(cols)..cols {
@@ -205,7 +208,7 @@ impl Terminal {
             if let Some(old) = self.scrollback.pop_front() {
                 self.recycle_row(old);
             }
-            self.blocks.shift_lines(1);
+            self.shift_top_lines(1);
         }
     }
 
@@ -285,6 +288,7 @@ impl Terminal {
         let mut cur_out = (0usize, 0usize);
         // Reused scratch buffer across all logical lines (avoids 10k+ allocs/resize).
         let mut units: Vec<(Cell, usize)> = Vec::with_capacity(old_cols.max(new_cols));
+        let mut cleared_extras: Vec<u16> = Vec::new();
         let mut i = 0;
         while i < all.len() {
             if i >= tail {
@@ -361,7 +365,7 @@ impl Terminal {
                     units.push((Cell::default(), 1));
                 }
             }
-            let (lines, pos) = wrap_units(&units, new_cols, has_cursor.then_some(cursor_unit));
+            let (lines, pos) = wrap_units(&units, new_cols, has_cursor.then_some(cursor_unit), &mut cleared_extras);
             let base = out.len();
             if let Some((rr, cc)) = pos {
                 cur_out = (base + rr, cc);
@@ -408,6 +412,12 @@ impl Terminal {
         }
         self.scrollback = sb;
 
+        for id in cleared_extras {
+            self.sync_local_extra_id(id);
+        }
+        if dropped > 0 {
+            self.evicted_lines = self.evicted_lines.saturating_add(dropped as u64);
+        }
         let map_line = move |l: usize| -> usize {
             let n = if l <= keep_abs { remap[l] } else { total + (l - keep_abs - 1) };
             n.saturating_sub(dropped)
@@ -417,7 +427,7 @@ impl Terminal {
         for m in &mut self.marks {
             m.line = map_line(m.line);
         }
-        self.frame_top = self.frame_top.map(|f| map_line(f));
+        self.frame_top = self.frame_top.map(map_line);
 
         (grid, (cr - grid_start, cc.min(new_cols - 1)))
     }

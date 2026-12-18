@@ -191,7 +191,28 @@ impl WindowManager {
         }
     }
 
+    /// Full-window `(cols, rows)` derived from `last_area`/`last_cell`, falling
+    /// back to `(fallback_cols, fallback_rows)` before the first `resize_to`.
+    fn full_tab_dims(&self, fallback_cols: usize, fallback_rows: usize) -> (usize, usize) {
+        let (cw, ch) = self.last_cell;
+        if cw > 0 && ch > 0 && self.last_area.width > 0 && self.last_area.height > 0 {
+            let cols = (self.last_area.width / cw).clamp(1, crate::terminal::MAX_COLS);
+            let rows = (self.last_area.height / ch).clamp(1, crate::terminal::MAX_ROWS);
+            (cols, rows)
+        } else {
+            (fallback_cols, fallback_rows)
+        }
+    }
+
+    fn size_new_tab(&self, tab: &mut Tab) {
+        let (cw, ch) = self.last_cell;
+        if cw > 0 && ch > 0 && self.last_area.width > 0 && self.last_area.height > 0 {
+            tab.resize_to(cw, ch, self.last_area, self.pane_inset);
+        }
+    }
+
     pub fn new_tab(&mut self, cols: usize, rows: usize) {
+        let (cols, rows) = self.full_tab_dims(cols, rows);
         let cwd = self.active_local_cwd();
         let id = self.alloc_id();
         let mut pane = self.make_pane(id, cols, rows, cwd.as_deref());
@@ -200,7 +221,9 @@ impl WindowManager {
         if pane.terminal.cwd.is_none() {
             pane.terminal.cwd = cwd;
         }
-        self.push_auto_tab(Tab::new(pane));
+        let mut tab = Tab::new(pane);
+        self.size_new_tab(&mut tab);
+        self.push_auto_tab(tab);
     }
 
     /// Append `tab` with the first free automatic "Tab N" title and focus it.
@@ -307,15 +330,17 @@ impl WindowManager {
     }
 
     /// Split the active pane along `dir`; the new shell starts in the active
-    /// pane's working directory (OSC 7) when known. Unzooms first. Refuses
+    /// pane's working directory (OSC 7) when known. Validates `can_split`
+    /// BEFORE unzooming so refused splits leave zoom intact. Refuses
     /// (returns false) when either half would drop below the minimum pane size.
     pub fn split_active(&mut self, dir: SplitDir, area: PaneRect, min: MinSize) -> bool {
         let idx = self.active_tab;
-        self.tabs[idx].unzoom();
-        if !self.tabs[idx].can_split(area, dir, min) {
+        let inset = self.pane_inset;
+        if !self.tabs[idx].can_split_with_inset(area, dir, min, inset) {
             log::warn!("Split refused: pane would be smaller than {}x{} cells", super::tab::MIN_COLS, super::tab::MIN_ROWS);
             return false;
         }
+        let active = self.tabs[idx].active;
         let (cols, rows, cwd) = {
             let p = self.tabs[idx].active_pane();
             let cwd = match p.pty {
@@ -324,11 +349,13 @@ impl WindowManager {
             };
             (p.terminal.cols, p.terminal.rows, cwd)
         };
+        let (c, r) = self.tabs[idx]
+            .split_half_dims(active, area, dir, self.last_cell, inset)
+            .unwrap_or_else(|| match dir {
+                SplitDir::Horizontal => ((cols / 2).max(1), rows),
+                SplitDir::Vertical => (cols, (rows / 2).max(1)),
+            });
         let id = self.alloc_id();
-        let (c, r) = match dir {
-            SplitDir::Horizontal => ((cols / 2).max(1), rows),
-            SplitDir::Vertical => (cols, (rows / 2).max(1)),
-        };
         let pane = self.make_pane(id, c, r, cwd.as_deref());
         self.tabs[idx].split(dir, pane);
         true
@@ -337,9 +364,12 @@ impl WindowManager {
     /// New tab whose shell starts in `cwd`, optionally with a fixed title.
     /// Returns the id of its pane.
     pub fn new_tab_in(&mut self, cols: usize, rows: usize, cwd: Option<&str>, title: Option<&str>) -> usize {
+        let (cols, rows) = self.full_tab_dims(cols, rows);
         let id = self.alloc_id();
         let pane = self.make_pane(id, cols, rows, cwd);
-        self.push_auto_tab(Tab::new(pane));
+        let mut tab = Tab::new(pane);
+        self.size_new_tab(&mut tab);
+        self.push_auto_tab(tab);
         if let Some(t) = title {
             self.rename_tab(self.active_tab, t);
         }
@@ -356,25 +386,48 @@ impl WindowManager {
         self.tabs[t].pane_mut(p)
     }
 
-    /// Split pane `target` (which becomes focused first) along `dir`; the new
-    /// shell starts in `cwd`. Refuses (None) when a half would fall below `min`.
+    /// Switch to the tab containing pane `uid`, flush any deferred resize, and
+    /// focus `uid` (unzooming and resizing panes if switching while zoomed).
+    #[allow(dead_code)]
+    pub fn focus_pane_uid(&mut self, uid: usize) -> bool {
+        let Some((ti, pi)) = self.locate_pane(uid) else { return false };
+        if ti != self.active_tab {
+            self.switch_tab(ti);
+        }
+        self.tabs[ti].focus_pane(pi);
+        true
+    }
+
+    /// Equalize divider `border_idx` of the active tab, weighted by subtree
+    /// `row_weight` and clamped to `min` + `self.pane_inset`.
+    #[allow(dead_code)]
+    pub fn equalize_border(&mut self, area: PaneRect, border_idx: usize, min: MinSize) -> bool {
+        let inset = self.pane_inset;
+        self.active_tab_mut().equalize_border_clamped(area, border_idx, min, inset)
+    }
+
+    /// Split pane `target` along `dir`; the new shell starts in `cwd`.
+    /// Validates `can_split` BEFORE clearing zoom or shifting focus so refused
+    /// splits leave existing zoom and focus untouched.
     pub fn split_pane_in(&mut self, target: usize, dir: SplitDir, area: PaneRect, min: MinSize, cwd: Option<&str>) -> Option<usize> {
         let (t, p) = self.locate_pane(target)?;
-        self.tabs[t].unzoom();
-        self.tabs[t].focus_pane(p);
-        if !self.tabs[t].can_split(area, dir, min) {
+        let inset = self.pane_inset;
+        if !self.tabs[t].can_split_pane_with_inset(p, area, dir, min, inset) {
             return None;
         }
         let (cols, rows) = {
-            let pane = self.tabs[t].active_pane();
+            let pane = self.tabs[t].pane(p)?;
             (pane.terminal.cols, pane.terminal.rows)
         };
+        let (c, r) = self.tabs[t]
+            .split_half_dims(p, area, dir, self.last_cell, inset)
+            .unwrap_or_else(|| match dir {
+                SplitDir::Horizontal => ((cols / 2).max(1), rows),
+                SplitDir::Vertical => (cols, (rows / 2).max(1)),
+            });
         let id = self.alloc_id();
-        let (c, r) = match dir {
-            SplitDir::Horizontal => ((cols / 2).max(1), rows),
-            SplitDir::Vertical => (cols, (rows / 2).max(1)),
-        };
         let pane = self.make_pane(id, c, r, cwd);
+        self.tabs[t].active = p;
         self.tabs[t].split(dir, pane);
         Some(id)
     }
@@ -610,6 +663,7 @@ impl WindowManager {
         }
         let mut tab = Tab::new(pane);
         tab.title = title.to_string();
+        self.size_new_tab(&mut tab);
         self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
     }
@@ -907,5 +961,63 @@ mod padding_tests {
         let s = std::str::from_utf8(reply).unwrap();
         let expected = format!("rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}", theme.fg.0, theme.fg.0, theme.fg.1, theme.fg.1, theme.fg.2, theme.fg.2);
         assert!(s.contains(&expected), "got {s}, expected {expected}");
+    }
+
+    #[test]
+    fn new_tab_and_ssh_tab_size_from_last_area_not_split_pane() {
+        let mut wm = WindowManager::headless(80, 24);
+        let area = PaneRect { x: 0, y: 0, width: 120 * CW, height: 40 * CH };
+        wm.resize_to(CW, CH, area);
+        let min = MinSize::from_cells(CW, CH);
+        assert!(wm.split_active(SplitDir::Horizontal, area, min));
+        wm.resize_to(CW, CH, area);
+        let split_cols = wm.active_pane().terminal.cols;
+        assert!(split_cols < 70, "expected split pane ~60 cols, got {split_cols}");
+
+        // Opening a new tab while focused on a narrow split pane must size to full `last_area`.
+        wm.new_tab(split_cols, 40);
+        assert_eq!((wm.active_pane().terminal.cols, wm.active_pane().terminal.rows), (120, 40));
+        assert_eq!(wm.active_pane().last_pixel_size(), (1200, 800));
+
+        // Adding a tab via add_ssh_tab also sizes to full `last_area`.
+        let small = Pane::scripted(wm.alloc_pane_id(), split_cols, 40);
+        wm.add_ssh_tab(small, "prod");
+        assert_eq!((wm.active_pane().terminal.cols, wm.active_pane().terminal.rows), (120, 40));
+    }
+
+    #[test]
+    fn focus_pane_unzooms_and_resizes_and_refused_split_preserves_zoom() {
+        let mut wm = WindowManager::headless(80, 24);
+        let area = PaneRect { x: 0, y: 0, width: 60 * CW, height: 20 * CH };
+        wm.pane_inset = 5;
+        wm.resize_to(CW, CH, area);
+        let min = MinSize::from_cells(CW, CH);
+        assert!(wm.split_active(SplitDir::Horizontal, area, min));
+        wm.resize_to(CW, CH, area);
+        // Active pane is 1 (~29 cols). Zoom it -> fills full 60 cols.
+        assert!(wm.active_tab_mut().toggle_zoom());
+        wm.resize_to(CW, CH, area);
+        assert_eq!(wm.active_pane().terminal.cols, 60);
+
+        // Refused split (29 cols cannot split into two >=20-col panes): must NOT clear zoom!
+        assert!(!wm.split_active(SplitDir::Horizontal, area, min));
+        assert!(wm.active_tab().is_zoomed(), "refused split_active must keep zoom");
+
+        // Refused split_pane_in on pane 0 must NOT clear zoom OR steal focus from pane 1!
+        let p0_id = wm.active_tab().pane(0).unwrap().id;
+        assert!(wm.split_pane_in(p0_id, SplitDir::Horizontal, area, min, None).is_none());
+        assert!(wm.active_tab().is_zoomed(), "refused split_pane_in must keep zoom");
+        assert_eq!(wm.active_tab().active, 1, "refused split_pane_in must keep active focus");
+
+        // Refused resize_dir (no vertical divider) must NOT clear zoom!
+        assert!(!wm.active_tab_mut().resize_dir(area, crate::window::tab::Direction::Up, min));
+        assert!(wm.active_tab().is_zoomed(), "refused resize_dir must keep zoom");
+
+        // Focusing pane 0 via focus_pane_uid while zoomed must unzoom AND resize both panes!
+        assert!(wm.focus_pane_uid(p0_id));
+        assert!(!wm.active_tab().is_zoomed());
+        assert_eq!(wm.active_tab().active, 0);
+        assert!(wm.active_tab().pane(0).unwrap().terminal.cols < 40);
+        assert!(wm.active_tab().pane(1).unwrap().terminal.cols < 40);
     }
 }
