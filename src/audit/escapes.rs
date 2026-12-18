@@ -70,7 +70,7 @@ fn csi_and_cursor_extremes() {
     case(&mut s, "csi_20000_params", 80, 24, p, 500, 50);
     // overlong param digits
     let mut p = b"\x1b[".to_vec();
-    p.extend(std::iter::repeat(b'9').take(5_000_000));
+    p.extend(std::iter::repeat_n(b'9', 5_000_000));
     p.extend_from_slice(b"HX");
     case(&mut s, "csi_5M_digits", 80, 24, p, 1000, 100);
     // scroll with 400 rows and huge S
@@ -87,7 +87,7 @@ fn csi_and_cursor_extremes() {
 #[test]
 fn osc_dcs_apc_sizes() {
     let mut s = Soft::new("escapes");
-    let big = |n: usize| std::iter::repeat(b'A').take(n).collect::<Vec<u8>>();
+    let big = |n: usize| std::iter::repeat_n(b'A', n).collect::<Vec<u8>>();
     let mut v = b"\x1b]2;".to_vec(); v.extend(big(64 << 20)); v.push(7);
     case(&mut s, "osc2_title_64MB", 80, 24, v, 3000, 300);
     let mut v = b"\x1b]52;c;".to_vec(); v.extend(big(64 << 20)); v.push(7);
@@ -280,7 +280,7 @@ fn run_child(name: &str, cap_mb: u64) -> (String, Option<u64>, bool, f64) {
     let maxrss = err.lines().find(|l| l.contains("maximum resident set size")).and_then(|l| l.split_whitespace().next()).and_then(|n| n.parse::<u64>().ok()).map(|b| b / (1 << 20));
     let ok_done = stdout.contains("CHILD_DONE");
     let sig = o.status.code().map_or(format!("signal/abort ({:?})", o.status), |c| format!("exit {c}"));
-    (format!("{sig}; done_marker={ok_done}; peak sampled {peak} MB; stderr_tail={:?}", err.lines().filter(|l| !l.contains("  ")).last().unwrap_or("").chars().take(120).collect::<String>()), maxrss.or(Some(peak)), killed, t0.elapsed().as_secs_f64())
+    (format!("{sig}; done_marker={ok_done}; peak sampled {peak} MB; stderr_tail={:?}", err.lines().rfind(|l| !l.contains("  ")).unwrap_or("").chars().take(120).collect::<String>()), maxrss.or(Some(peak)), killed, t0.elapsed().as_secs_f64())
 }
 
 #[test]

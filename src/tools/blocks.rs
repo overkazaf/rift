@@ -390,6 +390,7 @@ impl BlockManager {
         if let Some(p) = &mut self.osc.prompt_line { sub(p); }
         if let Some((l, _)) = &mut self.osc.cmd_start { sub(l); }
         for (l, _) in &mut self.osc.cont_starts { sub(l); }
+        if let Some(c) = &mut self.current { sub(&mut c.start_line); }
     }
 
     /// The terminal re-laid out its lines (resize reflow): map every stored
@@ -430,6 +431,9 @@ impl BlockManager {
                 timestamp: unix_now(),
             };
             self.blocks.push(block);
+            if self.blocks.len() > MAX_BLOCKS {
+                self.blocks.remove(0);
+            }
         }
     }
 
@@ -568,5 +572,22 @@ mod tests {
         m.on_command_start(2, 2);
         m.on_command_output(3, "next".into());
         assert_eq!(m.get(1).unwrap().command, "next");
+    }
+
+    #[test]
+    fn heuristic_blocks_enforce_max_blocks_and_shift_current_start_line() {
+        let mut m = BlockManager::new();
+        for i in 0..(MAX_BLOCKS + 20) {
+            m.on_input(&format!("cmd-{i}"), i * 2);
+            m.on_output_line("$ ", i * 2 + 2);
+        }
+        assert_eq!(m.blocks().len(), MAX_BLOCKS, "heuristic finalize_current must enforce MAX_BLOCKS");
+
+        let mut m2 = BlockManager::new();
+        m2.on_input("long-cmd", 19); // start_line = 20
+        m2.shift_lines(5);
+        m2.on_output_line("$ ", 18);
+        let b = m2.blocks().last().unwrap();
+        assert_eq!(b.output_start, 15, "current.start_line must shift on scrollback eviction");
     }
 }

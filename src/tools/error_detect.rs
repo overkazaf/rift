@@ -215,6 +215,7 @@ impl ErrorNotification {
 
     pub fn show(&mut self, error: DetectedError, duration_secs: u64) {
         self.error = Some(error);
+        self.diagnosis = None;
         self.visible = true;
         self.show_until =
             std::time::Instant::now() + std::time::Duration::from_secs(duration_secs);
@@ -321,5 +322,32 @@ mod tests {
             vec!["segfault".into()]
         }).is_some());
         assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn show_clears_stale_diagnosis_from_previous_error() {
+        let mut notif = ErrorNotification::new();
+        notif.show(
+            DetectedError {
+                error_type: "rust_panic".into(),
+                message: "first panic".into(),
+                context: Vec::new(),
+                line_number: 1,
+            },
+            10,
+        );
+        notif.set_diagnosis("old diagnosis".into());
+        assert_eq!(notif.diagnosis.as_deref(), Some("old diagnosis"));
+
+        notif.show(
+            DetectedError {
+                error_type: "oom".into(),
+                message: "second error".into(),
+                context: Vec::new(),
+                line_number: 2,
+            },
+            10,
+        );
+        assert!(notif.diagnosis.is_none(), "stale diagnosis must be cleared on new error");
     }
 }

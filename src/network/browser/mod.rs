@@ -360,25 +360,19 @@ pub(crate) fn toolbar_click(app: &mut App, hit: Hit) {
 
 /// Drain webview events; call from `about_to_wait`.
 pub fn poll(app: &mut App) {
+    let editing = app.win.browser.editing;
     let Some(wv) = &mut app.win.webview else { return };
-    let out = wv.poll_events();
+    // Ignore `Focused` IPC while the address bar is actively editing so an
+    // untrusted page cannot hijack focus or discard what the user is typing.
+    let out = wv.poll_events_filtered(editing);
     let visible = wv.visible;
     if !visible {
         return;
     }
     let mut redraw = out.changed;
-    if out.focus_clicked {
-        if app.win.browser.editing {
-            // The user clicked into the page: drop the edit without navigating.
-            app.win.browser.editing = false;
-            if let Some(wv) = &app.win.webview {
-                app.win.browser.field.set_text(&wv.url);
-            }
-        }
-        if !app.win.browser.focused {
-            app.win.browser.focused = true;
-            redraw = true;
-        }
+    if out.focus_clicked && !app.win.browser.editing && !app.win.browser.focused {
+        app.win.browser.focused = true;
+        redraw = true;
     }
     if redraw {
         app.request_redraw();

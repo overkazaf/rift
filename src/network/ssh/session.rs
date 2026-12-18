@@ -207,7 +207,12 @@ impl russh::client::Handler for Handler {
         };
         let (host, port) = (self.host.clone(), self.port);
         let path = known_hosts::known_hosts_path();
-        let status = known_hosts::check(&host, port, &pk, &path);
+        let status = match &path {
+            Some(p) => known_hosts::check(&host, port, &pk, p),
+            None => HostKeyStatus::Unreadable(
+                "HOME directory is unset; refusing to read relative .ssh/known_hosts".into(),
+            ),
+        };
         let prompts = self.prompts.clone();
         let proxy = self.proxy.clone();
         let awaiting = self.awaiting.clone();
@@ -220,6 +225,10 @@ impl russh::client::Handler for Handler {
                 }
                 Ok(false)
             };
+            let path_disp = path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<unset HOME>/.ssh/known_hosts".into());
             match status {
                 HostKeyStatus::Known => Ok(true),
                 HostKeyStatus::Mismatch { .. } => refuse(format!(
@@ -229,11 +238,11 @@ impl russh::client::Handler for Handler {
                      if the host was legitimately reinstalled, remove that line and reconnect.",
                     known_hosts::key_type(&pk),
                     known_hosts::fingerprint(&pk),
-                    path.display(),
+                    path_disp,
                 )),
                 HostKeyStatus::Unreadable(e) => refuse(format!(
                     "cannot verify host key for {host}:{port}: {} is unreadable ({e}). Connection refused.",
-                    path.display()
+                    path_disp
                 )),
                 HostKeyStatus::Unknown { other_keys } => {
                     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -254,8 +263,10 @@ impl russh::client::Handler for Handler {
                     awaiting.store(false, Ordering::Relaxed);
                     match answer {
                         Ok(Ok(true)) => {
-                            if let Err(e) = known_hosts::learn(&host, port, &pk, &path) {
-                                log::warn!("SSH: could not record host key in {}: {e}", path.display());
+                            if let Some(ref p) = path {
+                                if let Err(e) = known_hosts::learn(&host, port, &pk, p) {
+                                    log::warn!("SSH: could not record host key in {}: {e}", p.display());
+                                }
                             }
                             Ok(true)
                         }

@@ -19,6 +19,9 @@ pub(crate) const MAX_PLUGIN_STR_BYTES: usize = 1024;
 /// Per-call WASM instruction fuel budget so an infinite loop cannot freeze the UI thread.
 #[cfg(feature = "plugins")]
 const DEFAULT_CALL_FUEL: u64 = 10_000_000;
+/// Hard per-plugin linear memory cap (16 MiB) enforced via Wasmtime `StoreLimits`.
+#[cfg(feature = "plugins")]
+const MAX_PLUGIN_MEMORY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Checked conversion of a WASM `(ptr, len)` pair into a valid byte range
 /// inside a linear memory buffer of length `mem_len`. Rejects negative
@@ -29,6 +32,15 @@ pub(crate) fn checked_guest_range(ptr: i32, len: i32, mem_len: usize) -> Option<
     let count = usize::try_from(len).ok()?;
     let end = start.checked_add(count)?;
     (end <= mem_len).then_some(start..end)
+}
+
+/// Clamp a validated guest byte range to at most `max_bytes` BEFORE copying
+/// out of linear memory, preventing a single guest call from triggering a
+/// huge host allocation.
+#[cfg_attr(not(feature = "plugins"), allow(dead_code))]
+pub(crate) fn clamp_guest_range(range: Range<usize>, max_bytes: usize) -> Range<usize> {
+    let take = range.len().min(max_bytes);
+    range.start..range.start.saturating_add(take)
 }
 
 /// Checked read of a NUL-terminated UTF-8 string starting at `ptr` in guest
@@ -104,11 +116,19 @@ pub(crate) struct PluginState {
     pub term_rows: i32,
     pub cursor_row: i32,
     pub cursor_col: i32,
+    pub limits: wasmtime::StoreLimits,
 }
 
 #[cfg(feature = "plugins")]
 impl Default for PluginState {
     fn default() -> Self {
+        let limits = wasmtime::StoreLimitsBuilder::new()
+            .memory_size(MAX_PLUGIN_MEMORY_BYTES)
+            .table_elements(10_000)
+            .instances(4)
+            .memories(2)
+            .tables(4)
+            .build();
         Self {
             output_buffer: Vec::new(),
             log_buffer: Vec::new(),
@@ -116,6 +136,7 @@ impl Default for PluginState {
             term_rows: 24,
             cursor_row: 0,
             cursor_col: 0,
+            limits,
         }
     }
 }
@@ -136,7 +157,7 @@ struct LoadedPlugin {
 
 pub struct PluginManager {
     #[cfg(feature = "plugins")]
-    engine: wasmtime::Engine,
+    engine: Result<wasmtime::Engine, String>,
     plugins: Vec<LoadedPlugin>,
 }
 
@@ -146,9 +167,10 @@ impl PluginManager {
         let engine = {
             let mut cfg = wasmtime::Config::new();
             cfg.consume_fuel(true);
-            wasmtime::Engine::new(&cfg).unwrap_or_else(|e| {
-                log::warn!("[plugin] failed to enable fuel config ({e}); falling back to default engine");
-                wasmtime::Engine::default()
+            wasmtime::Engine::new(&cfg).map_err(|e| {
+                let msg = format!("failed to initialize fuel-metered wasm engine: {e}");
+                log::error!("[plugin] {msg}");
+                msg
             })
         };
         Self {
@@ -156,6 +178,18 @@ impl PluginManager {
             engine,
             plugins: Vec::new(),
         }
+    }
+
+    /// Fallible constructor that returns an error immediately if fuel metering
+    /// cannot be enabled on the WASM engine.
+    #[allow(dead_code)]
+    pub fn try_new() -> Result<Self, PluginError> {
+        let mgr = Self::new();
+        #[cfg(feature = "plugins")]
+        if let Err(ref e) = mgr.engine {
+            return Err(PluginError::InitFailed(e.clone()));
+        }
+        Ok(mgr)
     }
 
     pub fn list(&self) -> Vec<&PluginMeta> {
@@ -178,12 +212,20 @@ impl PluginManager {
     pub fn load(&mut self, path: PathBuf) -> Result<(), PluginError> {
         use wasmtime::*;
 
-        let module = Module::from_file(&self.engine, &path)
+        let engine = self
+            .engine
+            .as_ref()
+            .map_err(|e| PluginError::LoadFailed(e.clone()))?;
+
+        let module = Module::from_file(engine, &path)
             .map_err(|e| PluginError::LoadFailed(format!("{}: {e}", path.display())))?;
 
-        let mut store = Store::new(&self.engine, PluginState::default());
-        let _ = store.set_fuel(DEFAULT_CALL_FUEL);
-        let mut linker = Linker::new(&self.engine);
+        let mut store = Store::new(engine, PluginState::default());
+        store.limiter(|state| &mut state.limits);
+        store
+            .set_fuel(DEFAULT_CALL_FUEL)
+            .map_err(|e| PluginError::InitFailed(format!("failed to set fuel: {e}")))?;
+        let mut linker = Linker::new(engine);
 
         host::register(&mut linker)
             .map_err(|e| PluginError::LoadFailed(format!("host registration: {e}")))?;
@@ -193,7 +235,9 @@ impl PluginManager {
 
         // Call init() if exported
         if let Ok(init) = instance.get_typed_func::<(), i32>(&mut store, "init") {
-            let _ = store.set_fuel(DEFAULT_CALL_FUEL);
+            store
+                .set_fuel(DEFAULT_CALL_FUEL)
+                .map_err(|e| PluginError::InitFailed(format!("failed to set fuel: {e}")))?;
             let rc = init.call(&mut store, ())
                 .map_err(|e| PluginError::InitFailed(e.to_string()))?;
             if rc != 0 {
@@ -201,11 +245,13 @@ impl PluginManager {
             }
         }
 
-        // Flush any logs from init
+        // Flush logs and discard any buffered PTY writes from init() so they do
+        // not leak into the first unrelated hook invocation.
         for msg in store.data().log_buffer.iter() {
             log::info!("[plugin] {msg}");
         }
         store.data_mut().log_buffer.clear();
+        store.data_mut().output_buffer.clear();
 
         // Read plugin name/version from exports (optional)
         let name = read_plugin_string(&instance, &mut store, "plugin_name")
@@ -239,7 +285,7 @@ impl PluginManager {
 
     pub fn on_output(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
         #[allow(unused_mut)]
-        let responses = Vec::new();
+        let mut responses = Vec::new();
         #[cfg(feature = "plugins")]
         for plugin in &mut self.plugins {
             if let Some(pty_data) = call_data_hook(plugin, "on_output", data) {
@@ -255,7 +301,7 @@ impl PluginManager {
 
     pub fn on_key(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
         #[allow(unused_mut)]
-        let responses = Vec::new();
+        let mut responses = Vec::new();
         #[cfg(feature = "plugins")]
         for plugin in &mut self.plugins {
             if let Some(pty_data) = call_data_hook(plugin, "on_key", data) {
@@ -374,5 +420,12 @@ mod tests {
             push_capped_log(&mut logs, "ok".into(), MAX_LOG_MESSAGES, MAX_LOG_MSG_BYTES);
         }
         assert_eq!(logs.len(), MAX_LOG_MESSAGES);
+    }
+
+    #[test]
+    fn clamp_guest_range_caps_copy_size_before_allocation() {
+        assert_eq!(clamp_guest_range(10..10_000_000, MAX_OUTPUT_BYTES), 10..10 + MAX_OUTPUT_BYTES);
+        assert_eq!(clamp_guest_range(10..20, MAX_OUTPUT_BYTES), 10..20);
+        assert_eq!(clamp_guest_range(10..100, 0), 10..10);
     }
 }

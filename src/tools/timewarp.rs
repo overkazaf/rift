@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,15 @@ pub struct TimeWarp {
     /// Approximate memory held by unique deduplicated `Arc<[Cell]>` rows
     /// currently referenced by live snapshots.
     row_pool: HashMap<u64, Vec<Weak<[Cell]>>>,
-    last_capture: Instant,
+    /// Incrementally maintained byte count of unique live `Arc<[Cell]>` rows.
+    unique_row_bytes: usize,
+    /// Incrementally maintained byte count of snapshot vector/header metadata.
+    meta_bytes: usize,
+    /// Incrementally maintained byte count of lazily materialized snapshot grids.
+    materialized_bytes: AtomicUsize,
+    /// Number of snapshot evictions since the last dead-`Weak` pool prune.
+    evictions_since_prune: usize,
+    last_capture: Option<Instant>,
     min_interval: Duration,
 }
 
@@ -85,9 +94,24 @@ impl TimeWarp {
             max_snapshots,
             max_memory_bytes: max_memory_bytes.max(64 * 1024),
             row_pool: HashMap::new(),
-            last_capture: Instant::now() - Duration::from_secs(1),
+            unique_row_bytes: 0,
+            meta_bytes: 0,
+            materialized_bytes: AtomicUsize::new(0),
+            evictions_since_prune: 0,
+            last_capture: None,
             min_interval: Duration::from_millis(100),
         }
+    }
+
+    #[inline]
+    fn row_alloc_bytes(cols: usize) -> usize {
+        cols.saturating_mul(std::mem::size_of::<Cell>()).saturating_add(32)
+    }
+
+    #[inline]
+    fn snapshot_meta_bytes(num_rows: usize) -> usize {
+        std::mem::size_of::<Snapshot>()
+            .saturating_add(num_rows.saturating_mul(std::mem::size_of::<Arc<[Cell]>>() + 8))
     }
 
     fn intern_row(&mut self, row: &[Cell], hash: u64) -> Arc<[Cell]> {
@@ -106,33 +130,46 @@ impl TimeWarp {
             return arc;
         }
         let arc: Arc<[Cell]> = Arc::from(row);
+        self.unique_row_bytes = self.unique_row_bytes.saturating_add(Self::row_alloc_bytes(row.len()));
         bucket.push(Arc::downgrade(&arc));
         arc
     }
 
-    /// Approximate bytes held by unique live rows + snapshot metadata.
-    pub fn memory_bytes(&self) -> usize {
-        let cell_sz = std::mem::size_of::<Cell>();
-        let mut unique_bytes = 0usize;
-        for bucket in self.row_pool.values() {
-            for w in bucket {
-                if let Some(arc) = w.upgrade() {
-                    unique_bytes = unique_bytes.saturating_add(arc.len() * cell_sz + 32);
-                }
-            }
+    /// Pop the oldest snapshot and update incremental byte counters in O(rows).
+    fn pop_front_snapshot(&mut self) -> bool {
+        let Some(snap) = self.snapshots.pop_front() else {
+            return false;
+        };
+        let meta = Self::snapshot_meta_bytes(snap.rows.len());
+        self.meta_bytes = self.meta_bytes.saturating_sub(meta);
+        if let Some(m) = snap.materialized.get() {
+            let cell_sz = std::mem::size_of::<Cell>();
+            let m_bytes: usize = m.iter().map(|r| r.len() * cell_sz + 24).sum();
+            let _ = self.materialized_bytes.fetch_update(
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |cur| Some(cur.saturating_sub(m_bytes)),
+            );
         }
-        let meta_bytes = self.snapshots.len() * std::mem::size_of::<Snapshot>()
-            + self
-                .snapshots
-                .iter()
-                .map(|s| {
-                    s.rows.len() * (std::mem::size_of::<Arc<[Cell]>>() + 8)
-                        + s.materialized
-                            .get()
-                            .map_or(0, |m| m.iter().map(|r| r.len() * cell_sz + 24).sum())
-                })
-                .sum::<usize>();
-        unique_bytes.saturating_add(meta_bytes)
+        // Drop each Arc one by one so that even rows repeated multiple times
+        // within the same snapshot accurately trigger `strong_count == 1` on
+        // the final reference.
+        for arc in snap.rows {
+            let sz = Self::row_alloc_bytes(arc.len());
+            if Arc::strong_count(&arc) == 1 {
+                self.unique_row_bytes = self.unique_row_bytes.saturating_sub(sz);
+            }
+            drop(arc);
+        }
+        self.evictions_since_prune = self.evictions_since_prune.saturating_add(1);
+        true
+    }
+
+    /// Approximate bytes held by unique live rows + snapshot metadata (O(1)).
+    pub fn memory_bytes(&self) -> usize {
+        self.unique_row_bytes
+            .saturating_add(self.meta_bytes)
+            .saturating_add(self.materialized_bytes.load(Ordering::Relaxed))
     }
 
     fn prune_pool(&mut self) {
@@ -140,23 +177,27 @@ impl TimeWarp {
             bucket.retain(|w| w.strong_count() > 0);
             !bucket.is_empty()
         });
+        self.evictions_since_prune = 0;
     }
 
     fn enforce_limits(&mut self) {
+        let mut evicted = false;
         while self.snapshots.len() > self.max_snapshots {
-            self.snapshots.pop_front();
-        }
-        if self.snapshots.len() <= 1 {
-            return;
-        }
-        // Evict oldest snapshots until we are within the memory budget
-        // (always keep at least the latest snapshot).
-        if self.memory_bytes() > self.max_memory_bytes {
-            while self.snapshots.len() > 1 && self.memory_bytes() > self.max_memory_bytes {
-                self.snapshots.pop_front();
+            if !self.pop_front_snapshot() {
+                break;
             }
-            self.prune_pool();
-        } else if self.row_pool.len() > 4096 {
+            evicted = true;
+        }
+        if self.snapshots.len() > 1 && self.memory_bytes() > self.max_memory_bytes {
+            while self.snapshots.len() > 1 && self.memory_bytes() > self.max_memory_bytes {
+                if !self.pop_front_snapshot() {
+                    break;
+                }
+                evicted = true;
+            }
+        }
+        // Prune dead Weak pointers periodically rather than every capture tick.
+        if (evicted && self.evictions_since_prune >= 32) || self.row_pool.len() > 4096 {
             self.prune_pool();
         }
     }
@@ -166,14 +207,18 @@ impl TimeWarp {
             return;
         }
         let now = Instant::now();
-        if !self.snapshots.is_empty() && now.duration_since(self.last_capture) < self.min_interval {
-            return;
+        if !self.snapshots.is_empty() {
+            if let Some(last) = self.last_capture {
+                if now.duration_since(last) < self.min_interval {
+                    return;
+                }
+            }
         }
         self.capture_inner(grid, cursor_row, cursor_col, now);
     }
 
     fn capture_inner(&mut self, grid: &[Vec<Cell>], cursor_row: usize, cursor_col: usize, now: Instant) {
-        self.last_capture = now;
+        self.last_capture = Some(now);
         let row_hashes: Vec<u64> = grid.iter().map(|r| hash_row(r)).collect();
 
         // Skip capturing an identical frame (zero extra memory when screen is idle).
@@ -193,6 +238,8 @@ impl TimeWarp {
             rows.push(self.intern_row(row, h));
         }
 
+        let meta = Self::snapshot_meta_bytes(rows.len());
+        self.meta_bytes = self.meta_bytes.saturating_add(meta);
         self.snapshots.push_back(Snapshot {
             rows,
             row_hashes,
@@ -211,7 +258,11 @@ impl TimeWarp {
         let idx = self.snapshots.len() - 1 - steps_back;
         let snap = &self.snapshots[idx];
         let grid = snap.materialized.get_or_init(|| {
-            snap.rows.iter().map(|r| r.to_vec()).collect()
+            let cell_sz = std::mem::size_of::<Cell>();
+            let m: Vec<Vec<Cell>> = snap.rows.iter().map(|r| r.to_vec()).collect();
+            let m_bytes: usize = m.iter().map(|r| r.len() * cell_sz + 24).sum();
+            self.materialized_bytes.fetch_add(m_bytes, Ordering::Relaxed);
+            m
         });
         Some((grid.as_slice(), snap.cursor_row, snap.cursor_col, snap.timestamp.elapsed()))
     }
@@ -337,5 +388,28 @@ mod tests {
         // Most recent frame is still readable via legacy get().
         let (latest, _, _, _) = tw.get(0).unwrap();
         assert_eq!(latest.len(), 24);
+    }
+
+    #[test]
+    fn new_initializes_last_capture_to_none_and_incremental_memory_matches_pool() {
+        let mut tw = TimeWarp::new(3);
+        assert!(tw.last_capture.is_none());
+        tw.min_interval = Duration::ZERO;
+        for c in ['a', 'b', 'c', 'd', 'e'] {
+            let g = make_grid(4, 10, c);
+            tw.capture(&g, 0, 0);
+        }
+        assert_eq!(tw.snapshot_count(), 3);
+        // Recompute ground truth from pool + snapshots and compare.
+        let cell_sz = std::mem::size_of::<Cell>();
+        let mut expected_unique = 0usize;
+        for bucket in tw.row_pool.values() {
+            for w in bucket {
+                if let Some(arc) = w.upgrade() {
+                    expected_unique += arc.len() * cell_sz + 32;
+                }
+            }
+        }
+        assert_eq!(tw.unique_row_bytes, expected_unique);
     }
 }

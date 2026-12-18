@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::tools::bg_cmd::{run_spec_cancel, BgTask, CmdSpec};
@@ -64,18 +65,20 @@ struct HudSample {
     cpu_usage: f32,
     cached: HudData,
     static_inited: bool,
+    sample_count: u64,
     cpu_hist: VecDeque<f32>,
     mem_hist: VecDeque<f32>,
 }
 
 pub struct Hud {
-    last_update: Instant,
+    last_update: Option<Instant>,
     update_interval: Duration,
     mem_used_mb: u64,
     mem_total_mb: u64,
     cpu_usage: f32,
     cached: HudData,
     static_inited: bool,
+    sample_count: u64,
     cpu_hist: VecDeque<f32>,
     mem_hist: VecDeque<f32>,
     cwd: Option<PathBuf>,
@@ -96,13 +99,14 @@ impl Default for Hud {
 impl Hud {
     pub fn new() -> Self {
         Self {
-            last_update: Instant::now() - Duration::from_secs(10),
+            last_update: None,
             update_interval: Duration::from_secs(2),
             mem_used_mb: 0,
             mem_total_mb: 0,
             cpu_usage: -1.0,
             cached: HudData::default(),
             static_inited: false,
+            sample_count: 0,
             cpu_hist: VecDeque::with_capacity(HIST_LEN),
             mem_hist: VecDeque::with_capacity(HIST_LEN),
             cwd: None,
@@ -114,13 +118,14 @@ impl Hud {
     /// (headless screenshots). Never refreshes from the OS.
     pub fn with_data(data: HudData, cpu_hist: &[f32], mem_hist: &[f32]) -> Self {
         Self {
-            last_update: Instant::now(),
+            last_update: Some(Instant::now()),
             update_interval: Duration::from_secs(u64::MAX / 4),
             mem_used_mb: 0,
             mem_total_mb: 0,
             cpu_usage: data.cpu_pct,
             cached: data,
             static_inited: true,
+            sample_count: 1,
             cpu_hist: cpu_hist.iter().copied().collect(),
             mem_hist: mem_hist.iter().copied().collect(),
             cwd: None,
@@ -138,8 +143,14 @@ impl Hud {
         self.worker.is_loading()
     }
 
+    /// Cancel any in-flight background HUD sampling.
+    pub fn cancel(&mut self) {
+        self.worker.cancel();
+    }
+
     pub fn needs_update(&self) -> bool {
-        self.last_update.elapsed() >= self.update_interval
+        self.last_update
+            .is_none_or(|t| t.elapsed() >= self.update_interval)
     }
 
     /// Start a background refresh (no-op while one is running). Results are
@@ -149,13 +160,14 @@ impl Hud {
         if self.worker.is_loading() {
             return;
         }
-        self.last_update = Instant::now();
+        self.last_update = Some(Instant::now());
         let mut snap = HudSample {
             mem_used_mb: self.mem_used_mb,
             mem_total_mb: self.mem_total_mb,
             cpu_usage: self.cpu_usage,
             cached: self.cached.clone(),
             static_inited: self.static_inited,
+            sample_count: self.sample_count,
             cpu_hist: self.cpu_hist.clone(),
             mem_hist: self.mem_hist.clone(),
         };
@@ -176,6 +188,7 @@ impl Hud {
         self.cpu_usage = done.cpu_usage;
         self.cached = done.cached;
         self.static_inited = done.static_inited;
+        self.sample_count = done.sample_count;
         self.cpu_hist = done.cpu_hist;
         self.mem_hist = done.mem_hist;
         true
@@ -188,13 +201,14 @@ impl Hud {
 
     /// Synchronous collection; runs on the sampler thread or in tests.
     pub(crate) fn update_sync(&mut self) {
-        self.last_update = Instant::now();
+        self.last_update = Some(Instant::now());
         let mut snap = HudSample {
             mem_used_mb: self.mem_used_mb,
             mem_total_mb: self.mem_total_mb,
             cpu_usage: self.cpu_usage,
             cached: self.cached.clone(),
             static_inited: self.static_inited,
+            sample_count: self.sample_count,
             cpu_hist: self.cpu_hist.clone(),
             mem_hist: self.mem_hist.clone(),
         };
@@ -204,6 +218,7 @@ impl Hud {
         self.cpu_usage = snap.cpu_usage;
         self.cached = snap.cached;
         self.static_inited = snap.static_inited;
+        self.sample_count = snap.sample_count;
         self.cpu_hist = snap.cpu_hist;
         self.mem_hist = snap.mem_hist;
     }
@@ -275,10 +290,14 @@ fn sample_sync(snap: &mut HudSample, cwd: Option<&Path>, cancel: Option<&AtomicB
         .unwrap_or_else(|| "?".into());
     snap.cached.cwd_short = shorten_cwd(&cwd_str);
 
-    let (disk_label, disk_pct) = get_disk_usage(cancel);
-    snap.cached.disk_label = disk_label;
-    snap.cached.disk_pct = disk_pct;
+    // Throttle slow disk probes to every ~30s (every 15 samples) after first fetch.
+    if snap.sample_count.is_multiple_of(15) || snap.cached.disk_label.is_empty() {
+        let (disk_label, disk_pct) = get_disk_usage(cancel);
+        snap.cached.disk_label = disk_label;
+        snap.cached.disk_pct = disk_pct;
+    }
     snap.cached.load_avg = get_load_avg(cancel);
+    snap.sample_count = snap.sample_count.saturating_add(1);
 }
 
 fn shorten_cwd(cwd: &str) -> String {
@@ -315,11 +334,43 @@ fn run_hud_cmd(program: &str, args: &[&str], cwd: Option<&Path>, cancel: Option<
 }
 
 #[cfg(target_os = "macos")]
+fn cached_mem_total_mb(cancel: Option<&AtomicBool>) -> u64 {
+    static MEM_TOTAL_MB: OnceLock<u64> = OnceLock::new();
+    if let Some(&mb) = MEM_TOTAL_MB.get() {
+        return mb;
+    }
+    // Query static hw.memsize directly via libc::sysctlbyname (zero subprocesses),
+    // falling back to `sysctl -n hw.memsize` once if needed.
+    let mut bytes: u64 = 0;
+    let mut size = std::mem::size_of::<u64>();
+    let name = b"hw.memsize\0";
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr() as *const libc::c_char,
+            (&mut bytes as *mut u64).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let mb = if rc == 0 && bytes > 0 {
+        bytes / (1024 * 1024)
+    } else if let Some(s) = run_hud_cmd("sysctl", &["-n", "hw.memsize"], None, cancel) {
+        s.trim().parse::<u64>().unwrap_or(0) / (1024 * 1024)
+    } else {
+        0
+    };
+    if mb > 0 {
+        let _ = MEM_TOTAL_MB.set(mb);
+    }
+    mb
+}
+
+#[cfg(target_os = "macos")]
 fn update_memory(snap: &mut HudSample, cancel: Option<&AtomicBool>) {
-    if let Some(s) = run_hud_cmd("sysctl", &["-n", "hw.memsize"], None, cancel) {
-        if let Ok(bytes) = s.trim().parse::<u64>() {
-            snap.mem_total_mb = bytes / (1024 * 1024);
-        }
+    let total_mb = cached_mem_total_mb(cancel);
+    if total_mb > 0 {
+        snap.mem_total_mb = total_mb;
     }
     if let Some(s) = run_hud_cmd("vm_stat", &[], None, cancel) {
         let page_size: u64 = s
@@ -401,29 +452,57 @@ pub fn get_uptime_str() -> String {
     get_uptime_str_cancel(None)
 }
 
+#[cfg(target_os = "macos")]
+fn cached_boottime_secs(cancel: Option<&AtomicBool>) -> Option<u64> {
+    static BOOT_SECS: OnceLock<u64> = OnceLock::new();
+    if let Some(&b) = BOOT_SECS.get() {
+        return Some(b);
+    }
+    let mut tv: libc::timeval = unsafe { std::mem::zeroed() };
+    let mut size = std::mem::size_of::<libc::timeval>();
+    let name = b"kern.boottime\0";
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr() as *const libc::c_char,
+            (&mut tv as *mut libc::timeval).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let boot = if rc == 0 && tv.tv_sec > 0 {
+        Some(tv.tv_sec as u64)
+    } else if let Some(s) = run_hud_cmd("sysctl", &["-n", "kern.boottime"], None, cancel) {
+        s.find("sec = ")
+            .and_then(|sec_start| {
+                let rest = &s[sec_start + 6..];
+                rest.find(',').and_then(|end| rest[..end].trim().parse::<u64>().ok())
+            })
+    } else {
+        None
+    };
+    if let Some(b) = boot {
+        let _ = BOOT_SECS.set(b);
+    }
+    boot
+}
+
 pub(crate) fn get_uptime_str_cancel(cancel: Option<&AtomicBool>) -> String {
     #[cfg(target_os = "macos")]
     {
-        if let Some(s) = run_hud_cmd("sysctl", &["-n", "kern.boottime"], None, cancel) {
-            if let Some(sec_start) = s.find("sec = ") {
-                let rest = &s[sec_start + 6..];
-                if let Some(end) = rest.find(',') {
-                    if let Ok(boot) = rest[..end].trim().parse::<u64>() {
-                        let now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs();
-                        let up = now.saturating_sub(boot);
-                        let days = up / 86400;
-                        let hours = (up % 86400) / 3600;
-                        if days > 0 {
-                            return format!("{days}d {hours}h");
-                        } else {
-                            let mins = (up % 3600) / 60;
-                            return format!("{hours}h {mins}m");
-                        }
-                    }
-                }
+        if let Some(boot) = cached_boottime_secs(cancel) {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let up = now.saturating_sub(boot);
+            let days = up / 86400;
+            let hours = (up % 86400) / 3600;
+            if days > 0 {
+                return format!("{days}d {hours}h");
+            } else {
+                let mins = (up % 3600) / 60;
+                return format!("{hours}h {mins}m");
             }
         }
     }
@@ -500,16 +579,15 @@ fn get_disk_usage(cancel: Option<&AtomicBool>) -> (String, f32) {
 fn get_load_avg(cancel: Option<&AtomicBool>) -> String {
     #[cfg(target_os = "macos")]
     {
-        if let Some(s) = run_hud_cmd("sysctl", &["-n", "vm.loadavg"], None, cancel) {
-            let nums: Vec<&str> = s
-                .trim()
-                .trim_matches(|c| c == '{' || c == '}')
-                .split_whitespace()
-                .take(3)
+        let _ = cancel;
+        let mut loads = [0.0f64; 3];
+        let n = unsafe { libc::getloadavg(loads.as_mut_ptr(), 3) };
+        if n > 0 {
+            let parts: Vec<String> = loads[..n as usize]
+                .iter()
+                .map(|v| format!("{v:.2}"))
                 .collect();
-            if !nums.is_empty() {
-                return nums.join(" ");
-            }
+            return parts.join(" ");
         }
     }
     #[cfg(target_os = "linux")]
@@ -532,9 +610,22 @@ fn get_load_avg(cancel: Option<&AtomicBool>) -> String {
 fn chrono_hms() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    let h = (secs / 3600) % 24;
-    let m = (secs / 60) % 60;
-    let s = secs % 60;
+    format_local_hms(secs)
+}
+
+fn format_local_hms(epoch_secs: u64) -> String {
+    #[cfg(unix)]
+    {
+        let t = epoch_secs as libc::time_t;
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        let ptr = unsafe { libc::localtime_r(&t, &mut tm) };
+        if !ptr.is_null() {
+            return format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec);
+        }
+    }
+    let h = (epoch_secs / 3600) % 24;
+    let m = (epoch_secs / 60) % 60;
+    let s = epoch_secs % 60;
     format!("{h:02}:{m:02}:{s:02}")
 }
 
@@ -695,5 +786,16 @@ mod qa_tests {
         hud.set_cwd(Some(PathBuf::from("/tmp")));
         hud.update_sync();
         assert_eq!(hud.data().cwd_short, "/tmp");
+    }
+
+    #[test]
+    fn new_initializes_last_update_to_none_and_needs_update() {
+        let hud = Hud::new();
+        assert!(hud.last_update.is_none());
+        assert!(hud.needs_update());
+        let hms = format_local_hms(1_700_000_000);
+        assert_eq!(hms.len(), 8);
+        assert_eq!(&hms[2..3], ":");
+        assert_eq!(&hms[5..6], ":");
     }
 }

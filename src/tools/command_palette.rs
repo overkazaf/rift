@@ -723,7 +723,11 @@ impl CommandPalette {
 
     fn plain_hits(&self, q: &str, now: u64) -> Vec<Hit> {
         let mk = |it: &PaletteItem, matches: Vec<usize>, section: Section| Hit {
-            id: Some(it.id.clone()).filter(|_| !matches!(it.action, PaletteAction::Template(_))),
+            id: Some(it.id.clone()).filter(|id| {
+                !matches!(it.action, PaletteAction::Template(_))
+                    && !id.starts_with("tab-dyn:")
+                    && !id.starts_with("upgrade-dyn:")
+            }),
             name: it.name.clone(),
             category: it.category,
             shortcut: it.shortcut.clone(),
@@ -735,7 +739,11 @@ impl CommandPalette {
         if q.is_empty() {
             let mut recent: Vec<(f32, &PaletteItem)> = self
                 .all_items()
-                .filter(|it| !matches!(it.action, PaletteAction::Template(_)))
+                .filter(|it| {
+                    !matches!(it.action, PaletteAction::Template(_))
+                        && !it.id.starts_with("tab-dyn:")
+                        && !it.id.starts_with("upgrade-dyn:")
+                })
                 .map(|it| (self.history.frecency(&it.id, now), it))
                 .filter(|(f, _)| *f >= RECENT_MIN_FRECENCY)
                 .collect();
@@ -1043,7 +1051,11 @@ impl CommandPalette {
         if let Some((kind, _)) = &self.param {
             if matches!(kind, ParamKind::Theme | ParamKind::Ssh | ParamKind::Model) {
                 if let Some(h) = self.results.get(self.selected) {
-                    let q = format!("{} {}", kind.keyword(), h.name);
+                    let target = match (kind, &h.action) {
+                        (ParamKind::Ssh, PaletteAction::Ssh(host)) => host.as_str(),
+                        _ => h.name.as_str(),
+                    };
+                    let q = format!("{} {}", kind.keyword(), target);
                     self.set_query(&q);
                 }
             }
@@ -1406,7 +1418,7 @@ impl CommandPalette {
             ("Esc", "close"),
         ];
         cx.hint_row(px + sp.lg, foot_top + 1, pw.saturating_sub(3 * sp.lg + count_w), footer_h.saturating_sub(1), &hints);
-        cx.text_right(px + pw - sp.lg, cx.text_y(foot_top, footer_h), &count, tk.text_muted);
+        cx.text_right((px + pw).saturating_sub(sp.lg), cx.text_y(foot_top, footer_h), &count, tk.text_muted);
         Some(caret)
     }
 }
@@ -2396,6 +2408,36 @@ mod tests {
         let nt = p.items.iter().find(|it| it.name == "New Tab").unwrap();
         assert_eq!(nt.shortcut.as_deref(), Some("Ctrl+Shift+9"));
         assert!(!supported_agents_hint().is_empty());
+    }
+
+    #[test]
+    fn narrow_render_does_not_underflow_and_tab_dyn_skips_frecency_and_ssh_complete_keeps_host() {
+        let mut p = pal();
+        open(&mut p);
+        // Tab-dynamic items must not record into frecency.
+        p.set_query("Tab 1");
+        let act = p.handle_key(PaletteKey::Enter);
+        assert!(matches!(act, Some(PaletteAction::SwitchTab(0))));
+        assert!(
+            !p.history.serialize().contains("tab-dyn:"),
+            "tab-dyn entries must not leak into frecency: {}",
+            p.history.serialize()
+        );
+
+        // SSH Tab completion on adhoc unknown host must keep raw host, not "Connect to ...".
+        open(&mut p);
+        p.set_query("ssh alice@unknown-host");
+        p.handle_key(PaletteKey::Tab);
+        assert_eq!(p.query, "ssh alice@unknown-host");
+
+        // Narrow window render must not underflow `px + pw - sp.lg`.
+        let font_path = crate::config::find_font_path();
+        if std::path::Path::new(&font_path).exists() {
+            let mut font = FontManager::new(&font_path, 14.0);
+            let theme = crate::config::Config::theme_by_name("tokyo-night").unwrap();
+            let mut buf = vec![0u32; 20 * 100];
+            p.render(&mut buf, 20, 100, &mut font, &theme);
+        }
     }
 
     /// Visual QA: `cargo test --bin rift palette_snapshot -- --ignored` writes PPMs to $RIFT_SNAP_DIR.

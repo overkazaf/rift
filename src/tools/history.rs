@@ -11,12 +11,17 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use unicode_width::UnicodeWidthStr;
+
 use crate::config::{Rgb, Theme};
 use crate::renderer::font::FontManager;
+use crate::tools::bg_cmd::BgTask;
 
 /// Cap on how many raw (post-aggregation-input) history lines we keep —
 /// keeps very large history files cheap to re-filter on every keystroke.
 const MAX_PARSED_LINES: usize = 20_000;
+
+type HistoryLoadResult = Result<(Vec<HistoryEntry>, Vec<(u64, u64)>), String>;
 
 pub struct HistorySearch {
     pub visible: bool,
@@ -25,6 +30,11 @@ pub struct HistorySearch {
     /// Indices into `entries`, ordered best-match-first by `recompute_filter`.
     pub filtered: Vec<usize>,
     pub selected: usize,
+    /// Parallel `(effective_ts_anchor, file_seq)` keys matching `entries` so
+    /// undated recent commands never sort below older dated entries.
+    sort_keys: Vec<(u64, u64)>,
+    error: Option<String>,
+    task: BgTask<HistoryLoadResult>,
 }
 
 #[derive(Clone)]
@@ -72,22 +82,67 @@ impl HistorySearch {
             entries: Vec::new(),
             filtered: Vec::new(),
             selected: 0,
+            sort_keys: Vec::new(),
+            error: None,
+            task: BgTask::new(),
         }
     }
 
-    /// Open/close the panel. Reloads history from disk each time it opens,
-    /// so newly-run commands show up without restarting rift.
+    pub fn is_loading(&self) -> bool {
+        self.task.is_loading()
+    }
+
+    /// Cancel any in-flight background history load.
+    pub fn cancel(&mut self) {
+        self.task.cancel();
+    }
+
+    /// Open/close the panel. Reloads history off the UI thread each time it
+    /// opens so newly-run commands show up without blocking or restarting rift.
     pub fn toggle(&mut self) {
         self.visible = !self.visible;
         if self.visible {
             self.query.clear();
             self.selected = 0;
-            self.load_history();
-            self.recompute_filter();
+            self.load_history_async();
+        } else {
+            self.task.cancel();
         }
     }
 
+    /// Kick off an asynchronous history load. Call [`poll_async`] to adopt results.
+    pub fn load_history_async(&mut self) {
+        self.error = None;
+        self.task.spawn("history-load", true, |_cancel| {
+            let parsed = load_shell_history_entries()?;
+            Ok(aggregate_history_entries(parsed))
+        });
+    }
+
+    /// Adopt completed background history results. Returns `true` when state changed.
+    pub fn poll_async(&mut self) -> bool {
+        let Some(result) = self.task.poll() else {
+            return false;
+        };
+        match result {
+            Ok((entries, sort_keys)) => {
+                self.entries = entries;
+                self.sort_keys = sort_keys;
+                self.error = None;
+                self.recompute_filter();
+            }
+            Err(err) => {
+                self.entries.clear();
+                self.filtered.clear();
+                self.sort_keys.clear();
+                self.error = Some(err);
+            }
+        }
+        true
+    }
+
     pub fn handle_key(&mut self, key: HistoryKey) -> Option<HistoryAction> {
+        let _ = self.poll_async();
         match key {
             HistoryKey::Char(c) => {
                 self.query.push(c);
@@ -112,15 +167,18 @@ impl HistorySearch {
             HistoryKey::Enter => {
                 let cmd = self.selected_command()?;
                 self.visible = false;
+                self.task.cancel();
                 Some(HistoryAction::Execute(cmd))
             }
             HistoryKey::Tab => {
                 let cmd = self.selected_command()?;
                 self.visible = false;
+                self.task.cancel();
                 Some(HistoryAction::Insert(cmd))
             }
             HistoryKey::Escape => {
                 self.visible = false;
+                self.task.cancel();
                 None
             }
         }
@@ -131,71 +189,23 @@ impl HistorySearch {
         self.entries.get(idx).map(|e| e.command.clone())
     }
 
-    /// Read `~/.zsh_history`, `~/.bash_history`, or `~/.local/share/fish/fish_history`
-    /// (whichever matches `$HISTFILE`/`$SHELL`, falling back to the others if
-    /// missing), aggregating repeated commands into a single entry with a running
-    /// `frequency`.
+    /// Synchronous history load (used in tests or direct callers; UI open uses
+    /// [`load_history_async`]).
     pub fn load_history(&mut self) {
         self.entries.clear();
-
-        let Some((path, kind)) = detect_shell_history_path() else {
-            log::warn!("Smart History: no shell history file found (~/.zsh_history, ~/.bash_history, or fish_history)");
-            return;
-        };
-        let raw = match std::fs::read(&path) {
-            Ok(b) => b,
+        self.sort_keys.clear();
+        self.error = None;
+        match load_shell_history_entries() {
+            Ok(parsed) => {
+                let (entries, sort_keys) = aggregate_history_entries(parsed);
+                self.entries = entries;
+                self.sort_keys = sort_keys;
+            }
             Err(e) => {
-                log::warn!("Smart History: failed to read {}: {e}", path.display());
-                return;
-            }
-        };
-
-        let mut parsed = match kind {
-            ShellKind::Zsh => parse_zsh_history_bytes(&raw),
-            ShellKind::Bash => parse_bash_history(&String::from_utf8_lossy(&raw)),
-            ShellKind::Fish => parse_fish_history(&String::from_utf8_lossy(&raw)),
-        };
-
-        // Keep only the most recent N logical lines (oldest-first order, so
-        // drop from the front) to bound memory/CPU on huge history files.
-        if parsed.len() > MAX_PARSED_LINES {
-            let drop_n = parsed.len() - MAX_PARSED_LINES;
-            parsed.drain(0..drop_n);
-        }
-
-        let mut index_of: HashMap<String, usize> = HashMap::new();
-        let mut seq: u64 = 0;
-        for (cmd, ts) in parsed {
-            let cmd = cmd.trim();
-            if cmd.is_empty() {
-                continue;
-            }
-            seq += 1;
-            let effective_ts = ts.unwrap_or(seq);
-
-            if let Some(&idx) = index_of.get(cmd) {
-                let entry = &mut self.entries[idx];
-                entry.frequency += 1;
-                if effective_ts >= entry.timestamp {
-                    entry.timestamp = effective_ts;
-                }
-            } else {
-                index_of.insert(cmd.to_string(), self.entries.len());
-                self.entries.push(HistoryEntry {
-                    command: cmd.to_string(),
-                    timestamp: effective_ts,
-                    frequency: 1,
-                    directory: String::new(),
-                    exit_code: None,
-                });
+                log::warn!("Smart History: {e}");
+                self.error = Some(e);
             }
         }
-
-        log::info!(
-            "Smart History: loaded {} unique commands from {}",
-            self.entries.len(),
-            path.display()
-        );
     }
 
     /// Re-rank `filtered` from `entries` against the current query.
@@ -205,22 +215,33 @@ impl HistorySearch {
     fn recompute_filter(&mut self) {
         let query_lower = self.query.to_lowercase();
 
-        let mut scored: Vec<(usize, i64)> = if query_lower.is_empty() {
-            self.entries
+        if query_lower.is_empty() {
+            let mut scored: Vec<(usize, (u64, u64))> = self
+                .entries
                 .iter()
                 .enumerate()
-                .map(|(i, e)| (i, e.timestamp as i64))
-                .collect()
+                .map(|(i, e)| {
+                    let key = self.sort_keys.get(i).copied().unwrap_or((e.timestamp, i as u64));
+                    (i, key)
+                })
+                .collect();
+            scored.sort_by(|a, b| b.1.cmp(&a.1));
+            self.filtered = scored.into_iter().map(|(i, _)| i).collect();
         } else {
-            self.entries
+            let mut scored: Vec<(usize, i64, (u64, u64))> = self
+                .entries
                 .iter()
                 .enumerate()
-                .filter_map(|(i, e)| score_entry(e, &query_lower).map(|s| (i, s)))
-                .collect()
-        };
-
-        scored.sort_by(|a, b| b.1.cmp(&a.1));
-        self.filtered = scored.into_iter().map(|(i, _)| i).collect();
+                .filter_map(|(i, e)| {
+                    score_entry(e, &query_lower).map(|s| {
+                        let key = self.sort_keys.get(i).copied().unwrap_or((e.timestamp, i as u64));
+                        (i, s, key)
+                    })
+                })
+                .collect();
+            scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+            self.filtered = scored.into_iter().map(|(i, _, _)| i).collect();
+        }
         self.selected = 0;
     }
 
@@ -248,10 +269,14 @@ impl HistorySearch {
         let sheet = cx.bottom_sheet(sheet_h + tk.sp.sm);
         let rect = Rect::new(sheet.x + tk.sp.sm, sheet.y, sheet.w.saturating_sub(2 * tk.sp.sm), sheet_h);
 
-        let count = format!("{}/{} results", self.filtered.len(), self.entries.len());
+        let (count, badge_tone) = if self.is_loading() {
+            ("loading".to_string(), Tone::Accent)
+        } else {
+            (format!("{}/{} results", self.filtered.len(), self.entries.len()), Tone::Neutral)
+        };
         let spec = PanelSpec::new("History")
             .sub("smart search")
-            .badge(&count, Tone::Neutral)
+            .badge(&count, badge_tone)
             .hints(&[("Enter", "run"), ("Tab", "insert"), ("Up/Down", "navigate"), ("Esc", "close")]);
         let body = cx.panel(rect, &spec);
 
@@ -260,7 +285,13 @@ impl HistorySearch {
         let rows_area = Rect::new(body.x, body.y + tk.input_h + tk.sp.sm, body.w, body.h.saturating_sub(tk.input_h + tk.sp.sm));
 
         if self.entries.is_empty() {
-            cx.empty_state(rows_area, "No shell history found", "Looked in zsh, bash, and fish history files");
+            if self.is_loading() {
+                cx.empty_state(rows_area, "Loading shell history...", "Reading history file in background");
+            } else if let Some(ref err) = self.error {
+                cx.empty_state(rows_area, "No shell history found", err);
+            } else {
+                cx.empty_state(rows_area, "No shell history found", "Looked in zsh, bash, and fish history files");
+            }
             return;
         }
         if self.filtered.is_empty() {
@@ -379,9 +410,9 @@ fn render_matched_line(
 
             let mut px = x;
             cx.line(px, y, &before, base_color);
-            px += before.chars().count() * cw;
+            px += before.width() * cw;
             cx.line(px, y, &matched, match_color);
-            px += matched.chars().count() * cw;
+            px += matched.width() * cw;
             cx.line(px, y, &after, base_color);
         }
         None => cx.line(x, y, text, base_color),
@@ -414,6 +445,76 @@ fn format_time_ago(timestamp: u64) -> String {
         604_800..=2_591_999 => format!("{}w ago", diff / 604_800),
         _ => format!("{}mo ago", diff / 2_592_000),
     }
+}
+
+/// Shared multi-shell history loader (used by both `HistorySearch` and `Heatmap`).
+/// Supports `$HISTFILE`, `~/.zsh_history` (with metafication decoding),
+/// `~/.bash_history` (with `#<epoch>`), and `fish_history` (`when: <epoch>`).
+pub(crate) fn load_shell_history_entries() -> Result<Vec<(String, Option<u64>)>, String> {
+    let Some((path, kind)) = detect_shell_history_path() else {
+        return Err("No shell history file found (~/.zsh_history, ~/.bash_history, or fish_history)".into());
+    };
+    let raw = std::fs::read(&path)
+        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    let parsed = match kind {
+        ShellKind::Zsh => parse_zsh_history_bytes(&raw),
+        ShellKind::Bash => parse_bash_history(&String::from_utf8_lossy(&raw)),
+        ShellKind::Fish => parse_fish_history(&String::from_utf8_lossy(&raw)),
+    };
+    Ok(parsed)
+}
+
+fn aggregate_history_entries(mut parsed: Vec<(String, Option<u64>)>) -> (Vec<HistoryEntry>, Vec<(u64, u64)>) {
+    // Keep only the most recent N logical lines (oldest-first order, so
+    // drop from the front) to bound memory/CPU on huge history files.
+    if parsed.len() > MAX_PARSED_LINES {
+        let drop_n = parsed.len() - MAX_PARSED_LINES;
+        parsed.drain(0..drop_n);
+    }
+
+    let mut entries: Vec<HistoryEntry> = Vec::new();
+    let mut sort_keys: Vec<(u64, u64)> = Vec::new();
+    let mut index_of: HashMap<String, usize> = HashMap::new();
+    let mut seq: u64 = 0;
+    // Anchor undated entries to the last seen Unix timestamp (breaking ties by
+    // monotonic `seq`) so recent undated commands never sort below older dated ones.
+    let mut last_ts: u64 = 0;
+
+    for (cmd, ts) in parsed {
+        let cmd = cmd.trim();
+        if cmd.is_empty() {
+            continue;
+        }
+        seq += 1;
+        if let Some(t) = ts {
+            last_ts = last_ts.max(t);
+        }
+        let sort_key = (ts.unwrap_or(last_ts), seq);
+        let display_ts = ts.unwrap_or(0);
+
+        if let Some(&idx) = index_of.get(cmd) {
+            let entry = &mut entries[idx];
+            entry.frequency += 1;
+            if sort_key >= sort_keys[idx] {
+                sort_keys[idx] = sort_key;
+                if display_ts > 0 {
+                    entry.timestamp = display_ts;
+                }
+            }
+        } else {
+            index_of.insert(cmd.to_string(), entries.len());
+            entries.push(HistoryEntry {
+                command: cmd.to_string(),
+                timestamp: display_ts,
+                frequency: 1,
+                directory: String::new(),
+                exit_code: None,
+            });
+            sort_keys.push(sort_key);
+        }
+    }
+
+    (entries, sort_keys)
 }
 
 /// Find the user's shell history file, preferring the shell named by
@@ -666,5 +767,22 @@ mod tests {
                 ("printf 'a\\b'".into(), Some(1700000200)),
             ]
         );
+    }
+
+    #[test]
+    fn mixed_dated_and_undated_entries_keep_recent_undated_on_top() {
+        let parsed = vec![
+            ("git status".into(), Some(1_700_000_000)),
+            ("cargo test".into(), None),
+        ];
+        let (entries, sort_keys) = aggregate_history_entries(parsed);
+        let mut hs = HistorySearch::new();
+        hs.entries = entries;
+        hs.sort_keys = sort_keys;
+        hs.recompute_filter();
+        assert_eq!(hs.entries[hs.filtered[0]].command, "cargo test");
+        assert_eq!(hs.entries[hs.filtered[1]].command, "git status");
+        // Undated entry must not display a bogus date.
+        assert_eq!(format_time_ago(hs.entries[hs.filtered[0]].timestamp), "-");
     }
 }

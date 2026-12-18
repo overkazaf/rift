@@ -127,27 +127,32 @@ fn join_bounded<T>(handle: std::thread::JoinHandle<T>, limit: Duration) -> Optio
     }
 }
 
-fn drain<R: Read + Send + 'static>(mut reader: R, cap: usize) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
-    std::thread::spawn(move || {
-        let mut out = Vec::new();
-        let mut trunc = false;
-        let mut buf = [0u8; 16 * 1024];
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if out.len() < cap {
-                        let take = n.min(cap - out.len());
-                        out.extend_from_slice(&buf[..take]);
-                        trunc |= take < n;
-                    } else {
-                        trunc = true;
+fn drain<R: Read + Send + 'static>(
+    mut reader: R,
+    cap: usize,
+) -> Result<std::thread::JoinHandle<(Vec<u8>, bool)>, std::io::Error> {
+    std::thread::Builder::new()
+        .name("rift-bg-drain".into())
+        .spawn(move || {
+            let mut out = Vec::new();
+            let mut trunc = false;
+            let mut buf = [0u8; 16 * 1024];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if out.len() < cap {
+                            let take = n.min(cap - out.len());
+                            out.extend_from_slice(&buf[..take]);
+                            trunc |= take < n;
+                        } else {
+                            trunc = true;
+                        }
                     }
                 }
             }
-        }
-        (out, trunc)
-    })
+            (out, trunc)
+        })
 }
 
 /// Execute `spec` synchronously (intended for worker threads) with a hard
@@ -173,9 +178,10 @@ pub fn run_spec_cancel(spec: &CmdSpec, cancel: Option<&AtomicBool>) -> Result<Cm
         .stderr(Stdio::piped());
 
     if let Some(dir) = &spec.cwd {
-        if dir.is_dir() {
-            cmd.current_dir(dir);
+        if !dir.is_dir() {
+            return Err(format!("working directory does not exist: {}", dir.display()));
         }
+        cmd.current_dir(dir);
     }
     for (k, v) in &spec.env {
         cmd.env(k, v);
@@ -189,8 +195,23 @@ pub fn run_spec_cancel(spec: &CmdSpec, cancel: Option<&AtomicBool>) -> Result<Cm
         .spawn()
         .map_err(|e| format!("failed to spawn {}: {e}", spec.program))?;
 
-    let out_h = drain(child.stdout.take().ok_or("missing stdout pipe")?, spec.max_output);
-    let err_h = drain(child.stderr.take().ok_or("missing stderr pipe")?, MAX_STDERR_BYTES);
+    let out_pipe = child.stdout.take().ok_or("missing stdout pipe")?;
+    let err_pipe = child.stderr.take().ok_or("missing stderr pipe")?;
+    let out_h = match drain(out_pipe, spec.max_output) {
+        Ok(h) => h,
+        Err(e) => {
+            crate::platform::spawn::kill_group(&mut child, KILL_GRACE);
+            return Err(format!("failed to spawn stdout drain thread: {e}"));
+        }
+    };
+    let err_h = match drain(err_pipe, MAX_STDERR_BYTES) {
+        Ok(h) => h,
+        Err(e) => {
+            crate::platform::spawn::kill_group(&mut child, KILL_GRACE);
+            let _ = join_bounded(out_h, Duration::from_secs(1));
+            return Err(format!("failed to spawn stderr drain thread: {e}"));
+        }
+    };
 
     let start = Instant::now();
     let status = loop {
@@ -294,16 +315,34 @@ impl<T: Send + 'static> BgTask<T> {
         let flag_bg = flag.clone();
         let (tx, rx) = mpsc::channel();
 
+        struct WakeOnDrop {
+            wake: bool,
+            cancel: Arc<AtomicBool>,
+        }
+        impl Drop for WakeOnDrop {
+            fn drop(&mut self) {
+                if self.wake && !self.cancel.load(Ordering::Relaxed) {
+                    crate::wake::wake();
+                }
+            }
+        }
+
         let spawned = std::thread::Builder::new()
             .name(name.into())
             .spawn(move || {
+                // Declared BEFORE `tx` so even if `work` panics, `tx` drops
+                // first (closing the channel) and then `_wake_guard` wakes the
+                // UI loop so spinners clear promptly.
+                let _wake_guard = WakeOnDrop {
+                    wake,
+                    cancel: flag_bg.clone(),
+                };
+                let tx = tx;
                 let res = work(&flag_bg);
                 if !flag_bg.load(Ordering::Relaxed) {
                     let _ = tx.send((gen, res));
-                    if wake {
-                        crate::wake::wake();
-                    }
                 }
+                drop(tx);
             });
 
         match spawned {
@@ -505,5 +544,14 @@ mod tests {
         assert!(out.success);
         assert!(out.truncated);
         assert_eq!(out.stdout.len(), 128);
+    }
+
+    #[test]
+    fn invalid_cwd_returns_error_instead_of_running_in_process_cwd() {
+        let spec = CmdSpec::new("/bin/sh")
+            .args(["-c", "pwd"])
+            .cwd("/definitely/nonexistent/rift-bg-cmd-dir-99999");
+        let err = run_spec(&spec).expect_err("invalid cwd must return Err");
+        assert!(err.contains("does not exist"), "err={err}");
     }
 }

@@ -392,3 +392,28 @@ fn analysis_is_bounded_and_counts_real_dirs() {
     assert!(t0.elapsed().as_secs() < 3, "{:?}", t0.elapsed());
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn closes_shell_depth_and_wrapper_bypasses() {
+    // MAX_DEPTH exceeded must fail closed (truncated=true and ExecPreview warns).
+    let deep_subshell = "echo ok && (((((((((rm -rf /)))))))))";
+    let flat = flatten_commands(deep_subshell);
+    assert!(flat.truncated, "deeply nested subshells must set truncated=true");
+    assert!(sev(deep_subshell).is_some(), "deeply nested subshell must not fail open");
+
+    let deep_subst = format!("echo {}rm -rf /{}", "$(".repeat(12), ")".repeat(12));
+    assert!(flatten_commands(&deep_subst).truncated);
+
+    // sudo VAR=val env assignments before command
+    assert_eq!(sev("sudo FOO=1 rm -rf /"), Some(C));
+    assert_eq!(sev("sudo -u root FOO=1 BAR=2 rm -rf ~"), Some(C));
+
+    // bash/sh long opts and `-o opt` before `-c`
+    assert_eq!(sev("bash --norc -c 'rm -rf /'"), Some(C));
+    assert_eq!(sev("bash --noprofile --rcfile /dev/null -c 'rm -rf /'"), Some(C));
+    assert_eq!(sev("bash -o pipefail -c 'rm -rf /'"), Some(C));
+
+    // find -exec wrapping sh -c / bash -c
+    assert_eq!(sev("find . -exec sh -c 'rm -rf /' \\;"), Some(C));
+    assert_eq!(sev("find . -exec bash --norc -c 'rm -rf /' \\;"), Some(C));
+}

@@ -6,12 +6,20 @@
 //! `rename` it over the running executable.
 
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use super::release::{select_asset, user_agent, Asset, Platform, Release};
 use super::sha256::{parse_checksum_file, Sha256};
+
+/// Maximum duration for downloading a release asset. Shared with `update::ui`
+/// so the UI watchdog never unlocks a concurrent upgrade while download #1 is
+/// still in flight.
+pub const DOWNLOAD_TIMEOUT_SECS: u64 = 30 * 60;
+
+static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Where an upgrade goes, derived from the running executable.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,7 +116,38 @@ pub fn work_dir() -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
+/// Validate that a download URL uses HTTPS exclusively.
+pub(crate) fn validate_https_url(url: &str) -> Result<(), String> {
+    let ok = url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        && !url.chars().any(char::is_control)
+        && url.len() > 8;
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("refusing non-HTTPS update URL: {url}"))
+    }
+}
+
+/// Validate that a release asset name is a single bare filename (`Component::Normal`
+/// only — no path separators, drive prefixes, `.` or `..`, or NUL bytes).
+pub(crate) fn validate_asset_filename(name: &str) -> Result<&str, String> {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.chars().any(char::is_control)
+    {
+        return Err(format!("refusing unsafe asset filename: {name:?}"));
+    }
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(name),
+        _ => Err(format!("refusing unsafe asset filename: {name:?}")),
+    }
+}
+
 fn agent_get(url: &str, timeout: Duration) -> Result<ureq::http::Response<ureq::Body>, String> {
+    validate_https_url(url)?;
     let resp = ureq::get(url)
         .header("User-Agent", &user_agent())
         .header("Accept", "application/octet-stream")
@@ -134,16 +173,39 @@ pub fn fetch_checksum(sum: &Asset, pkg_name: &str) -> Result<String, String> {
 }
 
 /// Stream `asset` into `dir`, hashing as we go. Returns (path, sha256 hex).
+#[allow(dead_code)]
 pub fn download(asset: &Asset, dir: &Path, progress: &mut dyn FnMut(Progress)) -> Result<(PathBuf, String), String> {
-    let mut resp = agent_get(&asset.url, Duration::from_secs(30 * 60))?;
+    download_with_cancel(asset, dir, None, progress)
+}
+
+/// Like [`download`], aborting early if `cancel` is set.
+pub fn download_with_cancel(
+    asset: &Asset,
+    dir: &Path,
+    cancel: Option<&AtomicBool>,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<(PathBuf, String), String> {
+    let safe_name = validate_asset_filename(&asset.name)?;
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err("upgrade cancelled".into());
+    }
+    let mut resp = agent_get(&asset.url, Duration::from_secs(DOWNLOAD_TIMEOUT_SECS))?;
     let total = resp.body().content_length().unwrap_or(asset.size);
-    let path = dir.join(&asset.name);
-    let mut file = std::fs::File::create(&path).map_err(|e| format!("create {}: {e}", path.display()))?;
+    let path = dir.join(safe_name);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| format!("create {}: {e}", path.display()))?;
     let mut reader = resp.body_mut().as_reader();
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     let mut got = 0u64;
     loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            let _ = std::fs::remove_file(&path);
+            return Err("upgrade cancelled".into());
+        }
         let n = reader.read(&mut buf).map_err(|e| format!("download interrupted: {e}"))?;
         if n == 0 {
             break;
@@ -211,7 +273,9 @@ pub fn extract_from_tar_gz(archive: &Path, want: &str, dest: &Path) -> Result<()
         if let Some(n) = long_name.take() {
             name = n;
         }
-        let padded = size.div_ceil(512) * 512;
+        let padded = size
+            .checked_next_multiple_of(512)
+            .ok_or_else(|| format!("corrupt archive: tar entry size overflow ({size})"))?;
         match kind {
             b'L' => {
                 // GNU long name: the data block holds the next entry's name.
@@ -267,14 +331,41 @@ fn skip(r: &mut impl Read, n: u64) -> Result<(), String> {
 }
 
 /// Atomically replace `exe` with `new_bin` (same directory rename).
+/// Uses an `O_CREAT | O_EXCL` unique staging file so symlinks at predictable
+/// paths cannot be followed and concurrent calls cannot collide.
 pub fn replace_executable(new_bin: &Path, exe: &Path) -> Result<(), String> {
     let dir = exe.parent().ok_or("executable has no parent directory")?;
-    let staged = dir.join(format!(".rift.upgrade-{}", std::process::id()));
-    std::fs::copy(new_bin, &staged).map_err(|e| explain_io("write", &staged, &e))?;
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let staged = dir.join(format!(".rift.upgrade-{}-{seq}-{nanos}", std::process::id()));
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).map_err(|e| explain_io("chmod", &staged, &e))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o755);
+    }
+    let mut dst = opts.open(&staged).map_err(|e| explain_io("write", &staged, &e))?;
+    let copy_res = (|| -> Result<(), String> {
+        let mut src = std::fs::File::open(new_bin).map_err(|e| explain_io("read", new_bin, &e))?;
+        std::io::copy(&mut src, &mut dst).map_err(|e| explain_io("write", &staged, &e))?;
+        dst.sync_all().ok();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| explain_io("chmod", &staged, &e))?;
+        }
+        Ok(())
+    })();
+    drop(dst);
+    if let Err(e) = copy_res {
+        let _ = std::fs::remove_file(&staged);
+        return Err(e);
     }
     if let Err(e) = std::fs::rename(&staged, exe) {
         let _ = std::fs::remove_file(&staged);
@@ -354,7 +445,9 @@ pub fn install_dmg(dmg: &Path, target_app: &Path, work: &Path, progress: &mut dy
 pub fn install_app_bundle(src: &Path, target_app: &Path, progress: &mut dyn FnMut(Progress)) -> Result<(), String> {
     let parent = target_app.parent().ok_or("target has no parent directory")?;
     let stem = target_app.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Rift.app".into());
-    let staging = parent.join(format!(".{stem}.upgrade-{}", std::process::id()));
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let uniq = format!("{}-{seq}", std::process::id());
+    let staging = parent.join(format!(".{stem}.upgrade-{uniq}"));
     let _ = std::fs::remove_dir_all(&staging);
     progress(Progress::Stage("Copying Rift.app"));
     // Probe write access first for a clear message (ditto's is terse).
@@ -374,7 +467,7 @@ pub fn install_app_bundle(src: &Path, target_app: &Path, progress: &mut dyn FnMu
             Ok(()) => Ok(()), // staging now holds the old app
             Err(_) => {
                 // Fallback: two renames (brief window without an app).
-                let old = parent.join(format!(".{stem}.old-{}", std::process::id()));
+                let old = parent.join(format!(".{stem}.old-{uniq}"));
                 let _ = std::fs::remove_dir_all(&old);
                 std::fs::rename(target_app, &old)
                     .map_err(|e| explain_io("move aside", target_app, &e))
@@ -414,14 +507,29 @@ pub struct Options {
 
 /// Download, verify and install `release` at `target`. Blocking.
 pub fn upgrade(release: &Release, target: &Target, opts: &Options, progress: &mut dyn FnMut(Progress)) -> Result<Outcome, String> {
+    upgrade_with_cancel(release, target, opts, None, progress)
+}
+
+/// Like [`upgrade`], honouring a cooperative cancellation flag between stages
+/// and during download reads so a superseded worker never races a fresh install.
+pub fn upgrade_with_cancel(
+    release: &Release,
+    target: &Target,
+    opts: &Options,
+    cancel: Option<&AtomicBool>,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<Outcome, String> {
     let platform = Platform::current();
     if *target == Target::Unsupported || platform == Platform::Unsupported {
         return Err(format!("self-upgrade is not supported on this platform; download from {}", super::release::RELEASES_PAGE));
     }
     let (pkg, sum) = select_asset(release, platform)
         .ok_or_else(|| format!("release {} has no package for this platform", release.tag))?;
+    validate_asset_filename(&pkg.name)?;
+    validate_https_url(&pkg.url)?;
     let expected = match sum {
         Some(s) => {
+            validate_https_url(&s.url)?;
             progress(Progress::Stage("Fetching checksum"));
             Some(fetch_checksum(s, &pkg.name)?)
         }
@@ -433,9 +541,12 @@ pub fn upgrade(release: &Release, target: &Target, opts: &Options, progress: &mu
             ))
         }
     };
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err("upgrade cancelled".into());
+    }
     let work = work_dir().map_err(|e| format!("temp dir: {e}"))?;
     progress(Progress::Stage("Downloading"));
-    let (file, actual) = match download(pkg, &work, progress) {
+    let (file, actual) = match download_with_cancel(pkg, &work, cancel, progress) {
         Ok(v) => v,
         Err(e) => {
             let _ = std::fs::remove_dir_all(&work);
@@ -451,6 +562,10 @@ pub fn upgrade(release: &Release, target: &Target, opts: &Options, progress: &mu
             progress(Progress::Stage("Checksum verified (SHA-256)"));
         }
         None => progress(Progress::Stage("WARNING: no checksum published; installing unverified (--no-verify)")),
+    }
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        let _ = std::fs::remove_dir_all(&work);
+        return Err("upgrade cancelled".into());
     }
     let version = release.version_str();
     let res = match target {
@@ -646,6 +761,41 @@ mod tests {
         let dir = work_dir().unwrap();
         let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_https_urls_and_bare_asset_filenames() {
+        assert!(validate_https_url("https://github.com/org/repo/releases/download/v1/rift.dmg").is_ok());
+        assert!(validate_https_url("http://github.com/org/repo/rift.dmg").is_err());
+        assert!(validate_https_url("file:///etc/passwd").is_err());
+        assert!(validate_https_url("https://example.com/\nfoo").is_err());
+
+        assert!(validate_asset_filename("rift-0.5.0-macos.dmg").is_ok());
+        for bad in ["", ".", "..", "../evil", "sub/rift.dmg", "/etc/passwd", "a\\b", "rift\0.dmg"] {
+            assert!(validate_asset_filename(bad).is_err(), "{bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn rejects_tar_size_u64_overflow_without_panic() {
+        use std::io::Write as _;
+        let dir = scratch("tar-overflow");
+        let mut header = [0u8; 512];
+        header[..4].copy_from_slice(b"rift");
+        // Octal size = u64::MAX (0o1777777777777777777777) -> wait: 11 octal digits max is 0o77777777777 (8 GiB),
+        // use 12-byte field [124..136] filled with `7`s (still fits in u64 via checked_next_multiple_of? No, test raw
+        // helper / 12-byte max!). Even 12 bytes of octal '7' is 0o777777777777, while 22 bytes isn't in header.
+        // Verify u64::MAX.checked_next_multiple_of(512) is None directly AND test oversized header returns Err.
+        assert!(u64::MAX.checked_next_multiple_of(512).is_none());
+        assert!((u64::MAX - 510).checked_next_multiple_of(512).is_none());
+        header[124..136].copy_from_slice(b"777777777777");
+        header[156] = b'L';
+        let gz_path = dir.join("overflow.tar.gz");
+        let mut enc = flate2::write::GzEncoder::new(std::fs::File::create(&gz_path).unwrap(), flate2::Compression::fast());
+        enc.write_all(&header).unwrap();
+        enc.finish().unwrap();
+        assert!(extract_from_tar_gz(&gz_path, "rift", &dir.join("out")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

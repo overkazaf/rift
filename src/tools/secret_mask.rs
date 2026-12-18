@@ -28,6 +28,15 @@ impl SecretMasker {
             if self.enabled { "ON" } else { "OFF" }
         );
     }
+
+    /// Borrow-friendly helper for rendering/export pipelines: returns a
+    /// redacted copy only when masking is enabled and secrets are present.
+    pub fn mask_cow<'a>(&self, input: &'a str) -> std::borrow::Cow<'a, str> {
+        match self.mask(input) {
+            Some(redacted) => std::borrow::Cow::Owned(redacted),
+            None => std::borrow::Cow::Borrowed(input),
+        }
+    }
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -73,7 +82,50 @@ const SENSITIVE_KEYS: &[&str] = &[
     "accesskey", "private_key", "privatekey", "signing_key", "encryption_key", "credential",
 ];
 
-const HEADER_KEYS: &[&str] = &["authorization:", "x-api-key:", "x-auth-token:", "api-key:", "apikey:", "cookie:", "set-cookie:"];
+const HEADER_NAMES: &[&str] = &[
+    "authorization",
+    "x-api-key",
+    "x-auth-token",
+    "api-key",
+    "apikey",
+    "cookie",
+    "set-cookie",
+];
+
+/// Common short English status/prose words that follow `token:` / `password:`
+/// in diagnostic messages (e.g. `invalid token: expired`) rather than being
+/// actual credential values in YAML/config.
+const PROSE_STATUS_WORDS: &[&str] = &[
+    "expired",
+    "invalid",
+    "missing",
+    "required",
+    "revoked",
+    "denied",
+    "failed",
+    "unknown",
+    "empty",
+    "found",
+    "mismatch",
+    "error",
+    "timeout",
+    "disabled",
+    "enabled",
+    "accepted",
+    "rejected",
+    "verified",
+    "active",
+    "inactive",
+    "configured",
+    "unchanged",
+    "present",
+    "absent",
+    "needed",
+    "optional",
+    "detected",
+    "refused",
+    "unset",
+];
 
 fn is_tok(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
@@ -152,47 +204,134 @@ fn redact_url_creds(s: &str, n: &mut usize) -> String {
 
 fn redact_headers(s: &str, n: &mut usize) -> String {
     let lower = s.to_ascii_lowercase();
+    let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut pos = 0;
     loop {
-        // Earliest header key at/after pos.
-        let next = HEADER_KEYS.iter().filter_map(|k| lower[pos..].find(k).map(|i| (pos + i, k.len()))).min();
-        let Some((at, klen)) = next else { break };
-        let vstart = at + klen;
-        out.push_str(&s[pos..vstart]);
-        let line_end = s[vstart..]
-            .find(|c: char| matches!(c, '\n' | '\r' | '"' | '\''))
-            .map_or(s.len(), |i| vstart + i);
-        let value = &s[vstart..line_end];
-        if value.trim().is_empty() || value.trim_start().starts_with("[REDACTED") {
-            out.push_str(value);
-        } else {
-            out.push_str(" [REDACTED]");
-            *n += 1;
+        // Find the earliest header name followed by optional closing quote + optional spaces + `:`.
+        // Covers both HTTP (`Authorization: Bearer ...`) and JSON (`"Authorization": "Basic ..."`).
+        let mut best: Option<(usize, usize)> = None;
+        for name in HEADER_NAMES {
+            let mut search = pos;
+            while let Some(rel) = lower[search..].find(name) {
+                let at = search + rel;
+                let before_ok = at == 0 || !is_tok(bytes[at - 1]);
+                let mut k = at + name.len();
+                let quoted_key = matches!(bytes.get(k), Some(b'"' | b'\''));
+                if quoted_key {
+                    k += 1;
+                }
+                while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
+                    k += 1;
+                }
+                if before_ok && bytes.get(k) == Some(&b':') {
+                    let colon_end = k + 1;
+                    if best.is_none_or(|(b_at, _)| at < b_at) {
+                        best = Some((at, colon_end));
+                    }
+                    break;
+                }
+                search = at + name.len();
+            }
         }
-        pos = line_end;
+        let Some((_, vstart)) = best else { break };
+        out.push_str(&s[pos..vstart]);
+
+        // Skip leading spaces after `:` to detect JSON quoted values (`"Authorization": "Basic ..."`).
+        let mut ws_end = vstart;
+        while ws_end < bytes.len() && (bytes[ws_end] == b' ' || bytes[ws_end] == b'\t') {
+            ws_end += 1;
+        }
+        if let Some(&q @ (b'"' | b'\'')) = bytes.get(ws_end) {
+            let inner_start = ws_end + 1;
+            let inner_end = s[inner_start..]
+                .find([q as char, '\n', '\r'])
+                .map_or(s.len(), |i| inner_start + i);
+            let value = &s[inner_start..inner_end];
+            out.push_str(&s[vstart..inner_start]);
+            if value.trim().is_empty() || value.trim_start().starts_with("[REDACTED") {
+                out.push_str(value);
+            } else {
+                out.push_str("[REDACTED]");
+                *n += 1;
+            }
+            pos = inner_end;
+        } else {
+            let line_end = s[vstart..]
+                .find(['\n', '\r', '"', '\''])
+                .map_or(s.len(), |i| vstart + i);
+            let value = &s[vstart..line_end];
+            if value.trim().is_empty() || value.trim_start().starts_with("[REDACTED") {
+                out.push_str(value);
+            } else {
+                out.push_str(" [REDACTED]");
+                *n += 1;
+            }
+            pos = line_end;
+        }
     }
     out.push_str(&s[pos..]);
     out
 }
 
+fn looks_like_auth_credential(scheme: &str, tok: &str) -> bool {
+    if tok.len() < 8 || tok.starts_with("[REDACTED") {
+        return false;
+    }
+    if scheme == "bearer" {
+        return true;
+    }
+    // For `Basic`, allow base64 padding `=`; for `Token`, avoid mistaking
+    // `key=val` fragments like `password=` for credentials.
+    let allow_eq = scheme == "basic";
+    let has_digit_or_sym = tok.bytes().any(|b| {
+        b.is_ascii_digit() || matches!(b, b'+' | b'/' | b'_' | b'-' | b'.') || (allow_eq && b == b'=')
+    });
+    let has_upper = tok.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = tok.bytes().any(|b| b.is_ascii_lowercase());
+    has_digit_or_sym || (has_upper && has_lower)
+}
+
 fn redact_bearer(s: &str, n: &mut usize) -> String {
+    const SCHEMES: &[&str] = &["bearer", "basic", "token"];
     let lower = s.to_ascii_lowercase();
+    let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut pos = 0;
-    while let Some(i) = lower[pos..].find("bearer ") {
-        let at = pos + i;
-        let vstart = at + 7;
+    loop {
+        let mut best: Option<(usize, &str)> = None;
+        for &scheme in SCHEMES {
+            let mut search = pos;
+            while let Some(rel) = lower[search..].find(scheme) {
+                let at = search + rel;
+                let before_ok = at == 0 || (!is_tok(bytes[at - 1]) && bytes[at - 1] != b'$');
+                let after = at + scheme.len();
+                let has_space = bytes.get(after).is_some_and(|&b| b == b' ' || b == b'\t');
+                if before_ok && has_space {
+                    if best.is_none_or(|(b_at, _)| at < b_at) {
+                        best = Some((at, scheme));
+                    }
+                    break;
+                }
+                search = after;
+            }
+        }
+        let Some((at, scheme)) = best else { break };
+        let mut vstart = at + scheme.len();
+        while vstart < bytes.len() && (bytes[vstart] == b' ' || bytes[vstart] == b'\t') {
+            vstart += 1;
+        }
         let vend = s[vstart..]
             .bytes()
             .position(|b| !(is_tok(b) || matches!(b, b'.' | b'~' | b'+' | b'/' | b'=')))
             .map_or(s.len(), |e| vstart + e);
         out.push_str(&s[pos..vstart]);
-        if vend - vstart >= 8 {
+        let tok = &s[vstart..vend];
+        if looks_like_auth_credential(scheme, tok) {
             out.push_str("[REDACTED]");
             *n += 1;
         } else {
-            out.push_str(&s[vstart..vend]);
+            out.push_str(tok);
         }
         pos = vend;
     }
@@ -200,13 +339,32 @@ fn redact_bearer(s: &str, n: &mut usize) -> String {
     out
 }
 
+fn is_shell_var_placeholder(v: &str) -> bool {
+    if let Some(inner) = v.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+        return !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'-' | b'+' | b'?'));
+    }
+    if let Some(rest) = v.strip_prefix('$') {
+        // Only treat uppercase env-var references like `$PW` or `$API_KEY` as
+        // placeholders; hashes (`$2b$12$...`, `$6$...`) and `$ecret` passwords
+        // must be redacted!
+        let mut bs = rest.bytes();
+        return match bs.next() {
+            Some(first) if first.is_ascii_uppercase() || first == b'_' => {
+                bs.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            }
+            _ => false,
+        };
+    }
+    false
+}
+
 fn benign_value(v: &str) -> bool {
     let l = v.to_ascii_lowercase();
     l.is_empty()
         || l.starts_with("[redacted")
-        || l.starts_with('$')
-        || l.starts_with('<')
-        || l.starts_with("{{")
+        || is_shell_var_placeholder(v)
+        || (v.starts_with('<') && v.ends_with('>') && v.len() >= 3 && !v.contains(char::is_whitespace))
+        || (v.starts_with("{{") && v.ends_with("}}") && v.len() >= 5)
         || l.starts_with("***")
         || matches!(l.as_str(), "true" | "false" | "yes" | "no" | "on" | "off" | "null" | "none" | "nil" | "0" | "1" | "undefined")
 }
@@ -289,9 +447,10 @@ fn redact_assignments(s: &str, n: &mut usize) -> String {
         if benign_value(v) || (colon && v.len() < 6) || v.is_empty() {
             continue;
         }
-        // `token: expired` is prose; `"token": "x"` / `token: abc123` are data.
+        // `token: expired` is prose; `password: correcthorsebatterystaple` and
+        // `"token": "x"` / `token: abc123` are real credentials.
         let quoted = j > i || (vs > 0 && matches!(b[vs - 1], b'"' | b'\''));
-        if colon && !quoted && v.chars().all(char::is_alphabetic) {
+        if colon && !quoted && PROSE_STATUS_WORDS.contains(&v.to_ascii_lowercase().as_str()) {
             continue;
         }
         out.push_str(&s[pos..vs]);
@@ -458,5 +617,34 @@ mod redact_tests {
         let t = std::time::Instant::now();
         let _ = redact(&big);
         assert!(t.elapsed().as_secs() < 5);
+    }
+
+    #[test]
+    fn catches_bcrypt_dollar_unquoted_yaml_and_json_basic_auth() {
+        // `$` / `<` / `{{` secrets (not genuine placeholders)
+        let (o, _) = redact("password=$2b$12$abcdefghijklmnopqrstuv");
+        assert!(!o.contains("2b$12"), "{o}");
+        let (o, _) = redact("password=$ecret123");
+        assert!(!o.contains("$ecret123"), "{o}");
+        let (o, _) = redact("password=<unclosedsecret");
+        assert!(!o.contains("unclosedsecret"), "{o}");
+        let (o, _) = redact("password={{unclosedsecret");
+        assert!(!o.contains("unclosedsecret"), "{o}");
+
+        // Genuine placeholders still preserved
+        assert_eq!(redact("password=${DB_PASS} token=<your-token> secret={{SECRET}}").1, 0);
+
+        // Unquoted alphabetic YAML password
+        let (o, n) = redact("password: correcthorsebatterystaple");
+        assert_eq!(o, "password: [REDACTED]");
+        assert_eq!(n, 1);
+
+        // JSON Authorization header + Basic / Token / double-space Bearer
+        let (o, _) = redact(r#"{"Authorization": "Basic dXNlcjpwYXNzd29yZA=="}"#);
+        assert!(!o.contains("dXNlcjpwYXNzd29yZA=="), "{o}");
+        let (o, _) = redact("Bearer  abc123456789");
+        assert!(!o.contains("abc123456789"), "{o}");
+        let (o, _) = redact("Token 9f86d081884c7d659a2feaa0");
+        assert!(!o.contains("9f86d081884c7d659a2feaa0"), "{o}");
     }
 }

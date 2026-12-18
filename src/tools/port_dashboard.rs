@@ -12,6 +12,8 @@ pub struct PortDashboard {
     entries: Vec<PortEntry>,
     selected: usize,
     sort_by: SortField,
+    /// Two-step confirmation before sending SIGTERM: `(pid, process_name, port)`.
+    pending_kill: Option<(u32, String, u16)>,
     task: BgTask<Vec<PortEntry>>,
 }
 
@@ -46,6 +48,7 @@ impl PortDashboard {
             entries: Vec::new(),
             selected: 0,
             sort_by: SortField::Port,
+            pending_kill: None,
             task: BgTask::new(),
         }
     }
@@ -54,8 +57,15 @@ impl PortDashboard {
         self.task.is_loading()
     }
 
+    /// Cancel any in-flight background port scan and clear pending kill confirmation.
+    pub fn cancel(&mut self) {
+        self.pending_kill = None;
+        self.task.cancel();
+    }
+
     pub fn toggle(&mut self) {
         self.visible = !self.visible;
+        self.pending_kill = None;
         if self.visible {
             self.refresh();
         } else {
@@ -97,6 +107,22 @@ impl PortDashboard {
     }
 
     pub fn handle_key(&mut self, key: PortDashboardKey) -> Option<PortAction> {
+        if let Some((pid, _, _)) = self.pending_kill.clone() {
+            return match key {
+                PortDashboardKey::Enter | PortDashboardKey::Char('y') | PortDashboardKey::Char('Y') => {
+                    self.pending_kill = None;
+                    Some(PortAction::Kill(pid))
+                }
+                PortDashboardKey::Escape | PortDashboardKey::Char('n') | PortDashboardKey::Char('N') => {
+                    self.pending_kill = None;
+                    None
+                }
+                other => {
+                    self.pending_kill = None;
+                    self.handle_key(other)
+                }
+            };
+        }
         match key {
             PortDashboardKey::Escape => {
                 self.visible = false;
@@ -113,8 +139,14 @@ impl PortDashboard {
                 }
                 None
             }
-            PortDashboardKey::Enter => self.kill_selected(),
-            PortDashboardKey::Char('k') => self.kill_selected(),
+            PortDashboardKey::Enter | PortDashboardKey::Char('k') => {
+                if let Some(e) = self.entries.get(self.selected) {
+                    if e.pid > 0 {
+                        self.pending_kill = Some((e.pid, e.process_name.clone(), e.port));
+                    }
+                }
+                None
+            }
             PortDashboardKey::Char('r') => {
                 self.refresh();
                 None
@@ -130,10 +162,6 @@ impl PortDashboard {
             }
             PortDashboardKey::Char(_) => None,
         }
-    }
-
-    fn kill_selected(&self) -> Option<PortAction> {
-        self.entries.get(self.selected).map(|e| PortAction::Kill(e.pid))
     }
 
     pub fn render(
@@ -160,15 +188,31 @@ impl PortDashboard {
             SortField::Process => "sort: process",
             SortField::State => "sort: state",
         };
-        let count = if self.is_loading() {
-            "loading...".to_string()
-        } else {
-            format!("{} entries", self.entries.len())
-        };
+        let (sub_text, badge_text, badge_tone, hints): (String, &str, Tone, &[(&str, &str)]) =
+            if let Some((pid, ref name, port)) = self.pending_kill {
+                (
+                    format!("Confirm SIGTERM PID {pid} ({name} :{port})?"),
+                    "CONFIRM KILL",
+                    Tone::Danger,
+                    &[("y/Enter", "send SIGTERM"), ("n/Esc", "cancel")],
+                )
+            } else {
+                let count = if self.is_loading() {
+                    "loading...".to_string()
+                } else {
+                    format!("{} entries", self.entries.len())
+                };
+                (
+                    count,
+                    sort_label,
+                    Tone::Accent,
+                    &[("Up/Down", "move"), ("k/Enter", "kill"), ("r", "refresh"), ("s", "sort"), ("Esc", "close")],
+                )
+            };
         let spec = PanelSpec::new("Ports")
-            .sub(&count)
-            .badge(sort_label, Tone::Accent)
-            .hints(&[("Up/Down", "move"), ("k", "kill"), ("r", "refresh"), ("s", "sort"), ("Esc", "close")]);
+            .sub(&sub_text)
+            .badge(badge_text, badge_tone)
+            .hints(hints);
         let body = cx.panel(rect, &spec);
 
         if self.entries.is_empty() {
@@ -331,6 +375,10 @@ fn parse_lsof_line(line: &str) -> Option<PortEntry> {
         None => (name.clone(), String::new()),
     };
     let port: u16 = local_addr.rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    // Filter unbound wildcard UDP sockets (`UDP *:*`) that have no real listening port.
+    if port == 0 {
+        return None;
+    }
 
     Some(PortEntry {
         port,
@@ -359,6 +407,9 @@ fn parse_ss_line(line: &str) -> Option<PortEntry> {
     let local = cols[4];
     let remote = cols.get(5).copied().unwrap_or("*:*");
     let port: u16 = local.rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    if port == 0 {
+        return None;
+    }
 
     let mut pid = 0u32;
     let mut process_name = "-".to_string();
@@ -407,13 +458,46 @@ mod tests {
     }
 
     #[test]
-    fn parses_udp_line_with_no_state() {
-        let line = "identitys   585 user   10u  IPv4 0xe69503d374e6ddd3      0t0  UDP *:*";
-        let e = parse_lsof_line(line).expect("should parse");
+    fn parses_udp_line_with_no_state_and_filters_wildcard_port_zero() {
+        let bound = "mDNSResp    585 user   10u  IPv4 0xe69503d374e6ddd3      0t0  UDP *:5353";
+        let e = parse_lsof_line(bound).expect("bound UDP port should parse");
         assert_eq!(e.pid, 585);
         assert_eq!(e.proto, "UDP");
+        assert_eq!(e.port, 5353);
         assert_eq!(e.state, "");
-        assert_eq!(e.process_name, "identitys");
+        assert_eq!(e.process_name, "mDNSResp");
+
+        let unbound = "identitys   585 user   10u  IPv4 0xe69503d374e6ddd3      0t0  UDP *:*";
+        assert!(parse_lsof_line(unbound).is_none(), "UDP *:* port 0 must be filtered");
+    }
+
+    #[test]
+    fn enter_requires_confirmation_before_returning_kill_action() {
+        let mut d = PortDashboard::new();
+        d.visible = true;
+        d.entries.push(PortEntry {
+            port: 3000,
+            proto: "TCP".into(),
+            pid: 4242,
+            process_name: "node".into(),
+            state: "LISTEN".into(),
+            local_addr: "*:3000".into(),
+            remote_addr: String::new(),
+        });
+        // First Enter only arms confirmation — never kills immediately.
+        assert!(d.handle_key(PortDashboardKey::Enter).is_none());
+        assert!(d.pending_kill.is_some());
+        // Escape cancels confirmation without closing panel.
+        assert!(d.handle_key(PortDashboardKey::Escape).is_none());
+        assert!(d.pending_kill.is_none());
+        assert!(d.visible);
+        // Arm again and confirm with 'y'.
+        assert!(d.handle_key(PortDashboardKey::Enter).is_none());
+        match d.handle_key(PortDashboardKey::Char('y')) {
+            Some(PortAction::Kill(4242)) => {}
+            _ => panic!("expected confirmed Kill(4242)"),
+        }
+        assert!(d.pending_kill.is_none());
     }
 
     #[test]

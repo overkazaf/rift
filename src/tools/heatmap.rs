@@ -1,11 +1,23 @@
+use std::collections::HashMap;
+
 use crate::config::Theme;
 use crate::renderer::font::FontManager;
-use std::collections::HashMap;
+use crate::tools::bg_cmd::BgTask;
+
+type HeatmapLoadResult = Result<(Vec<(String, u32)>, u32), String>;
 
 pub struct Heatmap {
     pub visible: bool,
     data: Vec<(String, u32)>,
     max_count: u32,
+    error: Option<String>,
+    task: BgTask<HeatmapLoadResult>,
+}
+
+impl Default for Heatmap {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Heatmap {
@@ -14,52 +26,57 @@ impl Heatmap {
             visible: false,
             data: Vec::new(),
             max_count: 0,
+            error: None,
+            task: BgTask::new(),
         }
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.task.is_loading()
+    }
+
+    /// Cancel any in-flight background heatmap history load.
+    pub fn cancel(&mut self) {
+        self.task.cancel();
     }
 
     pub fn toggle(&mut self) {
         self.visible = !self.visible;
         if self.visible {
             self.load();
+        } else {
+            self.task.cancel();
         }
     }
 
+    /// Kick off an asynchronous history load reusing `history.rs`'s multi-shell
+    /// + `unmetafy_zsh` loader. Call [`poll_async`] to adopt results.
     fn load(&mut self) {
-        self.data.clear();
-        self.max_count = 0;
+        self.error = None;
+        self.task.spawn("heatmap-load", true, |_cancel| {
+            let entries = crate::tools::history::load_shell_history_entries()?;
+            Ok(aggregate_daily_counts(&entries))
+        });
+    }
 
-        let history_paths = [
-            dirs::home_dir().map(|h| h.join(".zsh_history")),
-            dirs::home_dir().map(|h| h.join(".bash_history")),
-        ];
-
-        let mut date_counts: HashMap<String, u32> = HashMap::new();
-
-        for path in history_paths.iter().flatten() {
-            if let Ok(content) = std::fs::read_to_string(path) {
-                for line in content.lines() {
-                    // zsh extended_history format: ": 1696581234:0;command"
-                    if line.starts_with(": ") {
-                        let rest = &line[2..];
-                        if let Some(colon_pos) = rest.find(':') {
-                            if let Ok(ts) = rest[..colon_pos].parse::<u64>() {
-                                let date = timestamp_to_date(ts);
-                                *date_counts.entry(date).or_insert(0) += 1;
-                            }
-                        }
-                    }
-                }
-                break;
+    /// Adopt completed background heatmap data. Returns `true` when state changed.
+    pub fn poll_async(&mut self) -> bool {
+        let Some(result) = self.task.poll() else {
+            return false;
+        };
+        match result {
+            Ok((data, max_count)) => {
+                self.data = data;
+                self.max_count = max_count;
+                self.error = None;
+            }
+            Err(err) => {
+                self.data.clear();
+                self.max_count = 0;
+                self.error = Some(err);
             }
         }
-
-        let mut sorted: Vec<(String, u32)> = date_counts.into_iter().collect();
-        sorted.sort_by(|a, b| a.0.cmp(&b.0));
-        self.max_count = sorted.iter().map(|(_, c)| *c).max().unwrap_or(1);
-        if sorted.len() > 365 {
-            sorted = sorted[sorted.len() - 365..].to_vec();
-        }
-        self.data = sorted;
+        true
     }
 
     pub fn render(
@@ -88,12 +105,21 @@ impl Heatmap {
 
         let total: u32 = self.data.iter().map(|(_, c)| *c).sum();
         let info = format!("{} commands in {} days", total, self.data.len());
-        let spec = PanelSpec::new("Command Heatmap")
+        let mut spec = PanelSpec::new("Command Heatmap")
             .sub(if self.data.is_empty() { "" } else { &info })
             .hints(&[("Esc", "close")]);
+        if self.is_loading() {
+            spec = spec.badge("loading", Tone::Accent);
+        }
         let body = cx.panel(rect, &spec);
         if self.data.is_empty() {
-            cx.empty_state(body, "No history found", "Needs zsh extended history (~/.zsh_history)");
+            if self.is_loading() {
+                cx.empty_state(body, "Loading history...", "Scanning shell history in background");
+            } else if let Some(ref err) = self.error {
+                cx.empty_state(body, "No history found", err);
+            } else {
+                cx.empty_state(body, "No timestamped history found", "Needs zsh extended history, bash HISTTIMEFORMAT, or fish history");
+            }
             return;
         }
 
@@ -146,9 +172,29 @@ impl Heatmap {
 
     pub fn handle_key(&mut self, key: HeatmapKey) {
         match key {
-            HeatmapKey::Escape => self.visible = false,
+            HeatmapKey::Escape => {
+                self.visible = false;
+                self.task.cancel();
+            }
         }
     }
+}
+
+fn aggregate_daily_counts(entries: &[(String, Option<u64>)]) -> (Vec<(String, u32)>, u32) {
+    let mut date_counts: HashMap<String, u32> = HashMap::new();
+    for (_, ts) in entries {
+        if let Some(ts) = ts {
+            let date = timestamp_to_date(*ts);
+            *date_counts.entry(date).or_insert(0) += 1;
+        }
+    }
+    let mut sorted: Vec<(String, u32)> = date_counts.into_iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    let max_count = sorted.iter().map(|(_, c)| *c).max().unwrap_or(1);
+    if sorted.len() > 365 {
+        sorted = sorted[sorted.len() - 365..].to_vec();
+    }
+    (sorted, max_count)
 }
 
 pub enum HeatmapKey {
@@ -189,5 +235,18 @@ mod qa_tests {
         each_theme("heatmap", |b, w, h, f, t| hm.render(b, w, h, f, t));
         hm.data.clear();
         each_theme("heatmap-empty", |b, w, h, f, t| hm.render(b, w, h, f, t));
+    }
+
+    #[test]
+    fn aggregates_timestamped_entries_across_shells() {
+        let entries = vec![
+            ("ls".into(), Some(1_700_000_000)),
+            ("git status".into(), Some(1_700_000_010)),
+            ("undated".into(), None),
+            ("cargo test".into(), Some(1_700_090_000)),
+        ];
+        let (data, max_count) = aggregate_daily_counts(&entries);
+        assert_eq!(data.len(), 2);
+        assert_eq!(max_count, 2);
     }
 }

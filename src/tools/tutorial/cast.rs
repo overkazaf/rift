@@ -575,12 +575,16 @@ impl Cast {
             Some(Json::Num(v)) if *v == 2.0 => {}
             _ => return Err("not an asciicast v2 file (\"version\": 2)".into()),
         }
-        let num = |k: &str, d: usize| match get(k) {
-            Some(Json::Num(n)) if *n >= 1.0 && *n <= 1000.0 => *n as usize,
+        // Cap cast terminal dimensions to prevent multi-GB pixel buffer OOM on
+        // Retina displays when loading untrusted/corrupted `.cast` files.
+        const MAX_CAST_COLS: f64 = 240.0;
+        const MAX_CAST_ROWS: f64 = 100.0;
+        let num = |k: &str, max: f64, d: usize| match get(k) {
+            Some(Json::Num(n)) if n.is_finite() && *n >= 1.0 => (*n).min(max) as usize,
             _ => d,
         };
-        let cols = num("width", 80);
-        let rows = num("height", 24);
+        let cols = num("width", MAX_CAST_COLS, 80);
+        let rows = num("height", MAX_CAST_ROWS, 24);
         let title = match get("title") {
             Some(Json::Str(s)) => s.clone(),
             _ => String::new(),

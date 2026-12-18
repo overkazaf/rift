@@ -73,6 +73,21 @@ impl GitPanel {
         self.task.is_loading()
     }
 
+    /// Cancel any in-flight background git refresh.
+    pub fn cancel(&mut self) {
+        self.task.cancel();
+    }
+
+    fn max_scroll(&self) -> usize {
+        let len = match (&self.info, self.active_section) {
+            (Some(info), 0) => info.status.len(),
+            (Some(info), 1) => info.log.len(),
+            (Some(info), _) => info.branches.len(),
+            (None, _) => 0,
+        };
+        len.saturating_sub(1)
+    }
+
     pub fn toggle(&mut self) {
         self.visible = !self.visible;
         if self.visible {
@@ -97,6 +112,7 @@ impl GitPanel {
             return false;
         };
         self.info = info;
+        self.scroll = self.scroll.min(self.max_scroll());
         true
     }
 
@@ -114,7 +130,7 @@ impl GitPanel {
                 self.scroll = self.scroll.saturating_sub(1);
             }
             GitPanelKey::Down => {
-                self.scroll += 1;
+                self.scroll = (self.scroll + 1).min(self.max_scroll());
             }
             GitPanelKey::Char('r') => self.refresh(),
             GitPanelKey::Enter | GitPanelKey::Char(_) => {}
@@ -232,9 +248,11 @@ impl GitPanel {
 
 impl GitInfo {
     fn collect_in(cwd: Option<&Path>, cancel: &AtomicBool) -> Option<Self> {
-        let mut branch = run_git(cwd, &["branch", "--show-current"], cancel)?;
+        let mut branch = run_git(cwd, &["branch", "--show-current"], cancel)?.trim().to_string();
         if branch.is_empty() {
             branch = run_git(cwd, &["rev-parse", "--short", "HEAD"], cancel)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "HEAD".into());
         }
 
@@ -295,6 +313,13 @@ fn parse_branches(raw: &str) -> Vec<String> {
         .collect()
 }
 
+fn trim_git_stdout(raw: &str) -> String {
+    // Strip only trailing line endings — NEVER `.trim()`, which strips the
+    // leading space of `git status --porcelain` lines like `" M src/main.rs"`
+    // and `git log --graph` indentation.
+    raw.trim_end_matches(&['\n', '\r'][..]).to_string()
+}
+
 fn run_git(cwd: Option<&Path>, args: &[&str], cancel: &AtomicBool) -> Option<String> {
     let mut spec = CmdSpec::new("git")
         .arg("--no-optional-locks")
@@ -307,7 +332,7 @@ fn run_git(cwd: Option<&Path>, args: &[&str], cancel: &AtomicBool) -> Option<Str
     }
     let out = run_spec_cancel(&spec, Some(cancel)).ok()?;
     if out.success {
-        Some(out.stdout_str().trim().to_string())
+        Some(trim_git_stdout(&out.stdout_str()))
     } else {
         None
     }
@@ -335,6 +360,29 @@ mod tests {
 
         let br = parse_branches("* main\n  feature/x\n\n");
         assert_eq!(br, vec!["* main", "feature/x"]);
+    }
+
+    #[test]
+    fn leading_space_porcelain_status_is_preserved_and_scroll_is_bounded() {
+        let trimmed = trim_git_stdout(" M src/main.rs\n?? notes.txt\r\n");
+        let st = parse_status(&trimmed);
+        assert_eq!(st[0], FileStatus { state: 'M', path: "src/main.rs".into() });
+        assert_eq!(st[1], FileStatus { state: '?', path: "notes.txt".into() });
+
+        let mut g = GitPanel::new();
+        g.info = Some(GitInfo {
+            branch: "main".into(),
+            status: st,
+            log: Vec::new(),
+            branches: Vec::new(),
+            is_dirty: true,
+        });
+        for _ in 0..20 {
+            g.handle_key(GitPanelKey::Down);
+        }
+        assert_eq!(g.scroll, 1, "scroll must stay bounded by item count");
+        g.handle_key(GitPanelKey::Up);
+        assert_eq!(g.scroll, 0);
     }
 
     #[test]

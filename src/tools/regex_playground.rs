@@ -52,7 +52,7 @@ pub struct MatchResult {
 pub enum RegexKey {
     Char(char),
     Backspace,
-    /// Switch the active field (Pattern <-> TestText).
+    /// Insert a newline in TestText, or move from Pattern to TestText.
     Enter,
     Escape,
     /// Switch the active field (Pattern <-> TestText).
@@ -112,7 +112,14 @@ impl RegexPlayground {
                 }
                 self.recompile();
             }
-            RegexKey::Enter | RegexKey::Tab => {
+            RegexKey::Enter => match self.active_field {
+                Field::Pattern => self.active_field = Field::TestText,
+                Field::TestText => {
+                    self.test_text.push('\n');
+                    self.recompile();
+                }
+            },
+            RegexKey::Tab => {
                 self.active_field = match self.active_field {
                     Field::Pattern => Field::TestText,
                     Field::TestText => Field::Pattern,
@@ -362,7 +369,7 @@ impl RegexPlayground {
 
         if is_active {
             let nl_count = self.test_text.matches('\n').count();
-            let last_line_len = self.test_text.split('\n').last().map(|l| l.chars().count()).unwrap_or(0);
+            let last_line_len = self.test_text.split('\n').next_back().map(|l| l.chars().count()).unwrap_or(0);
             let cur_row = nl_count.min(max_rows.saturating_sub(1));
             let cur_col = last_line_len.min(max_cols.saturating_sub(1));
             cx.fill(
@@ -437,15 +444,19 @@ enum ClassAtom {
     Predefined(ClassSpec),
 }
 
+const MAX_PARSE_DEPTH: usize = 64;
+const MAX_EMIT_DEPTH: usize = 128;
+
 struct Parser {
     chars: Vec<char>,
     pos: usize,
     group_count: usize,
+    depth: usize,
 }
 
 impl Parser {
     fn new(pattern: &str) -> Self {
-        Self { chars: pattern.chars().collect(), pos: 0, group_count: 0 }
+        Self { chars: pattern.chars().collect(), pos: 0, group_count: 0, depth: 0 }
     }
 
     fn peek(&self) -> Option<char> {
@@ -560,9 +571,15 @@ impl Parser {
                     // (?:...), (?=...), (?<name>...) etc — not supported.
                     return Err(COMPLEX_MSG.to_string());
                 }
+                if self.depth >= MAX_PARSE_DEPTH {
+                    return Err(COMPLEX_MSG.to_string());
+                }
                 self.group_count += 1;
                 let gidx = self.group_count;
-                let inner = self.parse_alt()?;
+                self.depth += 1;
+                let inner = self.parse_alt();
+                self.depth -= 1;
+                let inner = inner?;
                 if self.peek() != Some(')') {
                     return Err("Unbalanced parentheses — missing ')'".to_string());
                 }
@@ -715,17 +732,20 @@ fn as_simple_atom(node: &Node, classes: &mut Vec<ClassSpec>) -> Option<SimpleAto
     }
 }
 
-fn compile(node: &Node, group_count: usize) -> Program {
+fn compile(node: &Node, group_count: usize) -> Result<Program, String> {
     let mut insts = Vec::new();
     let mut classes = Vec::new();
     insts.push(Inst::Save(0));
-    emit(node, &mut insts, &mut classes);
+    emit(node, &mut insts, &mut classes, 0)?;
     insts.push(Inst::Save(1));
     insts.push(Inst::Match);
-    Program { insts, classes, group_count }
+    Ok(Program { insts, classes, group_count })
 }
 
-fn emit(node: &Node, insts: &mut Vec<Inst>, classes: &mut Vec<ClassSpec>) {
+fn emit(node: &Node, insts: &mut Vec<Inst>, classes: &mut Vec<ClassSpec>, depth: usize) -> Result<(), String> {
+    if depth > MAX_EMIT_DEPTH {
+        return Err(COMPLEX_MSG.to_string());
+    }
     match node {
         Node::Char(c) => insts.push(Inst::Char(*c)),
         Node::Any => insts.push(Inst::Any),
@@ -738,7 +758,7 @@ fn emit(node: &Node, insts: &mut Vec<Inst>, classes: &mut Vec<ClassSpec>) {
         Node::End => insts.push(Inst::End),
         Node::Concat(nodes) => {
             for n in nodes {
-                emit(n, insts, classes);
+                emit(n, insts, classes, depth + 1)?;
             }
         }
         Node::Alt(branches) => {
@@ -748,14 +768,14 @@ fn emit(node: &Node, insts: &mut Vec<Inst>, classes: &mut Vec<ClassSpec>) {
                     let split_idx = insts.len();
                     insts.push(Inst::Split(0, 0));
                     let branch_start = insts.len();
-                    emit(br, insts, classes);
+                    emit(br, insts, classes, depth + 1)?;
                     let jmp_idx = insts.len();
                     insts.push(Inst::Jmp(0));
                     jmp_fixups.push(jmp_idx);
                     let next_branch_start = insts.len();
                     insts[split_idx] = Inst::Split(branch_start, next_branch_start);
                 } else {
-                    emit(br, insts, classes);
+                    emit(br, insts, classes, depth + 1)?;
                 }
             }
             let end = insts.len();
@@ -765,7 +785,7 @@ fn emit(node: &Node, insts: &mut Vec<Inst>, classes: &mut Vec<ClassSpec>) {
         }
         Node::Group(gidx, inner) => {
             insts.push(Inst::Save(2 * gidx));
-            emit(inner, insts, classes);
+            emit(inner, insts, classes, depth + 1)?;
             insts.push(Inst::Save(2 * gidx + 1));
         }
         Node::Star(inner) => {
@@ -775,7 +795,7 @@ fn emit(node: &Node, insts: &mut Vec<Inst>, classes: &mut Vec<ClassSpec>) {
                 let l1 = insts.len();
                 insts.push(Inst::Split(0, 0));
                 let l2 = insts.len();
-                emit(inner, insts, classes);
+                emit(inner, insts, classes, depth + 1)?;
                 insts.push(Inst::Jmp(l1));
                 let l3 = insts.len();
                 insts[l1] = Inst::Split(l2, l3);
@@ -786,7 +806,7 @@ fn emit(node: &Node, insts: &mut Vec<Inst>, classes: &mut Vec<ClassSpec>) {
                 insts.push(Inst::RepeatSimple(atom, 1));
             } else {
                 let l1 = insts.len();
-                emit(inner, insts, classes);
+                emit(inner, insts, classes, depth + 1)?;
                 let split_idx = insts.len();
                 insts.push(Inst::Split(0, 0));
                 let l2 = insts.len();
@@ -797,17 +817,18 @@ fn emit(node: &Node, insts: &mut Vec<Inst>, classes: &mut Vec<ClassSpec>) {
             let split_idx = insts.len();
             insts.push(Inst::Split(0, 0));
             let l1 = insts.len();
-            emit(inner, insts, classes);
+            emit(inner, insts, classes, depth + 1)?;
             let l2 = insts.len();
             insts[split_idx] = Inst::Split(l1, l2);
         }
     }
+    Ok(())
 }
 
 fn compile_pattern(pattern: &str) -> Result<Program, String> {
     let mut p = Parser::new(pattern);
     let ast = p.parse()?;
-    Ok(compile(&ast, p.group_count))
+    compile(&ast, p.group_count)
 }
 
 /// Does `pattern` match anywhere in `text`? `Err` for an invalid pattern,
@@ -816,8 +837,14 @@ fn compile_pattern(pattern: &str) -> Result<Program, String> {
 pub fn is_match(pattern: &str, text: &str) -> Result<Option<bool>, String> {
     let prog = compile_pattern(pattern)?;
     let ctx = MatchCtx { case_insensitive: false, multiline: false, dot_all: true };
-    let (m, overflowed) = find_all(text, &prog, &ctx);
-    Ok(if overflowed { None } else { Some(!m.is_empty()) })
+    let (m, overflowed) = find_matches(text, &prog, &ctx, 1);
+    Ok(if !m.is_empty() {
+        Some(true)
+    } else if overflowed {
+        None
+    } else {
+        Some(false)
+    })
 }
 
 // ── VM ──
@@ -848,6 +875,12 @@ fn simple_atom_matches(atom: &SimpleAtom, c: char, classes: &[ClassSpec], ctx: &
     }
 }
 
+struct VmBudget {
+    steps: u32,
+    depth: u32,
+    overflowed: bool,
+}
+
 /// Backtracking VM. Straight-line instructions loop in place (no
 /// recursion); `Split` recurses once per choice point and `RepeatSimple`
 /// backtracks its repetition count iteratively — the only *unbounded*
@@ -862,18 +895,35 @@ fn run(
     pos: usize,
     saves: &mut Vec<Option<usize>>,
     ctx: &MatchCtx,
-    steps: &mut u32,
-    depth: &mut u32,
+    budget: &mut VmBudget,
 ) -> Option<usize> {
-    *depth += 1;
-    if *depth > MAX_DEPTH {
+    if budget.depth >= MAX_DEPTH {
+        budget.overflowed = true;
         return None;
     }
+    budget.depth += 1;
+    let res = run_inner(insts, classes, pc, chars, pos, saves, ctx, budget);
+    budget.depth -= 1;
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_inner(
+    insts: &[Inst],
+    classes: &[ClassSpec],
+    pc: usize,
+    chars: &[char],
+    pos: usize,
+    saves: &mut Vec<Option<usize>>,
+    ctx: &MatchCtx,
+    budget: &mut VmBudget,
+) -> Option<usize> {
     let mut pc = pc;
     let mut pos = pos;
     loop {
-        *steps += 1;
-        if *steps > STEP_BUDGET {
+        budget.steps = budget.steps.saturating_add(1);
+        if budget.steps > STEP_BUDGET {
+            budget.overflowed = true;
             return None;
         }
         match &insts[pc] {
@@ -925,8 +975,11 @@ fn run(
             Inst::Jmp(t) => pc = *t,
             Inst::Split(a, b) => {
                 let snapshot = saves.clone();
-                if let Some(end) = run(insts, classes, *a, chars, pos, saves, ctx, steps, depth) {
+                if let Some(end) = run(insts, classes, *a, chars, pos, saves, ctx, budget) {
                     return Some(end);
+                }
+                if budget.overflowed {
+                    return None;
                 }
                 *saves = snapshot;
                 pc = *b;
@@ -938,16 +991,20 @@ fn run(
                     p += 1;
                     count += 1;
                 }
-                *steps = steps.saturating_add(count);
-                if *steps > STEP_BUDGET {
+                budget.steps = budget.steps.saturating_add(count);
+                if budget.steps > STEP_BUDGET {
+                    budget.overflowed = true;
                     return None;
                 }
                 let next_pc = pc + 1;
                 loop {
                     if count >= *min {
                         let snapshot = saves.clone();
-                        if let Some(end) = run(insts, classes, next_pc, chars, p, saves, ctx, steps, depth) {
+                        if let Some(end) = run(insts, classes, next_pc, chars, p, saves, ctx, budget) {
                             return Some(end);
+                        }
+                        if budget.overflowed {
+                            return None;
                         }
                         *saves = snapshot;
                     }
@@ -956,8 +1013,9 @@ fn run(
                     }
                     count -= 1;
                     p -= 1;
-                    *steps += 1;
-                    if *steps > STEP_BUDGET {
+                    budget.steps = budget.steps.saturating_add(1);
+                    if budget.steps > STEP_BUDGET {
+                        budget.overflowed = true;
                         return None;
                     }
                 }
@@ -967,21 +1025,24 @@ fn run(
 }
 
 /// Scan `text` left to right for every non-overlapping match. Returns the
-/// matches found so far plus whether the step budget was exhausted (in
-/// which case results may be incomplete and the caller should surface the
-/// "too complex" message).
+/// matches found so far plus whether the step or depth budget was exhausted
+/// (in which case results may be incomplete and the caller should surface the
+/// "too complex" message / fail closed).
 fn find_all(text: &str, prog: &Program, ctx: &MatchCtx) -> (Vec<MatchResult>, bool) {
+    find_matches(text, prog, ctx, MAX_MATCHES)
+}
+
+fn find_matches(text: &str, prog: &Program, ctx: &MatchCtx, max_matches: usize) -> (Vec<MatchResult>, bool) {
     let chars: Vec<char> = text.chars().collect();
     let slot_count = 2 * (prog.group_count + 1);
     let mut results = Vec::new();
     let mut pos = 0usize;
-    let mut steps = 0u32;
-    let mut overflowed = false;
+    let mut budget = VmBudget { steps: 0, depth: 0, overflowed: false };
 
     while pos <= chars.len() {
         let mut saves: Vec<Option<usize>> = vec![None; slot_count];
-        let mut depth = 0u32;
-        match run(&prog.insts, &prog.classes, 0, &chars, pos, &mut saves, ctx, &mut steps, &mut depth) {
+        budget.depth = 0;
+        match run(&prog.insts, &prog.classes, 0, &chars, pos, &mut saves, ctx, &mut budget) {
             Some(_) => {
                 let mstart = saves.first().copied().flatten().unwrap_or(pos);
                 let mend = saves.get(1).copied().flatten().unwrap_or(mstart);
@@ -1000,15 +1061,14 @@ fn find_all(text: &str, prog: &Program, ctx: &MatchCtx) -> (Vec<MatchResult>, bo
             }
             None => pos += 1,
         }
-        if steps > STEP_BUDGET {
-            overflowed = true;
+        if budget.overflowed {
             break;
         }
-        if results.len() >= MAX_MATCHES {
+        if results.len() >= max_matches {
             break;
         }
     }
-    (results, overflowed)
+    (results, budget.overflowed)
 }
 
 #[cfg(test)]
@@ -1217,5 +1277,46 @@ mod tests {
         let ctx = default_ctx();
         let (_, _overflowed) = find_all(&text, &prog, &ctx);
         // Reaching this line at all (without a stack overflow/hang) is the test.
+    }
+
+    #[test]
+    fn deep_nested_parentheses_rejected_without_stack_overflow() {
+        let deep = "(".repeat(5000);
+        assert!(compile_pattern(&deep).is_err());
+        let balanced = format!("{}a{}", "(".repeat(100), ")".repeat(100));
+        assert!(compile_pattern(&balanced).is_err());
+    }
+
+    #[test]
+    fn depth_is_decremented_and_depth_exhaustion_sets_overflowed() {
+        // Policy command_regex bypass regression: padding with >4000 chars must
+        // NOT exhaust MAX_DEPTH and falsely return Ok(Some(false)).
+        let padded_prefix = format!("rm {}", "a".repeat(5000));
+        assert_eq!(is_match(".*rm", &padded_prefix), Ok(Some(true)));
+        let padded_suffix = format!("{} rm", "a".repeat(5000));
+        assert_eq!(is_match(".*rm", &padded_suffix), Ok(Some(true)));
+
+        // Truly exceeding MAX_DEPTH via repeated grouped subexpression must
+        // report overflowed (Ok(None)), never silently Ok(Some(false)).
+        let deep_input = "a".repeat((MAX_DEPTH as usize) + 50);
+        assert_eq!(is_match("(a)*b", &deep_input), Ok(None));
+    }
+
+    #[test]
+    fn enter_in_test_text_inserts_newline_for_multiline_matching() {
+        let mut rp = RegexPlayground::new();
+        rp.pattern = "^foo".into();
+        rp.flags.multiline = true;
+        rp.active_field = Field::TestText;
+        for c in "foo".chars() {
+            rp.handle_key(RegexKey::Char(c));
+        }
+        rp.handle_key(RegexKey::Enter);
+        assert_eq!(rp.active_field, Field::TestText);
+        for c in "foo".chars() {
+            rp.handle_key(RegexKey::Char(c));
+        }
+        assert_eq!(rp.test_text, "foo\nfoo");
+        assert_eq!(rp.matches.len(), 2);
     }
 }

@@ -46,7 +46,12 @@ fn real_command_output_scenes() {
     b.extend(b"\x1b[1;32m$\x1b[0m ls -laG /usr/local/bin | head -12\r\n");
     b.extend(sh("ls -laG /usr/local/bin | head -12"));
     b.extend(b"\x1b[1;32m$\x1b[0m git log --graph --color=always --oneline -n 14\r\n");
-    b.extend(sh("git -C /Users/nongjiawu/playground/research/cap log --graph --color=always --decorate --oneline -n 14 2>&1"));
+    let git_out = std::process::Command::new("git")
+        .args(["-C", env!("CARGO_MANIFEST_DIR"), "log", "--graph", "--color=always", "--decorate", "--oneline", "-n", "14"])
+        .output()
+        .map(|o| crlf(&o.stdout))
+        .unwrap_or_default();
+    b.extend(git_out);
     b.extend(b"\x1b[1;32m$\x1b[0m top -l 1 | head -n 14\r\n");
     b.extend(sh("top -l 1 | head -n 14"));
     let (buf, w, h) = render_bytes("01_ls_git_top", 130, 50, &b, 15.0);
@@ -70,7 +75,7 @@ fn vim_like_alt_screen() {
     s.check("alt_screen_active", p.terminal.is_alt_screen(), "");
     p.feed(b"\x1b[?1049l\x1b[?1l\x1b>");
     s.check("alt_screen_exit_restores_main", !p.terminal.is_alt_screen() && super::screen_text(&p.terminal) == main_before, format!("before={main_before:?}\nafter={:?}", super::screen_text(&p.terminal)));
-    s.check("no_scrollback_from_alt", p.terminal.scrollback.len() == 0, format!("{}", p.terminal.scrollback.len()));
+    s.check("no_scrollback_from_alt", p.terminal.scrollback.is_empty(), format!("{}", p.terminal.scrollback.len()));
     // render the alt screen frame too
     let mut v2 = Vec::new();
     v2.extend(b"\x1b[?1049h\x1b[2J\x1b[H");
@@ -152,7 +157,11 @@ fn sgr_scene() {
     s.check("colon_separated_truecolor_parsed", ok, format!("fg after CSI 38:2::255:100:0 m = {}", match c { crate::terminal::Color::Default => "Default".into(), crate::terminal::Color::Indexed(i) => format!("Indexed({i})"), crate::terminal::Color::Rgb(r, g, b) => format!("Rgb({r},{g},{b})") }));
     let mut p = pane(40, 2);
     p.feed(b"\x1b[9mX\x1b[53mY");
-    s.info("strike_attr", "SGR 9 (strikethrough) has no Attrs field: parser ignores it (grid.rs Attrs: bold,dim,italic,underline,reverse,hidden)");
+    s.check(
+        "sgr_9_strikethrough_tracked",
+        p.terminal.grid[0][0].strikethrough(),
+        "SGR 9 sets Cell::strikethrough() (grid.rs Attrs::strikethrough)",
+    );
     s.finish();
 }
 
@@ -162,7 +171,7 @@ fn h9_bold_italic_underline_pixels() {
     let mut s = Soft::new("render");
     let text = "Hello, Wxyz gjpqy 0123";
     let variants = [("plain", ""), ("bold", "\x1b[1m"), ("italic", "\x1b[3m"), ("underline", "\x1b[4m"), ("dim", "\x1b[2m"), ("reverse", "\x1b[7m"), ("bold_italic_ul", "\x1b[1;3;4m")];
-    let (plain, _, _) = render_bytes("", 30, 2, format!("{text}").as_bytes(), 18.0);
+    let (plain, _, _) = render_bytes("", 30, 2, text.as_bytes(), 18.0);
     for (name, sgr) in variants.iter().skip(1) {
         let (buf, w, h) = render_bytes("", 30, 2, format!("{sgr}{text}").as_bytes(), 18.0);
         let diff = buf.iter().zip(&plain).filter(|(a, b)| a != b).count();

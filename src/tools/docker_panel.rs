@@ -1,9 +1,11 @@
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::tools::bg_cmd::{run_spec_cancel, BgTask, CmdSpec};
 
 const DOCKER_TIMEOUT: Duration = Duration::from_secs(8);
+
+type DockerFetchResult = Result<(Vec<Container>, Vec<DockerImage>), String>;
 
 pub struct DockerPanel {
     pub visible: bool,
@@ -11,7 +13,8 @@ pub struct DockerPanel {
     images: Vec<DockerImage>,
     selected: usize,
     active_tab: usize,
-    task: BgTask<(Vec<Container>, Vec<DockerImage>)>,
+    error: Option<String>,
+    task: BgTask<DockerFetchResult>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -47,12 +50,18 @@ impl DockerPanel {
             images: Vec::new(),
             selected: 0,
             active_tab: 0,
+            error: None,
             task: BgTask::new(),
         }
     }
 
     pub fn is_loading(&self) -> bool {
         self.task.is_loading()
+    }
+
+    /// Cancel any in-flight Docker daemon query.
+    pub fn cancel(&mut self) {
+        self.task.cancel();
     }
 
     pub fn toggle(&mut self) {
@@ -66,21 +75,36 @@ impl DockerPanel {
 
     /// Kick off an asynchronous `docker ps` + `docker images` refresh.
     /// Never blocks the UI thread; call [`poll_async`] to adopt results.
+    /// Short-circuits `docker images` if `docker ps` fails, times out, or is cancelled.
     pub fn fetch(&mut self) {
+        self.error = None;
         self.task.spawn("docker-panel", true, move |cancel| {
-            let containers = fetch_containers(cancel);
-            let images = fetch_images(cancel);
-            (containers, images)
+            let containers = fetch_containers(cancel)?;
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Cancelled".into());
+            }
+            let images = fetch_images(cancel)?;
+            Ok((containers, images))
         });
     }
 
     /// Adopt completed background results. Returns `true` when state changed.
     pub fn poll_async(&mut self) -> bool {
-        let Some((containers, images)) = self.task.poll() else {
+        let Some(result) = self.task.poll() else {
             return false;
         };
-        self.containers = containers;
-        self.images = images;
+        match result {
+            Ok((containers, images)) => {
+                self.containers = containers;
+                self.images = images;
+                self.error = None;
+            }
+            Err(err) => {
+                self.containers.clear();
+                self.images.clear();
+                self.error = Some(err);
+            }
+        }
         let max = if self.active_tab == 0 {
             self.containers.len()
         } else {
@@ -169,11 +193,15 @@ impl DockerPanel {
         let running = self.containers.iter().filter(|c| c.running).count();
         let badge = if self.is_loading() {
             "loading".to_string()
+        } else if self.error.is_some() {
+            "error".to_string()
         } else {
             format!("{running} running")
         };
         let badge_tone = if self.is_loading() {
             Tone::Accent
+        } else if self.error.is_some() {
+            Tone::Danger
         } else if running > 0 {
             Tone::Success
         } else {
@@ -189,6 +217,11 @@ impl DockerPanel {
         cx.divider(body.x, body.y + tk.row_h, body.w);
         let content = Rect::new(body.x, body.y + tk.row_h + tk.sp.sm, body.w, body.h.saturating_sub(tk.row_h + tk.sp.sm));
         let vis = cx.rows_fit(content.h.saturating_sub(tk.row_h));
+
+        if let Some(ref err) = self.error {
+            cx.empty_state(content, "Docker unavailable", err);
+            return;
+        }
 
         if self.active_tab == 0 {
             if self.containers.is_empty() {
@@ -267,23 +300,37 @@ pub enum DockerAction {
     RunCommand(String),
 }
 
-fn fetch_containers(cancel: &AtomicBool) -> Vec<Container> {
-    let spec = CmdSpec::new("docker")
-        .args(["ps", "-a", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}"])
-        .timeout(DOCKER_TIMEOUT);
-    match run_spec_cancel(&spec, Some(cancel)) {
-        Ok(out) if out.success => parse_containers(&out.stdout_str()),
-        _ => Vec::new(),
+fn docker_err(out: &crate::tools::bg_cmd::CmdOutput) -> String {
+    let stderr = out.stderr_str();
+    let first = stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    if first.is_empty() {
+        format!("docker exited with status {:?}", out.code)
+    } else {
+        first.trim().to_string()
     }
 }
 
-fn fetch_images(cancel: &AtomicBool) -> Vec<DockerImage> {
+fn fetch_containers(cancel: &AtomicBool) -> Result<Vec<Container>, String> {
+    let spec = CmdSpec::new("docker")
+        .args(["ps", "-a", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}"])
+        .timeout(DOCKER_TIMEOUT);
+    let out = run_spec_cancel(&spec, Some(cancel))?;
+    if out.success {
+        Ok(parse_containers(&out.stdout_str()))
+    } else {
+        Err(docker_err(&out))
+    }
+}
+
+fn fetch_images(cancel: &AtomicBool) -> Result<Vec<DockerImage>, String> {
     let spec = CmdSpec::new("docker")
         .args(["images", "--format", "{{.ID}}\t{{.Repository}}\t{{.Tag}}\t{{.Size}}"])
         .timeout(DOCKER_TIMEOUT);
-    match run_spec_cancel(&spec, Some(cancel)) {
-        Ok(out) if out.success => parse_images(&out.stdout_str()),
-        _ => Vec::new(),
+    let out = run_spec_cancel(&spec, Some(cancel))?;
+    if out.success {
+        Ok(parse_images(&out.stdout_str()))
+    } else {
+        Err(docker_err(&out))
     }
 }
 

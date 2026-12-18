@@ -49,7 +49,13 @@ impl CompareView {
         match key {
             CompareKey::Escape => self.visible = false,
             CompareKey::Up => self.scroll = self.scroll.saturating_sub(1),
-            CompareKey::Down => self.scroll += 1,
+            CompareKey::Down => {
+                let max = self
+                    .diff_result
+                    .as_ref()
+                    .map_or(0, |d| d.lines.len().saturating_sub(1));
+                self.scroll = (self.scroll + 1).min(max);
+            }
         }
     }
 
@@ -155,5 +161,18 @@ mod qa_tests {
         each_theme("compare", |b, w, h, f, t| c.render(b, w, h, f, t));
         c.panels.truncate(1);
         each_theme("compare-one", |b, w, h, f, t| c.render(b, w, h, f, t));
+    }
+
+    #[test]
+    fn scroll_is_bounded_by_diff_lines() {
+        let mut c = CompareView::new();
+        c.diff_result = Some(diff("a\nb\nc", "a\nB\nc"));
+        let max = c.diff_result.as_ref().unwrap().lines.len().saturating_sub(1);
+        for _ in 0..100 {
+            c.handle_key(CompareKey::Down);
+        }
+        assert_eq!(c.scroll, max);
+        c.handle_key(CompareKey::Up);
+        assert_eq!(c.scroll, max.saturating_sub(1));
     }
 }
