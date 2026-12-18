@@ -130,9 +130,28 @@ fn run_outcome(text: &str, is_error: bool) -> Outcome {
     }
 }
 
+/// True when `line` is a JSON-RPC request for the short-lived `rift/agent_event` hook.
+pub fn is_agent_event(line: &str) -> bool {
+    Json::parse(line.trim())
+        .and_then(|msg| msg.get("method").and_then(Json::as_str).map(|m| m == crate::agents::inbox::METHOD))
+        .unwrap_or(false)
+}
+
 /// Handle one line from a client. `None` means nothing to send back
 /// (notifications, responses from the client).
 pub fn handle_line(sess: &mut Session, line: &str, backend: &dyn Backend, shared: &Shared) -> Option<String> {
+    handle_line_cancellable(sess, line, backend, shared, &|| false)
+}
+
+/// Like [`handle_line`], forwarding `disconnected` to [`Backend::call_cancellable`]
+/// so pending approvals abandon promptly when a client disconnects.
+pub fn handle_line_cancellable(
+    sess: &mut Session,
+    line: &str,
+    backend: &dyn Backend,
+    shared: &Shared,
+    disconnected: &(dyn Fn() -> bool + Sync),
+) -> Option<String> {
     let Some(msg) = Json::parse(line.trim()) else {
         return Some(error_response("null", PARSE_ERROR, "Parse error: not valid JSON"));
     };
@@ -163,10 +182,10 @@ pub fn handle_line(sess: &mut Session, line: &str, backend: &dyn Backend, shared
             result_response(&id, &initialize_result(version))
         }
         "ping" => result_response(&id, "{}"),
-        "tools/list" => result_response(&id, &format!(r#"{{"tools":{}}}"#, tools::tools_json(shared.allow_run))),
-        "tools/call" => tools_call(sess, &id, params, backend, shared),
+        "tools/list" => result_response(&id, &format!(r#"{{"tools":{}}}"#, tools::tools_json(shared.allow_run()))),
+        "tools/call" => tools_call(sess, &id, params, backend, shared, disconnected),
         "resources/list" => {
-            let r = backend.call(AppRequest::ListResources);
+            let r = backend.call_cancellable(AppRequest::ListResources, disconnected);
             if r.is_error {
                 error_response(&id, INTERNAL_ERROR, &r.text)
             } else {
@@ -176,7 +195,7 @@ pub fn handle_line(sess: &mut Session, line: &str, backend: &dyn Backend, shared
         "resources/templates/list" => {
             result_response(&id, &format!(r#"{{"resourceTemplates":{}}}"#, tools::resource_templates_json()))
         }
-        "resources/read" => resources_read(sess, &id, params, backend, shared),
+        "resources/read" => resources_read(sess, &id, params, backend, shared, disconnected),
         // `rift agent-event` (agent hooks): queued for Agent Mission Control, not an MCP tool.
         crate::agents::inbox::METHOD => match crate::agents::inbox::handle_request(params) {
             Ok(()) => result_response(&id, "{}"),
@@ -186,13 +205,20 @@ pub fn handle_line(sess: &mut Session, line: &str, backend: &dyn Backend, shared
     })
 }
 
-fn tools_call(sess: &Session, id: &str, params: &Json, backend: &dyn Backend, shared: &Shared) -> String {
+fn tools_call(
+    sess: &Session,
+    id: &str,
+    params: &Json,
+    backend: &dyn Backend,
+    shared: &Shared,
+    disconnected: &(dyn Fn() -> bool + Sync),
+) -> String {
     let started = Instant::now();
     let Some(name) = params.get("name").and_then(Json::as_str) else {
         return error_response(id, INVALID_PARAMS, "tools/call requires params.name");
     };
     let args = params.get("arguments").unwrap_or(&Json::Null);
-    let req = match tools::parse_call(name, args, shared.allow_run) {
+    let req = match tools::parse_call(name, args, shared.allow_run()) {
         Ok(r) => r,
         Err(CallError::UnknownTool) => {
             log(shared, sess, name, String::new(), Outcome::Error, started);
@@ -209,7 +235,7 @@ fn tools_call(sess: &Session, id: &str, params: &Json, backend: &dyn Backend, sh
     };
     let summary = describe(&req);
     let is_run = matches!(req, AppRequest::RunCommand { .. });
-    let reply = backend.call(req);
+    let reply = backend.call_cancellable(req, disconnected);
     let outcome = if is_run {
         run_outcome(&reply.text, reply.is_error)
     } else if reply.is_error {
@@ -225,7 +251,14 @@ fn tool_result(text: &str, is_error: bool) -> String {
     format!(r#"{{"content":[{{"type":"text","text":{}}}],"isError":{}}}"#, quote(text), is_error)
 }
 
-fn resources_read(sess: &Session, id: &str, params: &Json, backend: &dyn Backend, shared: &Shared) -> String {
+fn resources_read(
+    sess: &Session,
+    id: &str,
+    params: &Json,
+    backend: &dyn Backend,
+    shared: &Shared,
+    disconnected: &(dyn Fn() -> bool + Sync),
+) -> String {
     let started = Instant::now();
     let Some(uri) = params.get("uri").and_then(Json::as_str) else {
         return error_response(id, INVALID_PARAMS, "resources/read requires params.uri");
@@ -235,7 +268,7 @@ fn resources_read(sess: &Session, id: &str, params: &Json, backend: &dyn Backend
     };
     let req = AppRequest::ReadResource { pane_id, kind };
     let summary = describe(&req);
-    let reply = backend.call(req);
+    let reply = backend.call_cancellable(req, disconnected);
     log(shared, sess, "resources/read", summary, if reply.is_error { Outcome::Error } else { Outcome::Ok }, started);
     if reply.is_error {
         return error_response(id, RESOURCE_NOT_FOUND, &reply.text);
@@ -359,6 +392,16 @@ pub(crate) mod tests {
         let j = run(&mut s, &b, &never, r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_command","arguments":{"pane_id":0,"command":"ls"}}}"#).unwrap();
         assert_eq!(j.get("result").and_then(|r| r.get("isError")).and_then(Json::as_bool), Some(true));
         assert!(b.seen.lock().unwrap().is_empty());
+
+        // Live atomic update via set_allow_run flips tools/list and tools/call without restarting.
+        sh.set_allow_run(AllowRun::Never);
+        let j = run(&mut s, &b, &sh, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#).unwrap();
+        let tools = j.get("result").and_then(|r| r.get("tools")).and_then(Json::as_arr).unwrap();
+        assert!(!tools.iter().any(|t| t.get("name").and_then(Json::as_str) == Some("run_command")));
+        sh.set_allow_run(AllowRun::Ask);
+        let j = run(&mut s, &b, &sh, r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#).unwrap();
+        let tools = j.get("result").and_then(|r| r.get("tools")).and_then(Json::as_arr).unwrap();
+        assert!(tools.iter().any(|t| t.get("name").and_then(Json::as_str) == Some("run_command")));
     }
 
     #[test]

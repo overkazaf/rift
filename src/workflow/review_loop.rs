@@ -221,6 +221,16 @@ pub fn marker(round: u32) -> String {
     format!("[rift-review r{round}]")
 }
 
+/// Short standalone sentinel that closes a review prompt on its own line so
+/// wrapped prompt lines can never leak into the extracted reply.
+pub fn end_marker(round: u32) -> String {
+    format!("[/rift-review r{round}]")
+}
+
+fn end_marker_for(open_marker: &str) -> Option<String> {
+    open_marker.strip_prefix('[').map(|rest| format!("[/{rest}"))
+}
+
 /// Cut `s` to at most `max` bytes on a line boundary.
 pub fn cap_text(s: &str, max: usize) -> (String, bool) {
     if s.len() <= max {
@@ -246,9 +256,10 @@ pub fn review_prompt(task: &str, round: u32, max_rounds: u32, diff: &str) -> Str
         p.push_str("(The diff was truncated; read the files for the rest.)\n");
     }
     p.push_str(
-        "\nList concrete problems: bugs, missed requirements, missing tests, risky changes. Give the file and line, most important first, briefly. \
-         End with exactly one line: \"VERDICT: APPROVED\" if nothing needs fixing, otherwise \"VERDICT: CHANGES REQUESTED\".",
+        "\nList concrete problems: bugs, missed requirements, missing tests, risky changes. Give the file and line, most important first, briefly.\n\
+         End with exactly one line: \"VERDICT: APPROVED\" if nothing needs fixing, otherwise \"VERDICT: CHANGES REQUESTED\".\n",
     );
+    p.push_str(&end_marker(round));
     p
 }
 
@@ -268,7 +279,15 @@ pub fn parse_verdict(reply: &str) -> Verdict {
             let rest = rest.trim_start_matches(|c: char| c == ':' || c == '-' || c == '*' || c.is_whitespace());
             // The prompt itself spells out both options: an echo of it has "APPROVED" *if* ... skip those.
             if rest.starts_with("APPROVED") || rest.starts_with("LGTM") {
-                return if rest.contains("OTHERWISE") { continue } else { Verdict::Approved };
+                let tail = rest
+                    .strip_prefix("APPROVED")
+                    .or_else(|| rest.strip_prefix("LGTM"))
+                    .unwrap_or("")
+                    .trim_start_matches(|c: char| matches!(c, '"' | '\'' | '.' | '!' | '*' | '`') || c.is_whitespace());
+                if rest.contains("OTHERWISE") || tail.starts_with("IF ") {
+                    continue;
+                }
+                return Verdict::Approved;
             }
             if rest.starts_with("CHANGES") || rest.starts_with("REJECTED") || rest.starts_with("NEEDS") {
                 return Verdict::ChangesRequested;
@@ -308,18 +327,32 @@ fn unframe(s: &str) -> String {
     t.trim_end().to_string()
 }
 
-/// The reviewer's answer: the screen text below the last `marker` (the prompt's
-/// first line), without borders, status lines and the input box at the bottom.
-/// Falls back to the screen's last lines when the marker scrolled away.
+/// The reviewer's answer: the screen text below the prompt's closing sentinel
+/// (or below the last `marker` if no sentinel is present), without borders,
+/// status lines and the input box at the bottom.
+/// Falls back to the screen's last lines when both markers scrolled away.
 pub fn extract_reply(lines: &[String], marker: &str) -> String {
+    let end_tag = end_marker_for(marker);
     let start = lines.iter().rposition(|l| l.contains(marker));
     let from = match start {
-        // Skip the prompt itself: it runs until the "VERDICT" instruction (or a few lines).
+        // Skip the prompt itself: stop at the standalone closing sentinel (or legacy VERDICT line).
         Some(i) => {
-            let end = (i..lines.len()).find(|&j| lines[j].contains("VERDICT: CHANGES REQUESTED")).map_or(i + 1, |j| j + 1);
+            let end = end_tag
+                .as_deref()
+                .and_then(|tag| (i..lines.len()).find(|&j| lines[j].contains(tag)))
+                .or_else(|| (i..lines.len()).find(|&j| lines[j].contains("VERDICT: CHANGES REQUESTED")))
+                .map_or(i + 1, |j| j + 1);
             end.min(lines.len())
         }
-        None => lines.len().saturating_sub(60),
+        None => {
+            // Large diffs can scroll the opening marker off the top while the
+            // closing sentinel is still visible on screen.
+            if let Some(j) = end_tag.as_deref().and_then(|tag| lines.iter().rposition(|l| l.contains(tag))) {
+                (j + 1).min(lines.len())
+            } else {
+                lines.len().saturating_sub(60)
+            }
+        }
     };
     let mut out: Vec<String> = Vec::new();
     for raw in &lines[from..] {
@@ -548,6 +581,41 @@ mod tests {
         let r = extract_reply(&lines, "[rift-review r9]");
         assert!(r.contains("real answer"));
         assert_eq!(extract_reply(&[], "x"), "");
+    }
+
+    #[test]
+    fn wrapped_prompt_never_leaks_or_triggers_false_approved() {
+        let prompt = review_prompt("add a retry", 1, 3, DIFF);
+        assert!(prompt.lines().last() == Some(end_marker(1).as_str()));
+        // Wrap the prompt hard at 60 columns (like a 2-column split pane),
+        // splitting "VERDICT: APPROVED" and "VERDICT: CHANGES REQUESTED" across rows.
+        let mut lines: Vec<String> = Vec::new();
+        for raw in prompt.lines() {
+            if raw.is_empty() {
+                lines.push(String::new());
+                continue;
+            }
+            let chars: Vec<char> = raw.chars().collect();
+            for chunk in chars.chunks(60) {
+                lines.push(format!("> {}", chunk.iter().collect::<String>()));
+            }
+        }
+        // Reviewer replies without printing a verdict yet (or with unclear verdict):
+        // must NOT leak the prompt/diff or falsely parse APPROVED from the wrapped instruction!
+        lines.extend(screen("\n\u{25cf} Missing error handling on retry timeout."));
+        let reply = extract_reply(&lines, &marker(1));
+        assert_eq!(reply, "Missing error handling on retry timeout.");
+        assert!(!reply.contains("diff --git") && !reply.contains("VERDICT") && !reply.contains("rift-review"));
+        assert_eq!(parse_verdict(&reply), Verdict::Unclear);
+
+        // Even if the opening marker scrolled off the top, the closing sentinel still anchors extraction.
+        let scrolled = &lines[3..];
+        let reply2 = extract_reply(scrolled, &marker(1));
+        assert_eq!(reply2, "Missing error handling on retry timeout.");
+
+        // And even if a wrapped fragment of the prompt instruction somehow appears in text,
+        // parse_verdict refuses the conditional prompt echo.
+        assert_eq!(parse_verdict("\"VERDICT: APPROVED\" if nothing needs fixing,\notherwise \"VERDICT: CHANGES"), Verdict::Unclear);
     }
 
     #[test]

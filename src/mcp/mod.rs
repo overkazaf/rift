@@ -33,7 +33,7 @@ pub mod tools;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -53,6 +53,17 @@ impl AllowRun {
             "never" | "off" | "deny" | "no" => Some(Self::Never),
             _ => None,
         }
+    }
+
+    fn to_u8(self) -> u8 {
+        match self {
+            Self::Ask => 1,
+            Self::Never => 0,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        if v == 1 { Self::Ask } else { Self::Never }
     }
 }
 
@@ -78,8 +89,11 @@ pub const SUPPORTED_PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-
 pub const MAX_LINE_BYTES: usize = 1 << 20;
 /// Requests per second one client may make.
 pub const RATE_PER_SEC: u32 = 20;
-/// Concurrent clients served.
+/// Concurrent long-lived MCP clients served.
 pub const MAX_CLIENTS: usize = 8;
+/// Separate cap for short-lived `rift/agent_event` hook connections so
+/// long-lived MCP clients can never starve agent hooks.
+pub const MAX_HOOK_CLIENTS: usize = 32;
 /// `read_block` output cap.
 pub const MAX_BLOCK_BYTES: usize = 64 * 1024;
 /// `read_pane` / search output cap.
@@ -142,8 +156,9 @@ const MAX_ACTIVITY: usize = 200;
 
 /// State shared between the server threads and the UI.
 pub struct Shared {
-    pub allow_run: AllowRun,
+    allow_run: AtomicU8,
     clients: AtomicUsize,
+    hook_clients: AtomicUsize,
     next_client: AtomicU64,
     activity: Mutex<VecDeque<Activity>>,
 }
@@ -151,24 +166,46 @@ pub struct Shared {
 impl Shared {
     pub fn new(allow_run: AllowRun) -> Self {
         Self {
-            allow_run,
+            allow_run: AtomicU8::new(allow_run.to_u8()),
             clients: AtomicUsize::new(0),
+            hook_clients: AtomicUsize::new(0),
             next_client: AtomicU64::new(1),
             activity: Mutex::new(VecDeque::new()),
         }
+    }
+
+    pub fn allow_run(&self) -> AllowRun {
+        AllowRun::from_u8(self.allow_run.load(Ordering::Relaxed))
+    }
+
+    pub fn set_allow_run(&self, allow_run: AllowRun) {
+        self.allow_run.store(allow_run.to_u8(), Ordering::Relaxed);
     }
 
     pub fn clients(&self) -> usize {
         self.clients.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn client_connected(&self) -> u64 {
-        self.clients.fetch_add(1, Ordering::Relaxed);
-        self.next_client.fetch_add(1, Ordering::Relaxed)
+    pub(crate) fn try_connect_client(&self) -> Option<u64> {
+        self.clients
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_CLIENTS).then_some(n + 1))
+            .ok()
+            .map(|_| self.next_client.fetch_add(1, Ordering::Relaxed))
     }
 
     pub(crate) fn client_gone(&self) {
-        let _ = self.clients.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(1)));
+        let _ = self.clients.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_sub(1)));
+    }
+
+    pub(crate) fn try_connect_hook(&self) -> Option<u64> {
+        self.hook_clients
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_HOOK_CLIENTS).then_some(n + 1))
+            .ok()
+            .map(|_| self.next_client.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub(crate) fn hook_gone(&self) {
+        let _ = self.hook_clients.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_sub(1)));
     }
 
     pub fn log(&self, a: Activity) {
@@ -225,4 +262,10 @@ impl Reply {
 /// thread. The real implementation is [`host::ChannelBackend`]; tests use fakes.
 pub trait Backend: Send + Sync {
     fn call(&self, req: AppRequest) -> Reply;
+
+    /// Like [`call`], but allows stopping early and abandoning pending
+    /// approvals when the client connection drops (`disconnected()` returns true).
+    fn call_cancellable(&self, req: AppRequest, _disconnected: &(dyn Fn() -> bool + Sync)) -> Reply {
+        self.call(req)
+    }
 }
