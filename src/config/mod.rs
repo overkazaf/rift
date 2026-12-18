@@ -22,7 +22,33 @@ pub fn rift_dir() -> Option<PathBuf> {
 /// Atomically write `bytes` to `path` via a PID- and sequence-unique temporary
 /// file in the same directory followed by `rename`, avoiding partial writes and
 /// multi-instance `.tmp` filename races.
+///
+/// On Unix, preserves existing file permissions and always enforces `0600` on
+/// `config.toml` so secrets such as `[llm] api_key` are never downgraded to
+/// world-readable permissions.
+#[allow(dead_code)] // public atomic writer preserved for config/tools callers
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        if path.file_name().and_then(|n| n.to_str()) == Some("config.toml") {
+            Some(0o600)
+        } else {
+            std::fs::metadata(path).ok().map(|m| m.permissions().mode() & 0o777)
+        }
+    };
+    #[cfg(not(unix))]
+    let mode: Option<u32> = None;
+    write_atomic_inner(path, bytes, mode)
+}
+
+/// Like [`write_atomic`], enforcing explicit Unix file permissions (`mode`,
+/// e.g. `0o600`) on the created temp file before renaming it into place.
+pub fn write_atomic_mode(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+    write_atomic_inner(path, bytes, Some(mode))
+}
+
+fn write_atomic_inner(path: &Path, bytes: &[u8], mode: Option<u32>) -> std::io::Result<()> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -33,11 +59,33 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("rift");
     let tmp = path.with_file_name(format!(".{fname}.{pid}.{seq}.tmp"));
-    let res = std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, path));
-    if res.is_err() {
+
+    let write_res: std::io::Result<()> = (|| {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(m) = mode {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(m);
+        }
+        let mut f = opts.open(&tmp)?;
+        #[cfg(unix)]
+        if let Some(m) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(m))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        f.write_all(bytes)?;
+        f.flush()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if write_res.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    res
+    write_res
 }
 
 pub fn mod_key() -> &'static str {
@@ -565,67 +613,177 @@ pub fn resolve_font_path(config: &Config) -> String {
     find_font_path()
 }
 
-/// Is `path` a regular file that parses as a font (TTF/OTF/TTC)?
+/// Is `path` a regular file with a valid TTF/OTF/TTC header?
+/// Reads only the 12-byte header instead of slurping multi-megabyte `.ttc`
+/// collections that `FontManager` is about to load right afterward.
 fn font_file_ok(path: &str) -> bool {
+    use std::io::Read;
     let p = std::path::Path::new(path);
     if !p.is_file() {
         return false;
     }
-    match std::fs::read(p) {
-        Ok(data) => ttf_parser::Face::parse(&data, 0).is_ok(),
-        Err(_) => false,
+    let Ok(mut f) = std::fs::File::open(p) else { return false };
+    let Ok(meta) = f.metadata() else { return false };
+    let file_len = meta.len();
+    if file_len < 12 {
+        return false;
+    }
+    let mut hdr = [0u8; 12];
+    if f.read_exact(&mut hdr).is_err() {
+        return false;
+    }
+    match &hdr[0..4] {
+        // TrueType / OpenType single-face sfnt
+        [0x00, 0x01, 0x00, 0x00] | b"OTTO" | b"true" | b"typ1" => {
+            let num_tables = u16::from_be_bytes([hdr[4], hdr[5]]) as u64;
+            num_tables > 0 && file_len >= 12 + num_tables * 16
+        }
+        // TrueType Collection (.ttc)
+        b"ttcf" => {
+            let ver = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+            let num_fonts = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as u64;
+            (ver == 0x0001_0000 || ver == 0x0002_0000)
+                && num_fonts > 0
+                && file_len >= 12 + num_fonts * 4
+        }
+        _ => false,
     }
 }
 
 fn find_font_by_name(name: &str) -> Option<String> {
-    let search_dirs = [
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        search_dirs.push(home.join("Library").join("Fonts"));
+        search_dirs.push(home.join(".local").join("share").join("fonts"));
+        search_dirs.push(home.join(".fonts"));
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        search_dirs.push(PathBuf::from(local).join("Microsoft").join("Windows").join("Fonts"));
+    }
+    for dir in [
         "/Library/Fonts",
         "/System/Library/Fonts",
         "/System/Library/Fonts/Supplemental",
         "/usr/share/fonts",
-        "/usr/share/fonts/truetype",
         "/usr/local/share/fonts",
-    ];
-    if let Ok(home) = std::env::var("HOME") {
-        let user_fonts = format!("{home}/Library/Fonts");
-        if std::path::Path::new(&user_fonts).exists() {
-            if let Some(found) = search_dir_for_font(&user_fonts, name) {
-                return Some(found);
-            }
-        }
+        #[cfg(target_os = "windows")]
+        r"C:\Windows\Fonts",
+    ] {
+        search_dirs.push(PathBuf::from(dir));
     }
     for dir in &search_dirs {
-        if let Some(found) = search_dir_for_font(dir, name) {
-            return Some(found);
+        if let Some(dir_str) = dir.to_str() {
+            if let Some(found) = search_dir_for_font(dir_str, name) {
+                return Some(found);
+            }
         }
     }
     None
 }
 
+/// Rank how well a font filename matches `name_lower` (stripped of spaces/hyphens/underscores).
+/// Lower score is better; Regular/plain styles strongly beat Bold/Italic/BoldItalic.
+fn rank_font_candidate(file_name_lower: &str, name_lower: &str) -> Option<u32> {
+    let stem = file_name_lower
+        .strip_suffix(".ttf")
+        .or_else(|| file_name_lower.strip_suffix(".otf"))
+        .or_else(|| file_name_lower.strip_suffix(".ttc"))?;
+    let stem_compact: String = stem.chars().filter(|c| !matches!(c, ' ' | '-' | '_')).collect();
+    if !stem_compact.contains(name_lower) {
+        return None;
+    }
+
+    let base_tier: u32 = if stem_compact == name_lower || stem_compact == format!("{name_lower}regular") {
+        0
+    } else if stem_compact == format!("{name_lower}nfregular")
+        || stem_compact == format!("{name_lower}nerdfontregular")
+        || stem_compact == format!("{name_lower}nerdfontmonoregular")
+    {
+        10
+    } else if stem_compact == format!("{name_lower}nf")
+        || stem_compact == format!("{name_lower}nerdfont")
+        || stem_compact == format!("{name_lower}nerdfontmono")
+    {
+        15
+    } else if stem_compact.starts_with(name_lower) {
+        20
+    } else {
+        40
+    };
+
+    // Inspect the remainder after `name_lower` (or full stem) for style modifiers
+    // so e.g. `Regular` always ranks ahead of `Medium`, `Bold`, `Italic`, `BoldItalic`.
+    let rest = stem_compact.split_once(name_lower).map_or(stem_compact.as_str(), |(_, r)| r);
+    let has_italic = rest.contains("italic") || rest.contains("oblique") || rest.contains("slanted");
+    let has_bold = rest.contains("bold") || rest.contains("heavy") || rest.contains("black") || rest.contains("extrabold") || rest.contains("semibold") || rest.contains("demibold");
+    let has_light = rest.contains("light") || rest.contains("thin");
+    let has_medium = rest.contains("medium");
+    let has_regular = rest.contains("regular") || rest.contains("book") || rest.contains("normal") || rest.contains("roman");
+
+    let mut style_penalty: u32 = 0;
+    if has_italic {
+        style_penalty += 200;
+    }
+    if has_bold {
+        style_penalty += 100;
+    }
+    if has_light {
+        style_penalty += 40;
+    }
+    if has_medium {
+        style_penalty += 20;
+    }
+    if !has_regular && style_penalty == 0 && !rest.is_empty() && rest != "nf" && rest != "nerdfont" && rest != "nerdfontmono" {
+        style_penalty += 5;
+    }
+
+    Some(base_tier + style_penalty)
+}
+
 fn search_dir_for_font(dir: &str, name: &str) -> Option<String> {
+    const MAX_DEPTH: usize = 4;
     let dir_path = std::path::Path::new(dir);
-    if !dir_path.exists() { return None; }
-    let name_lower = name.to_lowercase().replace(' ', "");
-    let variants = [
-        format!("{name_lower}-regular"),
-        name_lower.clone(),
-        format!("{name_lower}-medium"),
-        format!("{name_lower}nf-regular"),
-        format!("{name_lower}nf"),
-    ];
-    let entries = std::fs::read_dir(dir_path).ok()?;
-    for entry in entries.flatten() {
-        let file_name = entry.file_name().to_string_lossy().to_lowercase();
-        if !file_name.ends_with(".ttf") && !file_name.ends_with(".otf") && !file_name.ends_with(".ttc") {
-            continue;
-        }
-        for variant in &variants {
-            if file_name.contains(variant.as_str()) {
-                return Some(entry.path().display().to_string());
+    if !dir_path.is_dir() {
+        return None;
+    }
+    let name_lower: String = name.to_lowercase().chars().filter(|c| !matches!(c, ' ' | '-' | '_')).collect();
+    if name_lower.is_empty() {
+        return None;
+    }
+
+    let mut best: Option<(u32, usize, String)> = None;
+    let mut stack: Vec<(PathBuf, usize)> = vec![(dir_path.to_path_buf(), 0)];
+    while let Some((cur, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_dir() {
+                if depth < MAX_DEPTH {
+                    stack.push((path, depth + 1));
+                }
+                continue;
+            }
+            if !ft.is_file() && !ft.is_symlink() {
+                continue;
+            }
+            let file_name = entry.file_name().to_string_lossy().to_lowercase();
+            let Some(score) = rank_font_candidate(&file_name, &name_lower) else {
+                continue;
+            };
+            let path_str = path.display().to_string();
+            let key = (score, file_name.len(), path_str);
+            let better = match &best {
+                None => true,
+                Some(prev) => key < *prev,
+            };
+            if better {
+                best = Some(key);
             }
         }
     }
-    None
+    best.map(|(_, _, p)| p)
 }
 
 pub fn find_font_path() -> String {
@@ -711,6 +869,70 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
         assert!(rift_dir().is_some());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "config.toml must always be 0600, got {mode:o}");
+
+            // Non-config file preserves existing restrictive permissions.
+            let other = dir.join("nested").join("notes.txt");
+            std::fs::write(&other, b"old").unwrap();
+            std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o640)).unwrap();
+            write_atomic(&other, b"new").unwrap();
+            let other_mode = std::fs::metadata(&other).unwrap().permissions().mode() & 0o777;
+            assert_eq!(other_mode, 0o640, "existing permissions must be preserved");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_dir_for_font_scans_recursively_and_prefers_regular_over_bold_italic() {
+        let dir = std::env::temp_dir().join(format!("rift-font-rank-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("truetype").join("foomono");
+        std::fs::create_dir_all(&sub).unwrap();
+        for name in [
+            "FooMono-BoldItalic.ttf",
+            "FooMono-Bold.ttf",
+            "FooMono-Italic.ttf",
+            "FooMono-Light.ttf",
+            "FooMono-Medium.ttf",
+            "FooMono-Regular.ttf",
+        ] {
+            std::fs::write(sub.join(name), b"stub").unwrap();
+        }
+        let found = search_dir_for_font(dir.to_str().unwrap(), "Foo Mono").expect("font found");
+        assert!(found.ends_with("FooMono-Regular.ttf"), "expected Regular, got {found}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn font_file_ok_checks_header_without_full_parse() {
+        let dir = std::env::temp_dir().join(format!("rift-font-hdr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("not_a_font.ttf");
+        std::fs::write(&bad, b"hello plain text not a font").unwrap();
+        assert!(!font_file_ok(bad.to_str().unwrap()));
+
+        // Minimal valid TrueType sfnt header (1 table = 12 + 16 = 28 bytes).
+        let ttf = dir.join("ok.ttf");
+        let mut ttf_bytes = vec![0u8; 28];
+        ttf_bytes[0..4].copy_from_slice(&[0x00, 0x01, 0x00, 0x00]);
+        ttf_bytes[4..6].copy_from_slice(&1u16.to_be_bytes());
+        std::fs::write(&ttf, &ttf_bytes).unwrap();
+        assert!(font_file_ok(ttf.to_str().unwrap()));
+
+        // Minimal valid TTC header (version 1.0, 2 fonts = 12 + 8 = 20 bytes).
+        let ttc = dir.join("ok.ttc");
+        let mut ttc_bytes = vec![0u8; 20];
+        ttc_bytes[0..4].copy_from_slice(b"ttcf");
+        ttc_bytes[4..8].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        ttc_bytes[8..12].copy_from_slice(&2u32.to_be_bytes());
+        std::fs::write(&ttc, &ttc_bytes).unwrap();
+        assert!(font_file_ok(ttc.to_str().unwrap()));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

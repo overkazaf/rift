@@ -9,7 +9,7 @@
 //! * fish - `fish --login --init-command 'source <rift.fish>'`.
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::Mutex;
 
 use portable_pty::CommandBuilder;
 
@@ -68,20 +68,29 @@ pub fn install_scripts(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Install once per process; returns the script directory on success.
-fn installed_dir() -> Option<&'static PathBuf> {
-    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let dir = shell_dir()?;
-        match install_scripts(&dir) {
-            Ok(()) => Some(dir),
-            Err(e) => {
-                log::warn!("shell integration: cannot write {}: {e}", dir.display());
-                None
-            }
+/// Install scripts into [`shell_dir`], caching the successfully installed
+/// directory so repeated pane spawns don't re-write files, without permanently
+/// caching transient failures (e.g. a previously read-only config path).
+fn installed_dir() -> Option<PathBuf> {
+    static CACHED: Mutex<Option<PathBuf>> = Mutex::new(None);
+    let dir = shell_dir()?;
+    if let Ok(guard) = CACHED.lock() {
+        if guard.as_ref() == Some(&dir) {
+            return Some(dir);
         }
-    })
-    .as_ref()
+    }
+    match install_scripts(&dir) {
+        Ok(()) => {
+            if let Ok(mut guard) = CACHED.lock() {
+                *guard = Some(dir.clone());
+            }
+            Some(dir)
+        }
+        Err(e) => {
+            log::warn!("shell integration: cannot write {}: {e}", dir.display());
+            None
+        }
+    }
 }
 
 /// Build the command that launches the user's shell, with integration
@@ -90,9 +99,13 @@ pub fn build_shell_command() -> CommandBuilder {
     let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty());
     let kind = shell.as_deref().and_then(Shell::detect);
     let disabled = std::env::var_os("RIFT_NO_SHELL_INTEGRATION").is_some();
-
     let dir = if disabled || kind.is_none() { None } else { installed_dir() };
-    let mut cmd = match (kind, dir, shell.as_deref()) {
+    build_shell_command_for(shell.as_deref(), dir.as_deref())
+}
+
+fn build_shell_command_for(shell: Option<&str>, dir: Option<&Path>) -> CommandBuilder {
+    let kind = shell.and_then(Shell::detect);
+    let mut cmd = match (kind, dir, shell) {
         (Some(Shell::Bash), Some(dir), Some(path)) => {
             let mut c = CommandBuilder::new(path);
             c.arg("--rcfile");
@@ -107,7 +120,17 @@ pub fn build_shell_command() -> CommandBuilder {
             c.arg(format!("source {}", fish_quote(&dir.join("fish").join("rift.fish"))));
             c
         }
-        // zsh (and everything else): default program, i.e. a login shell.
+        // Zsh (with or without integration) and disabled/failed bash/fish:
+        // honor `$SHELL` explicitly as a login shell instead of falling back
+        // to `new_default_prog()` (which ignores `$SHELL` via passwd lookup).
+        (Some(Shell::Zsh | Shell::Bash | Shell::Fish), _, Some(path)) => {
+            let mut c = CommandBuilder::new(path);
+            c.arg("-l");
+            c
+        }
+        // Any other configured `$SHELL` (e.g. /bin/sh, nu, tcsh): launch it directly.
+        (_, _, Some(path)) => CommandBuilder::new(path),
+        // `$SHELL` unset/empty: fall back to the OS account's default login shell.
         _ => CommandBuilder::new_default_prog(),
     };
 
@@ -160,5 +183,32 @@ mod tests {
     #[test]
     fn fish_quoting() {
         assert_eq!(fish_quote(Path::new("/a b/it's")), "'/a b/it\\'s'");
+    }
+
+    #[test]
+    fn fish_integration_unescapes_slashes_in_osc7() {
+        // `string escape --style=url` encodes `/` as `%2F`; rift.fish must restore
+        // `/` so `parse_file_uri` sees `file://host/path`.
+        assert!(
+            FISH_INIT.contains("string replace") && FISH_INIT.contains("%2f"),
+            "rift.fish must unescape %2F to / for OSC 7"
+        );
+    }
+
+    #[test]
+    fn build_shell_command_honors_shell_env_when_integration_disabled_or_failed() {
+        // Integration disabled or script install failed (`dir = None`):
+        // must launch `$SHELL` instead of `new_default_prog()`.
+        let bash_cmd = build_shell_command_for(Some("/bin/bash"), None);
+        let argv = bash_cmd.get_argv();
+        assert_eq!(argv.first().and_then(|s| s.to_str()), Some("/bin/bash"));
+        assert!(argv.iter().any(|s| s.to_str() == Some("-l")));
+
+        let fish_cmd = build_shell_command_for(Some("/opt/homebrew/bin/fish"), None);
+        assert_eq!(fish_cmd.get_argv().first().and_then(|s| s.to_str()), Some("/opt/homebrew/bin/fish"));
+
+        let sh_cmd = build_shell_command_for(Some("/bin/sh"), None);
+        assert_eq!(sh_cmd.get_argv().first().and_then(|s| s.to_str()), Some("/bin/sh"));
+        assert!(!sh_cmd.get_argv().iter().any(|s| s.to_str() == Some("-l")));
     }
 }

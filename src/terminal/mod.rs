@@ -115,11 +115,14 @@ pub struct Terminal {
     pub scroll_bottom: usize,
 
     pub app_cursor_keys: bool,
+    pub(crate) app_keypad: bool,
     pub title: Option<String>,
     pub bell: bool,
     pub response_queue: Vec<Vec<u8>>,
 
     saved: SavedCursor,
+    saved_alt: SavedCursor,
+    main_scroll_region: (usize, usize),
     alt_grid: Grid,
     alt_cursor: (usize, usize),
     using_alt_screen: bool,
@@ -129,6 +132,14 @@ pub struct Terminal {
     pub scrollback: std::collections::VecDeque<Vec<Cell>>,
     max_scrollback: usize,
     pub scroll_offset: usize,
+    /// When `true`, new output snaps `scroll_offset` back to the live bottom;
+    /// when `false` (default), scrolled-up viewports stay pinned on their text.
+    pub scroll_on_output: bool,
+    /// Monotonic count of lines evicted from the front of `scrollback ++ grid`.
+    evicted_lines: u64,
+    /// Monotonic epoch bumped whenever absolute selection coordinates become
+    /// invalid (width-changing reflow, alt-screen switch, clear_scrollback/buffer, RIS).
+    selection_epoch: u64,
 
     pub mouse_mode: MouseMode,
     pub mouse_encoding: MouseEncoding,
@@ -197,9 +208,11 @@ pub struct Terminal {
     pen_x: u16,
     pen_link: u16,
     pen_ulc: Option<Color>,
+    pen_recycle_gen: u64,
     /// Per-terminal mirror of interned `Extra` entries created by this terminal,
     /// enabling lock-free, zero-allocation borrowing via [`Terminal::cell_extra`].
     pub(crate) local_extras: std::collections::HashMap<u16, grid::Extra>,
+    local_extras_gen: u64,
     /// Monotonic counter bumped on any scroll operation (content or viewport).
     scroll_gen: u64,
     /// Net full-screen scroll lines since the last [`Terminal::take_scroll_delta`]
@@ -242,10 +255,13 @@ impl Terminal {
             scroll_top: 0,
             scroll_bottom: rows - 1,
             app_cursor_keys: false,
+            app_keypad: false,
             title: None,
             bell: false,
             response_queue: Vec::new(),
             saved: SavedCursor::default(),
+            saved_alt: SavedCursor::default(),
+            main_scroll_region: (0, rows - 1),
             alt_grid,
             alt_cursor: (0, 0),
             using_alt_screen: false,
@@ -254,6 +270,9 @@ impl Terminal {
             scrollback: std::collections::VecDeque::new(),
             max_scrollback: 10000,
             scroll_offset: 0,
+            scroll_on_output: false,
+            evicted_lines: 0,
+            selection_epoch: 0,
             mouse_mode: MouseMode::None,
             mouse_encoding: MouseEncoding::Default,
             cursor_style: CursorStyle::Block,
@@ -300,7 +319,9 @@ impl Terminal {
             pen_x: 0,
             pen_link: 0,
             pen_ulc: None,
+            pen_recycle_gen: grid::extra_recycle_gen(),
             local_extras: std::collections::HashMap::new(),
+            local_extras_gen: grid::extra_recycle_gen(),
             scroll_gen: 0,
             scroll_delta: 0,
             scroll_shift_valid: false,
@@ -308,14 +329,54 @@ impl Terminal {
         }
     }
 
+    /// Refresh `local_extras` if the global `Interner` recycled slots since our
+    /// last sync (rare: only after >65,535 unique extras in one process).
+    pub(crate) fn refresh_local_extras_if_recycled(&mut self) {
+        let cur_gen = grid::extra_recycle_gen();
+        if self.local_extras_gen == cur_gen {
+            return;
+        }
+        self.local_extras_gen = cur_gen;
+        let ids: Vec<u16> = self.local_extras.keys().copied().collect();
+        for id in ids {
+            match grid::extra_entry(id) {
+                Some(e) => {
+                    self.local_extras.insert(id, e);
+                }
+                None => {
+                    self.local_extras.remove(&id);
+                }
+            }
+        }
+    }
+
+    /// Ensure interned extra `id` is mirrored in `self.local_extras`.
+    #[inline]
+    pub(crate) fn sync_local_extra_id(&mut self, id: u16) {
+        if id == 0 {
+            return;
+        }
+        self.refresh_local_extras_if_recycled();
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.local_extras.entry(id) {
+            if let Some(e) = grid::extra_entry(id) {
+                slot.insert(e);
+            }
+        }
+    }
+
     /// Extra id (hyperlink + SGR 58 colour) for newly written cells.
     #[inline]
     pub(crate) fn pen_extra(&mut self) -> u16 {
-        if self.pen_link != self.cur_link || self.pen_ulc != self.attrs.underline_color {
+        let cur_gen = grid::extra_recycle_gen();
+        if self.pen_link != self.cur_link
+            || self.pen_ulc != self.attrs.underline_color
+            || (self.pen_x != 0 && self.pen_recycle_gen != cur_gen)
+        {
             self.pen_link = self.cur_link;
             self.pen_ulc = self.attrs.underline_color;
             let id = grid::intern_extra("", self.cur_link, self.pen_ulc).unwrap_or(0);
             self.pen_x = id;
+            self.pen_recycle_gen = grid::extra_recycle_gen();
             if id != 0 {
                 self.record_local_extra(id, "", self.cur_link, self.pen_ulc);
             }
@@ -328,6 +389,7 @@ impl Terminal {
         if id == 0 {
             return;
         }
+        self.refresh_local_extras_if_recycled();
         let ulc_packed = grid::pack_ulc(ulc);
         if let Some(existing) = self.local_extras.get(&id) {
             if existing.link == link && existing.ulc_packed == ulc_packed && existing.cluster == cluster {
@@ -351,10 +413,29 @@ impl Terminal {
         if id == 0 {
             return ExtraRef::EMPTY;
         }
-        if let Some(e) = self.local_extras.get(&id) {
-            return ExtraRef { cluster: e.cluster.as_str(), link: e.link, ulc: e.ulc };
+        let fresh = self.local_extras_gen == grid::extra_recycle_gen();
+        if fresh {
+            if let Some(e) = self.local_extras.get(&id) {
+                grid::touch_extra_slot(id);
+                return ExtraRef { cluster: e.cluster.as_str(), link: e.link, ulc: e.ulc };
+            }
         }
-        ExtraRef::EMPTY
+        // Fallback when a cell was mutated outside Terminal or after global slot
+        // recycling: read accurate link/ulc directly and verify any cached cluster.
+        let link = cell.link();
+        let ulc = cell.underline_color();
+        let cluster = if fresh {
+            self.local_extras.get(&id).map_or("", |e| e.cluster.as_str())
+        } else if let Some(e) = self.local_extras.get(&id) {
+            if grid::with_extra(id, |g| g.cluster == e.cluster).unwrap_or(false) {
+                e.cluster.as_str()
+            } else {
+                ""
+            }
+        } else {
+            ""
+        };
+        ExtraRef { cluster, link, ulc }
     }
 
     /// Lock-free OSC 8 hyperlink id lookup for a cell belonging to this terminal.
@@ -364,8 +445,11 @@ impl Terminal {
         if id == 0 {
             return 0;
         }
-        if let Some(e) = self.local_extras.get(&id) {
-            return e.link;
+        if self.local_extras_gen == grid::extra_recycle_gen() {
+            if let Some(e) = self.local_extras.get(&id) {
+                grid::touch_extra_slot(id);
+                return e.link;
+            }
         }
         cell.link()
     }
@@ -378,8 +462,11 @@ impl Terminal {
         if id == 0 {
             return None;
         }
-        if let Some(e) = self.local_extras.get(&id) {
-            return e.ulc;
+        if self.local_extras_gen == grid::extra_recycle_gen() {
+            if let Some(e) = self.local_extras.get(&id) {
+                grid::touch_extra_slot(id);
+                return e.ulc;
+            }
         }
         cell.underline_color()
     }
@@ -388,14 +475,53 @@ impl Terminal {
     #[allow(dead_code)]
     #[inline]
     pub fn cell_cluster(&self, cell: &Cell) -> &str {
-        let id = cell.extra_id();
-        if id == 0 {
-            return "";
+        self.cell_extra(cell).cluster
+    }
+
+    /// Monotonic count of lines evicted from the front of `scrollback ++ grid`.
+    #[allow(dead_code)] // Phase-3 hook for Selection::sync_terminal
+    #[inline]
+    pub fn evicted_lines(&self) -> u64 {
+        self.evicted_lines
+    }
+
+    /// Monotonic epoch bumped whenever absolute selection coordinates are
+    /// invalidated (width-changing reflow, alt-screen switch, clear_scrollback/buffer, RIS).
+    #[allow(dead_code)] // Phase-3 hook for Selection::sync_terminal
+    #[inline]
+    pub fn selection_epoch(&self) -> u64 {
+        self.selection_epoch
+    }
+
+    #[inline]
+    pub(crate) fn invalidate_selection(&mut self) {
+        self.selection_epoch = self.selection_epoch.wrapping_add(1);
+    }
+
+    /// Record that `n` lines were dropped from the top of `scrollback ++ grid`
+    /// and shift blocks, semantic marks, and inline TUI frame tracking together.
+    pub(crate) fn shift_top_lines(&mut self, n: usize) {
+        if n == 0 {
+            return;
         }
-        if let Some(e) = self.local_extras.get(&id) {
-            return e.cluster.as_str();
+        self.evicted_lines = self.evicted_lines.saturating_add(n as u64);
+        self.blocks.shift_lines(n);
+        self.shift_marks(n);
+        self.shift_frame_top(n);
+    }
+
+    fn shift_marks(&mut self, n: usize) {
+        if n == 0 {
+            return;
         }
-        ""
+        self.marks.retain_mut(|m| {
+            if m.line < n {
+                false
+            } else {
+                m.line -= n;
+                true
+            }
+        });
     }
 
     // ── Dirty / scroll damage tracking (for incremental CPU & GPU renderers) ──
@@ -489,7 +615,9 @@ impl Terminal {
         let c = if charset == Charset::LineDrawing { map_line_drawing(c) } else { c };
         let ascii = (' '..='~').contains(&c);
 
-        self.scroll_offset = 0;
+        if self.scroll_on_output && self.scroll_offset != 0 {
+            self.scroll_to_bottom();
+        }
 
         // Combining marks, variation selectors, ZWJ sequences, skin tones and
         // regional-indicator pairs join the previous cell instead of advancing.
@@ -516,17 +644,27 @@ impl Terminal {
             }
         }
 
-        // Insert mode: shift existing chars right before writing
+        // Insert mode: shift existing chars right before writing, repairing
+        // any wide char split at `cursor_col` or pushed off the right edge.
         if self.insert_mode {
             let r = self.cursor_row;
-            let row = &mut self.grid.rows[r];
-            for _ in 0..char_width {
-                if self.cursor_col < row.len() {
-                    row.pop();
-                    row.insert(self.cursor_col, Cell::default());
+            let cols = self.cols;
+            let col = self.cursor_col;
+            let shift = char_width.min(cols - col);
+            if shift > 0 {
+                let row = &mut self.grid.rows[r];
+                if col > 0 && row[col].c == '\0' && !row[col].is_spacer() {
+                    row[col - 1] = Cell::default();
+                    row[col] = Cell::default();
                 }
+                let cut = cols - shift;
+                if cut > col && row[cut].c == '\0' && !row[cut].is_spacer() {
+                    row[cut - 1] = Cell::default();
+                }
+                row[col..].rotate_right(shift);
+                row[col..col + shift].fill(Cell::default());
+                self.grid.raise(r, cols);
             }
-            self.grid.raise(r, self.cols);
         }
 
         let col = self.cursor_col;
@@ -534,24 +672,31 @@ impl Terminal {
         let cell = Cell::with_pen(c, self.fg, self.bg, self.attrs.bits(), x);
         let cols = self.cols;
         let r = self.cursor_row;
-        let row = &mut self.grid.rows[r];
-        // Overwriting the right half of a wide char orphans its left half.
-        // (An end-of-row spacer is not the right half of anything.)
-        if row[col].c == '\0' && !row[col].is_spacer() && col > 0 {
-            row[col - 1].c = ' ';
-            row[col - 1].clear_cluster();
+        let mut cleared_extra = 0u16;
+        {
+            let row = &mut self.grid.rows[r];
+            // Overwriting the right half of a wide char orphans its left half.
+            // (An end-of-row spacer is not the right half of anything.)
+            if row[col].c == '\0' && !row[col].is_spacer() && col > 0 {
+                row[col - 1].c = ' ';
+                row[col - 1].clear_cluster();
+                cleared_extra = row[col - 1].extra_id();
+            }
+            row[col] = cell;
+            // Wide char: mark next cell as continuation placeholder
+            if char_width == 2 && col + 1 < cols {
+                let mut cont = cell;
+                cont.c = '\0';
+                row[col + 1] = cont;
+            }
+            // Overwriting the left half of a wide char orphans its continuation.
+            let after = col + char_width;
+            if after < cols && row[after].c == '\0' && !row[after].is_spacer() {
+                row[after].c = ' ';
+            }
         }
-        row[col] = cell;
-        // Wide char: mark next cell as continuation placeholder
-        if char_width == 2 && col + 1 < cols {
-            let mut cont = cell;
-            cont.c = '\0';
-            row[col + 1] = cont;
-        }
-        // Overwriting the left half of a wide char orphans its continuation.
-        let after = col + char_width;
-        if after < cols && row[after].c == '\0' && !row[after].is_spacer() {
-            row[after].c = ' ';
+        if cleared_extra != 0 {
+            self.sync_local_extra_id(cleared_extra);
         }
         self.grid.raise(r, (col + char_width).min(cols));
         self.last_printed = Some(c);
@@ -658,7 +803,11 @@ impl Terminal {
             cont.c = '\0';
             cont.clear_cluster();
             cont.set_wrap(false);
+            let cont_x = cont.extra_id();
             self.grid.rows[r][col + 1] = cont;
+            if cont_x != 0 {
+                self.sync_local_extra_id(cont_x);
+            }
             self.grid.raise(r, (col + 2).min(self.cols));
             self.cursor_col += 1;
             if self.cursor_col >= self.cols {
@@ -722,9 +871,14 @@ impl Terminal {
         self.wrap_next = false;
     }
 
+    pub(crate) fn active_saved_cursor_mut(&mut self) -> &mut SavedCursor {
+        if self.using_alt_screen { &mut self.saved_alt } else { &mut self.saved }
+    }
+
     /// DECSC: cursor position, rendition, charsets, origin mode, pending wrap.
+    /// Main and alternate screens keep independent saved cursor slots.
     pub fn save_cursor(&mut self) {
-        self.saved = SavedCursor {
+        let sc = SavedCursor {
             row: self.cursor_row,
             col: self.cursor_col,
             fg: self.fg,
@@ -736,11 +890,12 @@ impl Terminal {
             active_charset: self.active_charset,
             wrap_next: self.wrap_next,
         };
+        *self.active_saved_cursor_mut() = sc;
     }
 
     /// DECRC.
     pub fn restore_cursor(&mut self) {
-        let s = self.saved;
+        let s = if self.using_alt_screen { self.saved_alt } else { self.saved };
         self.cursor_row = s.row.min(self.rows - 1);
         self.cursor_col = s.col.min(self.cols - 1);
         self.fg = s.fg;
@@ -756,6 +911,7 @@ impl Terminal {
     // ── Line control ──
 
     pub fn linefeed(&mut self) {
+        self.wrap_next = false;
         if self.cursor_row == self.scroll_bottom {
             self.scroll_up(1);
         } else if self.cursor_row < self.rows - 1 {
@@ -833,6 +989,7 @@ impl Terminal {
     }
 
     pub fn reverse_index(&mut self) {
+        self.wrap_next = false;
         if self.cursor_row == self.scroll_top {
             self.scroll_down(1);
         } else if self.cursor_row > 0 {
@@ -843,12 +1000,34 @@ impl Terminal {
 
     // ── Erase ──
 
+    /// Erase `start..end` on row `r` with `blank`, expanding by one cell at
+    /// either boundary if erasing would split a wide character in half.
+    fn erase_span(&mut self, r: usize, start: usize, end: usize, blank: Cell) {
+        let cols = self.cols;
+        let end = end.min(cols);
+        if start >= end || start >= cols {
+            return;
+        }
+        let row = &self.grid.rows[r];
+        let fill_start = if start > 0 && row[start].c == '\0' && !row[start].is_spacer() {
+            start - 1
+        } else {
+            start
+        };
+        let fill_end = if end < cols && row[end].c == '\0' && !row[end].is_spacer() {
+            end + 1
+        } else {
+            end
+        };
+        self.grid.fill_span(r, fill_start, fill_end, blank);
+    }
+
     pub fn erase_display(&mut self, mode: u16) {
         let blank = Cell::blank_with(self.fg, self.bg);
         let cols = self.cols;
         match mode {
             0 => {
-                self.grid.fill_span(self.cursor_row, self.cursor_col, cols, blank);
+                self.erase_span(self.cursor_row, self.cursor_col, cols, blank);
                 for row in (self.cursor_row + 1)..self.rows {
                     self.grid.fill_row(row, blank);
                 }
@@ -858,12 +1037,13 @@ impl Terminal {
                     self.grid.fill_row(row, blank);
                 }
                 let end = self.cursor_col.min(cols - 1) + 1;
-                self.grid.fill_span(self.cursor_row, 0, end, blank);
+                self.erase_span(self.cursor_row, 0, end, blank);
             }
             3 => self.clear_scrollback(),
             2 => {
                 self.frame_top = None;
                 self.invalidate_scroll_shift();
+                self.image_store.clear();
                 for row in 0..self.grid.rows.len() {
                     self.grid.fill_row(row, blank);
                 }
@@ -880,10 +1060,10 @@ impl Terminal {
         let blank = Cell::blank_with(self.fg, self.bg);
         let (r, cols) = (self.cursor_row, self.cols);
         match mode {
-            0 => self.grid.fill_span(r, self.cursor_col, cols, blank),
+            0 => self.erase_span(r, self.cursor_col, cols, blank),
             1 => {
                 let end = self.cursor_col.min(cols - 1) + 1;
-                self.grid.fill_span(r, 0, end, blank);
+                self.erase_span(r, 0, end, blank);
             }
             2 => self.grid.fill_row(r, blank),
             _ => {}
@@ -893,7 +1073,7 @@ impl Terminal {
     pub fn erase_chars(&mut self, n: usize) {
         let blank = Cell::blank_with(self.fg, self.bg);
         let end = (self.cursor_col + n).min(self.cols);
-        self.grid.fill_span(self.cursor_row, self.cursor_col, end, blank);
+        self.erase_span(self.cursor_row, self.cursor_col, end, blank);
     }
 
     // ── Insert / Delete ──
@@ -901,28 +1081,47 @@ impl Terminal {
     pub fn insert_chars(&mut self, n: usize) {
         let blank = Cell::blank_with(self.fg, self.bg);
         let col = self.cursor_col;
-        let n = n.min(self.cols - col);
+        let cols = self.cols;
+        let n = n.min(cols - col);
         if n == 0 {
             return;
         }
         let r = self.cursor_row;
         let row = &mut self.grid.rows[r];
+        // Inserting inside the right half of a wide char orphans its left half.
+        if col > 0 && row[col].c == '\0' && !row[col].is_spacer() {
+            row[col - 1] = blank;
+            row[col] = blank;
+        }
+        // Shifting right may push only the right half of a wide char off the edge.
+        let cut = cols - n;
+        if cut > col && row[cut].c == '\0' && !row[cut].is_spacer() {
+            row[cut - 1] = blank;
+        }
         row[col..].rotate_right(n);
         row[col..col + n].fill(blank);
-        self.grid.raise(r, self.cols);
+        self.grid.raise(r, cols);
         self.wrap_next = false;
     }
 
     pub fn delete_chars(&mut self, n: usize) {
         let blank = Cell::blank_with(self.fg, self.bg);
         let col = self.cursor_col;
-        let n = n.min(self.cols - col);
+        let cols = self.cols;
+        let n = n.min(cols - col);
         if n == 0 {
             return;
         }
-        let cols = self.cols;
         let r = self.cursor_row;
         let row = &mut self.grid.rows[r];
+        // Deleting starting at the right half of a wide char orphans its left half.
+        if col > 0 && row[col].c == '\0' && !row[col].is_spacer() {
+            row[col - 1] = blank;
+        }
+        // Deleting the left half of a wide char orphans the continuation shifting left.
+        if col + n < cols && row[col + n].c == '\0' && !row[col + n].is_spacer() {
+            row[col + n] = blank;
+        }
         row[col..].rotate_left(n);
         row[cols - n..].fill(blank);
         if !blank.is_default_blank() {
@@ -991,8 +1190,7 @@ impl Terminal {
             self.grid.dirty_rows[top..=bottom].rotate_left(1);
             if !keep_history {
                 if !self.using_alt_screen {
-                    self.blocks.shift_lines(1);
-                    self.shift_frame_top(1);
+                    self.shift_top_lines(1);
                 }
                 self.grid.fill_row(bottom, blank);
                 continue;
@@ -1003,8 +1201,7 @@ impl Terminal {
             let hi = self.grid.hi[bottom] as usize;
             let keep = grid::trimmed_len(&self.grid.rows[bottom][..hi]);
             if self.scrollback.len() >= self.max_scrollback {
-                self.blocks.shift_lines(1);
-                self.shift_frame_top(1);
+                self.shift_top_lines(1);
                 if let Some(old) = self.scrollback.pop_front() {
                     self.recycle_row(old);
                 }
@@ -1012,6 +1209,15 @@ impl Terminal {
             let mut stored = self.take_row_buf(keep);
             stored.extend_from_slice(&self.grid.rows[bottom][..keep]);
             self.scrollback.push_back(stored);
+            // Keep a scrolled-up viewport pinned to the exact lines the user is
+            // reading unless `scroll_on_output` is enabled.
+            if self.scroll_offset > 0 {
+                if self.scroll_on_output {
+                    self.scroll_offset = 0;
+                } else {
+                    self.scroll_offset = (self.scroll_offset + 1).min(self.scrollback.len());
+                }
+            }
             // Cells at `hi..` are already default blanks.
             if blank_is_default {
                 self.grid.rows[bottom][..hi].fill(blank);
@@ -1117,15 +1323,22 @@ impl Terminal {
     pub fn enter_alt_screen(&mut self) {
         if !self.using_alt_screen {
             self.alt_cursor = (self.cursor_row, self.cursor_col);
+            self.main_scroll_region = (self.scroll_top, self.scroll_bottom);
             std::mem::swap(&mut self.grid, &mut self.alt_grid);
             self.cursor_row = 0;
             self.cursor_col = 0;
+            self.scroll_top = 0;
+            self.scroll_bottom = self.rows.saturating_sub(1);
+            self.wrap_next = false;
+            self.scroll_offset = 0;
+            self.saved_alt = SavedCursor::default();
             self.using_alt_screen = true;
             for r in 0..self.grid.rows.len() {
                 self.grid.fill_row(r, Cell::default());
             }
             self.grid.mark_all_dirty();
             self.invalidate_scroll_shift();
+            self.invalidate_selection();
         }
     }
 
@@ -1134,9 +1347,21 @@ impl Terminal {
             std::mem::swap(&mut self.grid, &mut self.alt_grid);
             self.cursor_row = self.alt_cursor.0.min(self.rows - 1);
             self.cursor_col = self.alt_cursor.1.min(self.cols - 1);
+            let max_r = self.rows.saturating_sub(1);
+            let (mt, mb) = (self.main_scroll_region.0.min(max_r), self.main_scroll_region.1.min(max_r));
+            if mt < mb {
+                self.scroll_top = mt;
+                self.scroll_bottom = mb;
+            } else {
+                self.scroll_top = 0;
+                self.scroll_bottom = max_r;
+            }
+            self.wrap_next = false;
+            self.scroll_offset = 0;
             self.using_alt_screen = false;
             self.grid.mark_all_dirty();
             self.invalidate_scroll_shift();
+            self.invalidate_selection();
         }
     }
 
@@ -1147,6 +1372,9 @@ impl Terminal {
     pub fn reset(&mut self) {
         let mut fresh = Self::new(self.cols, self.rows);
         fresh.max_scrollback = self.max_scrollback;
+        fresh.scroll_on_output = self.scroll_on_output;
+        fresh.evicted_lines = self.evicted_lines;
+        fresh.selection_epoch = self.selection_epoch.wrapping_add(1);
         fresh.reported_fg = self.reported_fg;
         fresh.reported_bg = self.reported_bg;
         fresh.reported_cursor = self.reported_cursor;
@@ -1160,7 +1388,7 @@ impl Terminal {
     /// allocating a fresh `Vec` each frame.
     pub fn visible_rows_into<'a>(&'a self, out: &mut Vec<&'a Vec<Cell>>) {
         out.clear();
-        if self.scroll_offset == 0 {
+        if self.using_alt_screen || self.scroll_offset == 0 {
             out.extend(self.grid.iter());
         } else {
             let total = self.scrollback.len() + self.grid.len();
@@ -1187,6 +1415,9 @@ impl Terminal {
     }
 
     pub fn scroll_view_up(&mut self, n: usize) {
+        if self.using_alt_screen {
+            return;
+        }
         let prev = self.scroll_offset;
         self.scroll_offset = (self.scroll_offset + n).min(self.scrollback.len());
         if self.scroll_offset != prev {
@@ -1221,10 +1452,9 @@ impl Terminal {
         self.using_alt_screen
     }
 
-    /// DECKPAM application keypad mode (`ESC =` / `ESC >`).
-    /// TODO(terminal-core): track ESC = / ESC > in esc_dispatch.
+    /// DECKPAM / DECKPNM application keypad mode (`ESC =` / `ESC >`).
     pub fn app_keypad(&self) -> bool {
-        false
+        self.app_keypad
     }
 
     /// Row `abs` of `scrollback ++ grid` (absolute line index).
@@ -1251,13 +1481,19 @@ impl Terminal {
             self.recycle_row(old);
         }
         self.scroll_offset = 0;
+        self.image_store.clear();
         let blank = Cell::blank_with(self.fg, self.bg);
         for r in 0..self.grid.rows.len() {
             self.grid.fill_row(r, blank);
         }
         self.invalidate_scroll_shift();
         self.scroll_gen = self.scroll_gen.wrapping_add(1);
+        self.evicted_lines = self.evicted_lines.saturating_add(dropped as u64);
         self.blocks.on_buffer_cleared(dropped);
+        self.marks.clear();
+        self.frame_top = None;
+        self.sync_min_line = None;
+        self.invalidate_selection();
     }
 
     /// ED 3: drop the scrollback only (the visible screen is untouched).
@@ -1268,8 +1504,8 @@ impl Terminal {
         }
         self.scroll_offset = 0;
         self.scroll_gen = self.scroll_gen.wrapping_add(1);
-        self.blocks.shift_lines(dropped);
-        self.shift_frame_top(dropped);
+        self.shift_top_lines(dropped);
+        self.invalidate_selection();
     }
 
     pub fn scrollback_len(&self) -> usize {
@@ -1285,6 +1521,15 @@ impl Terminal {
     /// `ESC _ ... ST` run is a no-op as far as `vte`/`Perform` is concerned.
     pub fn feed_apc_byte(&mut self, byte: u8) {
         const MAX_APC_LEN: usize = 64 * 1024 * 1024;
+        // VT500/ECMA-48: CAN (0x18) and SUB (0x1a) immediately abort any in-flight
+        // escape or control string (including APC).
+        if byte == 0x18 || byte == 0x1a {
+            if self.apc_scan != ApcScan::Idle {
+                self.clear_apc_buffer();
+                self.apc_scan = ApcScan::Idle;
+            }
+            return;
+        }
         match self.apc_scan {
             ApcScan::Idle => {
                 if byte == 0x1b {
@@ -1293,8 +1538,10 @@ impl Terminal {
             }
             ApcScan::Esc => {
                 if byte == b'_' {
-                    self.apc_buffer.clear();
+                    self.clear_apc_buffer();
                     self.apc_scan = ApcScan::Apc;
+                } else if byte == 0x1b {
+                    // Stay in Esc so `ESC ESC _` still introduces an APC string.
                 } else {
                     self.apc_scan = ApcScan::Idle;
                 }
@@ -1316,9 +1563,13 @@ impl Terminal {
                 if byte == b'\\' {
                     self.dispatch_apc();
                     self.apc_scan = ApcScan::Idle;
+                } else if byte == b'_' {
+                    // Unterminated APC followed directly by a fresh `ESC _`.
+                    self.clear_apc_buffer();
+                    self.apc_scan = ApcScan::Apc;
                 } else if byte != 0x1b {
                     // Not a valid ST after all — abandon this APC string.
-                    self.apc_buffer.clear();
+                    self.clear_apc_buffer();
                     self.apc_scan = ApcScan::Idle;
                 }
                 // else: a stray extra ESC — keep waiting for `\`.
@@ -1326,13 +1577,20 @@ impl Terminal {
         }
     }
 
+    fn clear_apc_buffer(&mut self) {
+        const APC_RETAIN_CAP: usize = 64 * 1024;
+        self.apc_buffer.clear();
+        if self.apc_buffer.capacity() > APC_RETAIN_CAP {
+            self.apc_buffer.shrink_to(APC_RETAIN_CAP);
+        }
+    }
+
     fn dispatch_apc(&mut self) {
         if self.apc_buffer.first() == Some(&b'G') {
-            let payload = self.apc_buffer[1..].to_vec();
             let (row, col) = (self.cursor_row, self.cursor_col);
-            self.image_store.handle_kitty_command(row, col, &payload);
+            self.image_store.handle_kitty_command(row, col, &self.apc_buffer[1..]);
         }
-        self.apc_buffer.clear();
+        self.clear_apc_buffer();
     }
 }
 

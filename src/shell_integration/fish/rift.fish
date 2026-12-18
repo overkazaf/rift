@@ -28,7 +28,8 @@ if test -n "$__rift_major"; and test "$__rift_major" -ge 4
 end
 
 function __rift_osc7 --on-variable PWD
-    printf '\e]7;file://%s%s\a' (hostname) (string escape --style=url -- $PWD)
+    set -l url (string escape --style=url -- $PWD | string replace -a -i '%2f' '/')
+    printf '\e]7;file://%s%s\a' (hostname) "$url"
 end
 
 function __rift_preexec --on-event fish_preexec

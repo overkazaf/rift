@@ -29,8 +29,19 @@ pub struct Selection {
     pub active: bool,
     pub dragging: bool,
     pub mode: SelMode,
+    /// True once a drag actually moved (crossed a cell or pixel drag threshold),
+    /// so intentional single-character drags stick instead of being cleared.
+    pub drag_moved: bool,
     /// Initial word / line range for Word and Line drags.
     anchor: (Pos, Pos),
+    /// Whether `end` holds a valid last-click anchor for Shift+click when inactive.
+    has_anchor: bool,
+    /// Last observed `Terminal::evicted_lines()` for automatic coordinate shifting.
+    #[allow(dead_code)] // Phase-3 hook read via sync_terminal
+    synced_evicted: Option<u64>,
+    /// Last observed `Terminal::selection_epoch()` for automatic invalidation.
+    #[allow(dead_code)] // Phase-3 hook read via sync_terminal
+    synced_epoch: Option<u64>,
 }
 
 impl Selection {
@@ -41,7 +52,11 @@ impl Selection {
             active: false,
             dragging: false,
             mode: SelMode::Char,
+            drag_moved: false,
             anchor: ((0, 0), (0, 0)),
+            has_anchor: false,
+            synced_evicted: None,
+            synced_epoch: None,
         }
     }
 
@@ -51,7 +66,9 @@ impl Selection {
         self.active = true;
         self.dragging = true;
         self.mode = SelMode::Char;
+        self.drag_moved = false;
         self.anchor = ((row, col), (row, col));
+        self.has_anchor = true;
     }
 
     /// Start a block (rectangular) selection.
@@ -67,12 +84,26 @@ impl Selection {
         self.active = true;
         self.dragging = true;
         self.mode = mode;
+        self.drag_moved = true;
         self.anchor = range;
+        self.has_anchor = true;
     }
 
     pub fn extend_to(&mut self, row: usize, col: usize) {
         if self.dragging {
+            if (row, col) != self.start {
+                self.drag_moved = true;
+            }
             self.end = (row, col);
+        }
+    }
+
+    /// Mark that the pointer moved past a drag threshold (even within a single
+    /// cell) so releasing inside the starting cell keeps a 1-cell selection.
+    #[allow(dead_code)] // Phase-3 hook for sub-cell drag threshold in app/mouse.rs
+    pub fn mark_drag_moved(&mut self) {
+        if self.dragging {
+            self.drag_moved = true;
         }
     }
 
@@ -82,6 +113,7 @@ impl Selection {
         if !self.dragging {
             return;
         }
+        self.drag_moved = true;
         let (a0, a1) = self.anchor;
         if cur.0 < a0 {
             self.start = cur.0;
@@ -96,12 +128,45 @@ impl Selection {
     }
 
     /// Shift+click: grow / shrink the selection towards (`row`, `col`),
-    /// keeping the far end fixed, and continue as a drag.
+    /// keeping the far end (or opposite rectangular corner in Block mode)
+    /// fixed, and continue as a drag.
     pub fn extend_from_click(&mut self, row: usize, col: usize) {
-        let ((sr, sc), (er, ec)) = self.normalized();
         let click = (row, col);
+        if self.active && self.mode == SelMode::Block {
+            let r0 = self.start.0.min(self.end.0);
+            let r1 = self.start.0.max(self.end.0);
+            let c0 = self.start.1.min(self.end.1);
+            let c1 = self.start.1.max(self.end.1);
+            let ar = if row < r0 {
+                r1
+            } else if row > r1 {
+                r0
+            } else if row.abs_diff(r0) <= row.abs_diff(r1) {
+                r1
+            } else {
+                r0
+            };
+            let ac = if col < c0 {
+                c1
+            } else if col > c1 {
+                c0
+            } else if col.abs_diff(c0) <= col.abs_diff(c1) {
+                c1
+            } else {
+                c0
+            };
+            let anchor = (ar, ac);
+            self.start = anchor;
+            self.end = click;
+            self.dragging = true;
+            self.drag_moved = anchor != click;
+            self.anchor = (anchor, anchor);
+            self.has_anchor = true;
+            return;
+        }
+        let ((sr, sc), (er, ec)) = self.normalized();
         let anchor = if !self.active {
-            self.end
+            if self.has_anchor { self.end } else { click }
         } else if click < (sr, sc) {
             (er, ec)
         } else {
@@ -111,9 +176,9 @@ impl Selection {
         self.end = click;
         self.active = true;
         self.dragging = true;
-        if self.mode != SelMode::Block {
-            self.mode = SelMode::Char;
-        }
+        self.drag_moved = anchor != click;
+        self.has_anchor = true;
+        self.mode = SelMode::Char;
         self.anchor = (anchor, anchor);
     }
 
@@ -121,13 +186,14 @@ impl Selection {
     pub fn select_all(&mut self, total_rows: usize, cols: usize) {
         self.start_at(0, 0);
         self.extend_to(total_rows.saturating_sub(1), cols.saturating_sub(1));
+        self.drag_moved = total_rows > 0 && cols > 0;
         self.finish();
     }
 
     pub fn finish(&mut self) {
         self.dragging = false;
         if self.mode == SelMode::Block {
-            if self.start == self.end {
+            if self.start == self.end && !self.drag_moved {
                 self.active = false;
             }
             return;
@@ -138,8 +204,9 @@ impl Selection {
             self.start = (er, ec);
             self.end = (sr, sc);
         }
-        // A plain click (no drag) selects nothing; word / line picks always do.
-        if self.start == self.end && self.mode == SelMode::Char {
+        // A plain click (no drag) selects nothing; word / line picks and
+        // intentional single-char drags keep their selection.
+        if self.start == self.end && self.mode == SelMode::Char && !self.drag_moved {
             self.active = false;
         }
     }
@@ -147,6 +214,90 @@ impl Selection {
     pub fn clear(&mut self) {
         self.active = false;
         self.dragging = false;
+        self.mode = SelMode::Char;
+        self.start = (0, 0);
+        self.end = (0, 0);
+        self.anchor = ((0, 0), (0, 0));
+        self.drag_moved = false;
+        self.has_anchor = false;
+    }
+
+    /// Shift absolute row coordinates down by `n` lines when lines are evicted
+    /// from the front of scrollback. Clears the selection if all selected lines
+    /// have scrolled off the top.
+    #[allow(dead_code)] // Phase-3 hook for eviction tracking in app/
+    pub fn shift_lines(&mut self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        if !self.active {
+            if self.has_anchor {
+                if self.end.0 < n {
+                    self.clear();
+                } else {
+                    self.start.0 = self.start.0.saturating_sub(n);
+                    self.end.0 -= n;
+                    self.anchor.0.0 = self.anchor.0.0.saturating_sub(n);
+                    self.anchor.1.0 = self.anchor.1.0.saturating_sub(n);
+                }
+            }
+            return;
+        }
+        let max_row = self.start.0.max(self.end.0);
+        if max_row < n {
+            self.clear();
+            return;
+        }
+        let is_block = self.mode == SelMode::Block;
+        let shift_pos = |p: &mut Pos| {
+            if p.0 < n {
+                p.0 = 0;
+                if !is_block {
+                    p.1 = 0;
+                }
+            } else {
+                p.0 -= n;
+            }
+        };
+        shift_pos(&mut self.start);
+        shift_pos(&mut self.end);
+        shift_pos(&mut self.anchor.0);
+        shift_pos(&mut self.anchor.1);
+    }
+
+    /// Snapshot `term`'s current eviction counter and invalidation epoch when
+    /// beginning a new selection on `term`.
+    #[allow(dead_code)] // Phase-3 hook for app/mouse.rs
+    pub fn bind_terminal(&mut self, term: &crate::terminal::Terminal) {
+        self.synced_evicted = Some(term.evicted_lines());
+        self.synced_epoch = Some(term.selection_epoch());
+    }
+
+    /// Synchronize selection coordinates with `term`: clears the selection if a
+    /// width-changing reflow, alt-screen switch, `clear_scrollback`/`clear_buffer`,
+    /// or RIS occurred, and shifts coordinates when scrollback lines were evicted.
+    /// Returns `true` if the selection changed.
+    #[allow(dead_code)] // Phase-3 hook for app/lifecycle.rs & app/panes.rs
+    pub fn sync_terminal(&mut self, term: &crate::terminal::Terminal) -> bool {
+        let epoch = term.selection_epoch();
+        let evicted = term.evicted_lines();
+        let mut changed = false;
+        if self.active || self.has_anchor {
+            match (self.synced_epoch, self.synced_evicted) {
+                (Some(se), _) if se != epoch => {
+                    self.clear();
+                    changed = true;
+                }
+                (_, Some(sv)) if evicted > sv => {
+                    self.shift_lines((evicted - sv) as usize);
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        self.synced_epoch = Some(epoch);
+        self.synced_evicted = Some(evicted);
+        changed
     }
 
     /// Whether the cell at (absolute row, col) is logically selected (the
@@ -203,15 +354,25 @@ impl Selection {
         } else {
             let c0 = if row == sr { sc } else { 0 };
             let c1 = if row == er { ec.saturating_add(1) } else { n };
-            if row < er && row_is_wrapped(cells) {
-                (c0, c1)
+            if row < er {
+                if row_is_wrapped(cells) {
+                    (c0, c1)
+                } else {
+                    // Non-final row: stop at content end + 1 cell for the selected line break.
+                    let end = content_end(cells);
+                    (c0, c1.min((end + 1).max(c0 + 1)))
+                }
             } else {
-                // Content end: last cell with a glyph or a colored background.
-                let end = cells
-                    .iter()
-                    .rposition(|c| (c.c != ' ' && !c.is_spacer()) || c.bg != crate::terminal::Color::Default || c.reverse())
-                    .map_or(0, |i| i + 1);
-                (c0, c1.min((end + 1).max(c0 + 1)))
+                // Final row (`row == er`): no newline cell follows. If selection
+                // starts past content (e.g. double-clicking or dragging trailing
+                // whitespace), honour the full selected span `c0..c1`; otherwise
+                // clip past-the-end sweeps cleanly to `end` (no phantom blank cell).
+                let end = content_end(cells);
+                if c0 >= end {
+                    (c0, c1)
+                } else {
+                    (c0, c1.min(end))
+                }
             }
         };
         c1 = c1.min(n);
@@ -219,7 +380,7 @@ impl Selection {
             return None;
         }
         // Wide characters: '\0' (not a spacer) is the right half of the cell before it.
-        let half = |c: usize| cells.get(c).map_or(false, |x| x.c == '\0' && !x.is_spacer());
+        let half = |c: usize| cells.get(c).is_some_and(|x| x.c == '\0' && !x.is_spacer());
         if c0 > 0 && half(c0) {
             c0 -= 1;
         }
@@ -239,16 +400,21 @@ impl Selection {
         let mut text = String::new();
         for row in sr..=er {
             let Some(cells) = line(row) else { break };
-            let (from, to) = if self.mode == SelMode::Block {
-                (bc0, bc1 + 1)
+            let (raw_from, raw_to) = if self.mode == SelMode::Block {
+                (bc0, bc1.saturating_add(1))
             } else {
                 (
                     if row == sr { sc } else { 0 },
-                    if row == er { ec + 1 } else { cells.len() },
+                    if row == er { ec.saturating_add(1) } else { cells.len() },
                 )
             };
-            let to = to.min(cells.len());
-            let from = from.min(to);
+            let to = raw_to.min(cells.len());
+            let mut from = raw_from.min(to);
+            // Match `row_span`: if selection starts on the right half (`'\0'`,
+            // non-spacer) of a wide CJK/emoji char, include its left half too.
+            if from < to && from > 0 && cells[from].c == '\0' && !cells[from].is_spacer() {
+                from -= 1;
+            }
             let mut seg = String::new();
             for cell in &cells[from..to] {
                 // '\0' marks the right half of a wide character.
@@ -257,8 +423,19 @@ impl Selection {
             }
             // A soft-wrapped row continues on the next one: join without a newline
             // (and keep its trailing spaces, they are real content of the line).
-            let joins_next = row < er && self.mode != SelMode::Block && cells.last().map_or(false, |c| c.wrap());
-            if (row < er && !joins_next) || self.mode == SelMode::Block {
+            let joins_next = row < er && self.mode != SelMode::Block && cells.last().is_some_and(|c| c.wrap());
+            let trim_spaces = if self.mode == SelMode::Block {
+                true
+            } else if row < er {
+                !joins_next
+            } else {
+                // Final row: preserve intentional whitespace selections (e.g.
+                // double-clicking spaces, or Unicode whitespace like U+3000/\t/\n),
+                // trimming only ASCII `' '` padding when Line mode or sweeping past content.
+                let end = content_end(cells);
+                self.mode == SelMode::Line || (from < end && (raw_to > end || raw_to >= cells.len()))
+            };
+            if trim_spaces {
                 seg.truncate(seg.trim_end_matches(' ').len());
             }
             text.push_str(&seg);
@@ -266,7 +443,7 @@ impl Selection {
                 text.push('\n');
             }
         }
-        text.trim_end().to_string()
+        text
     }
 
     pub fn normalized(&self) -> (Pos, Pos) {
@@ -282,18 +459,73 @@ impl Selection {
 
 // ── Word / line boundaries ──────────────────────────────────────────────
 
+/// Column past the last non-blank / styled cell on `cells`.
+fn content_end(cells: &[Cell]) -> usize {
+    cells
+        .iter()
+        .rposition(|c| (c.c != ' ' && !c.is_spacer()) || c.bg != crate::terminal::Color::Default || c.reverse())
+        .map_or(0, |i| i + 1)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Class {
     Word,
+    Cjk,
+    Emoji,
     Space,
     Other,
 }
 
-fn classify(c: char) -> Class {
-    if c.is_alphanumeric() || WORD_CHARS.contains(c) {
-        Class::Word
-    } else if c == ' ' || c == '\t' || c == '\0' {
+fn is_cjk(c: char) -> bool {
+    let cp = c as u32;
+    matches!(
+        cp,
+        0x1100..=0x11FF       // Hangul Jamo
+            | 0x3040..=0x309F // Hiragana
+            | 0x30A0..=0x30FF // Katakana
+            | 0x3100..=0x312F // Bopomofo
+            | 0x3130..=0x318F // Hangul Compat Jamo
+            | 0x31F0..=0x31FF // Katakana Phonetic Extensions
+            | 0x3400..=0x4DBF // CJK Unified Ideographs Ext A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0xAC00..=0xD7AF // Hangul Syllables
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+            | 0xFF65..=0xFF9F // Halfwidth Katakana
+            | 0x20000..=0x323AF // CJK Ext B-G & Compat Ideographs Supplement
+    )
+}
+
+fn is_emoji(c: char) -> bool {
+    let cp = c as u32;
+    matches!(
+        cp,
+        0x231A..=0x23FF       // Misc Technical emoji (watches, hourglass, media)
+            | 0x2600..=0x26FF // Misc Symbols
+            | 0x2700..=0x27BF // Dingbats
+            | 0x1F100..=0x1F1FF // Enclosed Alphanum Supplement / Regional Indicators
+            | 0x1F300..=0x1F5FF // Misc Symbols & Pictographs
+            | 0x1F600..=0x1F64F // Emoticons
+            | 0x1F680..=0x1F6FF // Transport & Map
+            | 0x1F900..=0x1F9FF // Supplemental Symbols & Pictographs
+            | 0x1FA70..=0x1FAFF // Symbols & Pictographs Extended-A
+    )
+}
+
+fn classify_cell(cell: &Cell) -> Class {
+    let c = cell.c;
+    if c == ' ' || c == '\t' || c == '\0' || c == '\u{3000}' || cell.is_spacer() {
         Class::Space
+    } else if is_emoji(c)
+        || (cell.has_cluster() && {
+            let ex = cell.extra();
+            ex.contains('\u{fe0f}') || ex.contains('\u{200d}')
+        })
+    {
+        Class::Emoji
+    } else if is_cjk(c) {
+        Class::Cjk
+    } else if c.is_alphanumeric() || WORD_CHARS.contains(c) {
+        Class::Word
     } else {
         Class::Other
     }
@@ -302,16 +534,16 @@ fn classify(c: char) -> Class {
 /// Inclusive column range of the "word" under `col`.
 ///
 /// URLs are selected whole; otherwise the run of same-class characters
-/// (word chars / whitespace / other punctuation) around `col`. The right half
-/// of a wide character (`'\0'`) belongs to the character on its left.
+/// (ASCII/Latin word chars / CJK / emoji / whitespace / punctuation) around
+/// `col`. The right half of a wide character (`'\0'`, not a spacer) belongs to
+/// the character on its left.
 pub fn word_range(cells: &[Cell], col: usize) -> (usize, usize) {
     if cells.is_empty() {
         return (0, 0);
     }
-    let col = col.min(cells.len() - 1);
-    // Wide-char continuation cell: act on the glyph's first cell.
-    let mut col = col;
-    if cells[col].c == '\0' && col > 0 {
+    let mut col = col.min(cells.len() - 1);
+    // Wide-char continuation cell (not an end-of-row spacer): act on its left half.
+    if cells[col].c == '\0' && !cells[col].is_spacer() && col > 0 {
         col -= 1;
     }
     // '\0' (wide-glyph continuation) stays in the line: detect_urls keeps it inside a URL.
@@ -322,12 +554,12 @@ pub fn word_range(cells: &[Cell], col: usize) -> (usize, usize) {
     {
         return (s, e - 1);
     }
-    // '\0' after a non-space glyph continues that glyph.
+    // '\0' (non-spacer) after a non-space glyph continues that glyph.
     let class_at = |i: usize| -> Class {
-        if cells[i].c == '\0' && i > 0 {
-            classify(cells[i - 1].c)
+        if cells[i].c == '\0' && !cells[i].is_spacer() && i > 0 {
+            classify_cell(&cells[i - 1])
         } else {
-            classify(cells[i].c)
+            classify_cell(&cells[i])
         }
     };
     let cls = class_at(col);
@@ -345,7 +577,7 @@ pub fn word_range(cells: &[Cell], col: usize) -> (usize, usize) {
 /// Did this row soft-wrap into the next one? (`Cell::wrap` on its last cell,
 /// set by the terminal when auto-wrap moved the cursor to the next line.)
 pub fn row_is_wrapped(cells: &[Cell]) -> bool {
-    cells.last().map_or(false, |c| c.wrap())
+    cells.last().is_some_and(|c| c.wrap())
 }
 
 /// First and last absolute row of the logical (soft-wrap joined) line that
@@ -367,26 +599,79 @@ pub fn logical_line_span(n_rows: usize, wrapped: impl Fn(usize) -> bool, row: us
     (first, last)
 }
 
-/// Word range under (abs row, col) as selection endpoints.
+/// Word range under (abs row, col) as selection endpoints, following
+/// soft-wrapped logical lines (`logical_line_span`) so wrapped URLs and paths
+/// select whole across row boundaries.
 pub fn word_at(term: &crate::terminal::Terminal, row: usize, col: usize) -> (Pos, Pos) {
-    match term.abs_line(row) {
-        Some(cells) => {
-            // Scrollback rows are stored trimmed: pad so a click in the blank
-            // tail selects the whitespace run, like on a live row.
-            let padded;
-            let cells = if cells.len() < term.cols {
-                let mut v = cells.to_vec();
-                v.resize(term.cols, Cell::default());
-                padded = v;
-                &padded[..]
-            } else {
-                cells
-            };
-            let (s, e) = word_range(cells, col);
-            ((row, s), (row, e))
-        }
-        None => ((row, col), (row, col)),
+    let n_rows = term.scrollback.len() + term.grid.len();
+    if row >= n_rows {
+        return ((row, col), (row, col));
     }
+    let (raw_first, raw_last) = logical_line_span(
+        n_rows,
+        |r| term.abs_line(r).is_some_and(row_is_wrapped),
+        row,
+    );
+    // Bound flattened span so double-clicking a huge single-line log never stalls UI.
+    const MAX_WRAP_RADIUS: usize = 64;
+    let first = raw_first.max(row.saturating_sub(MAX_WRAP_RADIUS));
+    let last = raw_last.min(row.saturating_add(MAX_WRAP_RADIUS));
+
+    if first == last {
+        return match term.abs_line(row) {
+            Some(cells) => {
+                // Scrollback rows are stored trimmed: pad so a click in the blank
+                // tail selects the whitespace run, like on a live row.
+                let padded;
+                let cells = if cells.len() < term.cols {
+                    let mut v = cells.to_vec();
+                    v.resize(term.cols, Cell::default());
+                    padded = v;
+                    &padded[..]
+                } else {
+                    cells
+                };
+                let (s, e) = word_range(cells, col);
+                ((row, s), (row, e))
+            }
+            None => ((row, col), (row, col)),
+        };
+    }
+
+    let mut flat: Vec<Cell> = Vec::new();
+    let mut coords: Vec<Pos> = Vec::new();
+    let mut flat_col = 0usize;
+    for r in first..=last {
+        let Some(raw) = term.abs_line(r) else { continue };
+        let padded;
+        let cells: &[Cell] = if r == last && raw.len() < term.cols {
+            let mut v = raw.to_vec();
+            v.resize(term.cols, Cell::default());
+            padded = v;
+            &padded[..]
+        } else {
+            raw
+        };
+        let mut row_end = cells.len();
+        // Omit an end-of-row wide-char spacer on wrapped rows so characters
+        // across the wrap boundary stay contiguous in the logical line.
+        if r < last && row_end > 0 && cells[row_end - 1].is_spacer() {
+            row_end -= 1;
+        }
+        if r == row {
+            let clamped = col.min(row_end.saturating_sub(1));
+            flat_col = flat.len() + clamped;
+        }
+        for (c_idx, cell) in cells[..row_end].iter().enumerate() {
+            flat.push(*cell);
+            coords.push((r, c_idx));
+        }
+    }
+    if flat.is_empty() {
+        return ((row, col), (row, col));
+    }
+    let (s, e) = word_range(&flat, flat_col.min(flat.len() - 1));
+    (coords[s], coords[e])
 }
 
 /// Logical line containing `row` as selection endpoints (full width).
@@ -394,7 +679,7 @@ pub fn line_at(term: &crate::terminal::Terminal, row: usize) -> (Pos, Pos) {
     let n = term.scrollback.len() + term.grid.len();
     let (first, last) = logical_line_span(
         n,
-        |r| term.abs_line(r).map_or(false, row_is_wrapped),
+        |r| term.abs_line(r).is_some_and(row_is_wrapped),
         row,
     );
     ((first, 0), (last, term.cols.saturating_sub(1)))
@@ -842,11 +1127,12 @@ mod tests {
         sel.start_at(0, 0);
         sel.extend_to(0, 30);
         sel.finish();
-        assert_eq!(sel.row_span(0, &row("hi", 40), 0), Some((0, 3)));
+        // Final row has no trailing newline cell: stops cleanly at content end (2, not 3).
+        assert_eq!(sel.row_span(0, &row("hi", 40), 0), Some((0, 2)));
         // select_all style range on a short line
         let mut all = Selection::new();
         all.select_all(3, 40);
-        assert_eq!(all.row_span(2, &row("prompt$", 40), 0), Some((0, 8)));
+        assert_eq!(all.row_span(2, &row("prompt$", 40), 0), Some((0, 7)));
     }
 
     #[test]
@@ -898,5 +1184,178 @@ mod tests {
     fn inactive_selection_paints_nothing() {
         let sel = Selection::new();
         assert_eq!(sel.row_span(0, &row("abc", 10), 0), None);
+    }
+
+    #[test]
+    fn shift_lines_and_sync_terminal_track_eviction_and_invalidation() {
+        use crate::terminal::{AnsiHandler, Terminal};
+        let mut s = sel((5, 2), (8, 4), SelMode::Char);
+        s.shift_lines(3);
+        assert!(s.active);
+        assert_eq!(s.normalized(), ((2, 2), (5, 4)));
+        // Partial top eviction clamps start to (0, 0).
+        s.shift_lines(3);
+        assert!(s.active);
+        assert_eq!(s.normalized(), ((0, 0), (2, 4)));
+        // Complete scroll-off clears the selection.
+        s.shift_lines(3);
+        assert!(!s.active);
+
+        // Full terminal sync: eviction shifts, reflow/alt-screen/clear_scrollback clear.
+        let mut t = Terminal::new(20, 4);
+        t.set_max_scrollback(6);
+        let feed = |t: &mut Terminal, b: &[u8]| {
+            let mut p = vte::Parser::new();
+            let mut h = AnsiHandler::new(t);
+            for &x in b { p.advance(&mut h, x); }
+        };
+        for i in 0..10 {
+            feed(&mut t, format!("row{i:02}\r\n").as_bytes());
+        }
+        let mut s = Selection::new();
+        s.start_at(4, 0);
+        s.extend_to(5, 4);
+        s.finish();
+        s.bind_terminal(&t);
+        let before_text = s.extract_text(|r| t.abs_line(r));
+        assert_eq!(before_text, "row05\nrow06");
+
+        // Evict 2 lines via new output: sync_terminal keeps selection attached to exact text.
+        feed(&mut t, b"more1\r\nmore2\r\n");
+        assert!(s.sync_terminal(&t));
+        assert!(s.active);
+        assert_eq!(s.extract_text(|r| t.abs_line(r)), before_text);
+
+        // Width-changing reflow clears selection.
+        t.resize(15, 4);
+        assert!(s.sync_terminal(&t));
+        assert!(!s.active);
+
+        // Alt-screen transition clears selection.
+        s.start_at(1, 0);
+        s.extend_to(1, 3);
+        s.finish();
+        s.bind_terminal(&t);
+        t.enter_alt_screen();
+        assert!(s.sync_terminal(&t));
+        assert!(!s.active);
+        t.exit_alt_screen();
+
+        // clear_scrollback clears selection.
+        s.start_at(1, 0);
+        s.extend_to(1, 3);
+        s.finish();
+        s.bind_terminal(&t);
+        t.clear_scrollback();
+        assert!(s.sync_terminal(&t));
+        assert!(!s.active);
+    }
+
+    #[test]
+    fn clear_resets_mode_and_block_shift_click_uses_rectangular_corners() {
+        let mut s = Selection::new();
+        s.start_block(2, 3);
+        s.extend_to(4, 8);
+        s.finish();
+        assert_eq!(s.mode, SelMode::Block);
+
+        // Shift+click above-right of Block(2..=4, 3..=8) anchors at opposite corner (4, 3).
+        s.extend_from_click(1, 10);
+        s.finish();
+        assert_eq!(s.mode, SelMode::Block);
+        assert_eq!((s.start.0.min(s.end.0), s.start.0.max(s.end.0)), (1, 4));
+        assert_eq!((s.start.1.min(s.end.1), s.start.1.max(s.end.1)), (3, 10));
+
+        // clear() resets mode back to Char and clears stale anchor.
+        s.clear();
+        assert_eq!(s.mode, SelMode::Char);
+        assert!(!s.active);
+        s.extend_from_click(7, 2);
+        s.finish();
+        assert_eq!(s.mode, SelMode::Char);
+        assert!(!s.active, "Shift+click right after clear must not resurrect stale anchor");
+    }
+
+    #[test]
+    fn single_char_drag_sticks_when_drag_moved() {
+        // Dragging out to another cell and back to the start keeps a 1-cell selection.
+        let mut s = Selection::new();
+        s.start_at(2, 5);
+        s.extend_to(2, 6);
+        s.extend_to(2, 5);
+        s.finish();
+        assert!(s.active);
+        assert_eq!(s.normalized(), ((2, 5), (2, 5)));
+
+        // Sub-cell pixel drag signalled via mark_drag_moved keeps a 1-cell selection.
+        let mut s2 = Selection::new();
+        s2.start_at(2, 5);
+        s2.mark_drag_moved();
+        s2.finish();
+        assert!(s2.active);
+        assert_eq!(s2.normalized(), ((2, 5), (2, 5)));
+    }
+
+    #[test]
+    fn extract_text_expands_wide_left_half_and_preserves_whitespace() {
+        // "a终端b": a(0), 终(1), \0(2), 端(3), \0(4), b(5)
+        let g = grid(&["a终端b"]);
+        // Starting on the right half (col 2) of '终' must include '终', matching row_span!
+        let s = sel((0, 2), (0, 5), SelMode::Char);
+        assert_eq!(s.row_span(0, &g[0], 0), Some((1, 6)));
+        assert_eq!(text(&s, &g), "终端b");
+
+        // Block selection starting on col 2 also expands to include '终'.
+        let b = sel((0, 2), (0, 4), SelMode::Block);
+        assert_eq!(text(&b, &g), "终端");
+
+        // Double-clicking whitespace preserves the spaces instead of trimming to "".
+        let ws = grid(&["a   b"]);
+        let mut w = Selection::new();
+        w.start_range(SelMode::Word, ((0, 1), (0, 3)));
+        w.finish();
+        assert_eq!(text(&w, &ws), "   ");
+
+        // Trailing newlines, tabs, and U+3000 ideographic spaces are preserved.
+        let multi = grid(&["foo\u{3000}", "", ""]);
+        let m = sel((0, 0), (2, 0), SelMode::Char);
+        assert_eq!(text(&m, &multi), "foo\u{3000}\n\n");
+
+        // Trailing-whitespace selection past content is highlighted in full (not collapsed to 1 cell).
+        let r = row("hi", 20);
+        let tw = sel((0, 5), (0, 12), SelMode::Char);
+        assert_eq!(tw.row_span(0, &r, 20), Some((5, 13)));
+    }
+
+    #[test]
+    fn word_at_follows_soft_wrapped_lines_and_separates_cjk_emoji_and_spacers() {
+        use crate::terminal::{AnsiHandler, Terminal};
+        // CJK vs ASCII and Emoji vs punctuation are separate classes.
+        assert_eq!(word("foo中文bar", 0), "foo");
+        assert_eq!(word("foo中文bar", 3), "中文");
+        assert_eq!(word("foo中文bar", 7), "bar");
+        assert_eq!(word("[🚀]", 1), "🚀");
+        assert_eq!(word("[🚀]", 0), "[");
+
+        // End-of-row spacer is NOT part of the preceding word.
+        let mut c = cells("abc ");
+        c[3].c = '\0';
+        c[3].set_spacer(true);
+        assert_eq!(word_range(&c, 1), (0, 2));
+
+        // Soft-wrapped URL across 2 physical rows selects whole in word_at.
+        let mut t = Terminal::new(20, 4);
+        let mut p = vte::Parser::new();
+        let mut h = AnsiHandler::new(&mut t);
+        for &b in b"go https://example.com/very/long/path ok" {
+            p.advance(&mut h, b);
+        }
+        let (a, b) = word_at(&t, 1, 5);
+        assert_eq!(a, (0, 3));
+        assert_eq!(b.0, 1);
+        let mut sel = Selection::new();
+        sel.start_range(SelMode::Word, (a, b));
+        sel.finish();
+        assert_eq!(sel.extract_text(|r| t.abs_line(r)), "https://example.com/very/long/path");
     }
 }

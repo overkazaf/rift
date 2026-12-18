@@ -206,6 +206,14 @@ fn print_help() {
 /// to it needs no privileges.
 #[cfg(unix)]
 fn raise_nofile_limit() {
+    /// Cap soft RLIMIT_NOFILE instead of adopting `RLIM_INFINITY` (which fails
+    /// with `EINVAL` on older macOS kernels and slows legacy close-all-fds loops
+    /// inherited by child shells).
+    const TARGET_NOFILE: libc::rlim_t = 65536;
+    /// macOS `<sys/syslimits.h>` `OPEN_MAX` (10240): maximum accepted soft
+    /// `RLIMIT_NOFILE` on macOS kernels that reject higher values with `EINVAL`.
+    const OPEN_MAX_FALLBACK: libc::rlim_t = 10240;
+
     let fmt = |v: libc::rlim_t| if v == libc::RLIM_INFINITY { "unlimited".to_string() } else { v.to_string() };
     // SAFETY: getrlimit/setrlimit only read/write this process's own resource
     // limits; `lim` is a plain stack struct of exactly the layout libc expects,
@@ -216,16 +224,26 @@ fn raise_nofile_limit() {
             log::warn!("getrlimit(RLIMIT_NOFILE) failed: {}", std::io::Error::last_os_error());
             return;
         }
-        if lim.rlim_cur >= lim.rlim_max {
-            log::info!("RLIMIT_NOFILE already at the hard limit ({})", fmt(lim.rlim_cur));
+        let target = lim.rlim_max.min(TARGET_NOFILE);
+        if lim.rlim_cur >= target {
+            log::info!("RLIMIT_NOFILE already sufficient ({})", fmt(lim.rlim_cur));
             return;
         }
         let old = lim.rlim_cur;
-        lim.rlim_cur = lim.rlim_max;
+        lim.rlim_cur = target;
         if libc::setrlimit(libc::RLIMIT_NOFILE, &lim) == 0 {
             log::info!("RLIMIT_NOFILE soft limit: {} -> {}", fmt(old), fmt(lim.rlim_cur));
-        } else {
-            log::warn!("setrlimit(RLIMIT_NOFILE -> {}) failed: {}", fmt(lim.rlim_max), std::io::Error::last_os_error());
+            return;
         }
+        let first_err = std::io::Error::last_os_error();
+        let fallback = OPEN_MAX_FALLBACK.min(lim.rlim_max);
+        if fallback > old && fallback < target {
+            lim.rlim_cur = fallback;
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &lim) == 0 {
+                log::info!("RLIMIT_NOFILE soft limit: {} -> {} (OPEN_MAX fallback)", fmt(old), fmt(lim.rlim_cur));
+                return;
+            }
+        }
+        log::warn!("setrlimit(RLIMIT_NOFILE -> {}) failed: {first_err}", fmt(target));
     }
 }

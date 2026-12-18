@@ -25,6 +25,8 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::Read;
 
+use super::{MAX_COLS, MAX_ROWS};
+
 /// Largest accepted image edge, in pixels.
 pub const MAX_DIM: u32 = 8192;
 /// Largest decoded (RGBA8) size of one image.
@@ -126,15 +128,16 @@ impl ImageStore {
         for (&id, img) in &self.images {
             let Some(p) = &img.placement else { continue };
             self.placed_ids.push(id);
-            let end_row = p.row.saturating_add(p.cell_rows);
-            if end_row == 0 {
+            let start_row = p.row.min(MAX_ROWS);
+            let end_row = start_row.saturating_add(p.cell_rows).min(MAX_ROWS);
+            if end_row == 0 || start_row >= end_row {
                 continue;
             }
             let need_words = (end_row - 1) / 64 + 1;
             if self.row_mask.len() < need_words {
                 self.row_mask.resize(need_words, 0);
             }
-            for r in p.row..end_row {
+            for r in start_row..end_row {
                 self.row_mask[r >> 6] |= 1u64 << (r & 63);
             }
         }
@@ -206,14 +209,16 @@ impl ImageStore {
     }
 
     /// Place a previously-transmitted image at `(row, col)`, spanning
-    /// `cell_rows` x `cell_cols` terminal cells (each clamped to at least 1).
+    /// `cell_rows` x `cell_cols` terminal cells (clamped to valid terminal bounds).
     pub fn place_image(&mut self, id: u32, row: usize, col: usize, cell_rows: usize, cell_cols: usize) {
         if let Some(img) = self.images.get_mut(&id) {
+            let row = row.min(MAX_ROWS.saturating_sub(1));
+            let col = col.min(MAX_COLS.saturating_sub(1));
             img.placement = Some(ImagePlacement {
                 row,
                 col,
-                cell_rows: cell_rows.max(1),
-                cell_cols: cell_cols.max(1),
+                cell_rows: cell_rows.clamp(1, MAX_ROWS),
+                cell_cols: cell_cols.clamp(1, MAX_COLS),
             });
             self.touch(id);
             self.rebuild_placement_index();
@@ -231,7 +236,11 @@ impl ImageStore {
         for &id in &self.placed_ids {
             if let Some(img) = self.images.get(&id) {
                 if let Some(p) = &img.placement {
-                    if row >= p.row && row < p.row + p.cell_rows && col >= p.col && col < p.col + p.cell_cols {
+                    if row >= p.row
+                        && row < p.row.saturating_add(p.cell_rows)
+                        && col >= p.col
+                        && col < p.col.saturating_add(p.cell_cols)
+                    {
                         return Some(ImageCell {
                             image_id: img.id,
                             offset_x: (col - p.col) as u32,
@@ -298,8 +307,8 @@ impl ImageStore {
             "t" | "T" => self.accumulate_and_maybe_decode(&keys, payload, cursor_row, cursor_col),
             "p" => {
                 if let Some(id) = get_u32(&keys, b'i') {
-                    let row = get_usize(&keys, b'r').unwrap_or(cursor_row);
-                    let col = get_usize(&keys, b'c').unwrap_or(cursor_col);
+                    let row = get_usize(&keys, b'r').unwrap_or(cursor_row).min(MAX_ROWS.saturating_sub(1));
+                    let col = get_usize(&keys, b'c').unwrap_or(cursor_col).min(MAX_COLS.saturating_sub(1));
                     self.place_existing(id, row, col);
                 }
             }
@@ -377,8 +386,8 @@ impl ImageStore {
 
         let actual_id = self.add_image(id, w, h, rgba);
         if display {
-            let row = get_usize(&meta, b'r').unwrap_or(cursor_row);
-            let col = get_usize(&meta, b'c').unwrap_or(cursor_col);
+            let row = get_usize(&meta, b'r').unwrap_or(cursor_row).min(MAX_ROWS.saturating_sub(1));
+            let col = get_usize(&meta, b'c').unwrap_or(cursor_col).min(MAX_COLS.saturating_sub(1));
             let (cell_rows, cell_cols) = default_span(w, h);
             self.place_image(actual_id, row, col, cell_rows, cell_cols);
         }
@@ -400,8 +409,8 @@ fn raw_dims(keys: &[(u8, String)]) -> Option<(u32, u32)> {
 fn default_span(width: u32, height: u32) -> (usize, usize) {
     const CELL_W_PX: u32 = 9;
     const CELL_H_PX: u32 = 18;
-    let cols = width.div_ceil(CELL_W_PX).max(1) as usize;
-    let rows = height.div_ceil(CELL_H_PX).max(1) as usize;
+    let cols = (width.div_ceil(CELL_W_PX) as usize).clamp(1, MAX_COLS);
+    let rows = (height.div_ceil(CELL_H_PX) as usize).clamp(1, MAX_ROWS);
     (rows, cols)
 }
 
@@ -968,5 +977,27 @@ mod tests {
         assert!(!store.has_placements());
         assert!(!store.row_has_image(64));
         assert!(store.get_cell(64, 5).is_none());
+    }
+
+    #[test]
+    fn kitty_huge_row_col_values_do_not_oom_or_overflow() {
+        let mut term = Terminal::new(80, 24);
+        // Exact 40-byte OOM reproducer: r=usize::MAX, c=usize::MAX
+        feed_apc_command(
+            &mut term,
+            &format!("Ga=T,f=32,s=1,v=1,i=7,r={},c={};AAAA", usize::MAX, usize::MAX),
+        );
+        assert!(term.image_store.get_image(7).is_some());
+        assert!(term.image_store.has_placements());
+        assert!(term.image_store.row_mask.len() <= (MAX_ROWS - 1) / 64 + 1);
+        // Clamped into valid terminal bounds without overflow in get_cell.
+        assert!(term.image_store.get_cell(MAX_ROWS - 1, MAX_COLS - 1).is_some());
+        assert!(term.image_store.get_cell(usize::MAX, usize::MAX).is_none());
+
+        // Placement command `a=p` and direct `place_image` with huge spans also clamp safely.
+        feed_apc_command(&mut term, &format!("Ga=p,i=7,r={},c={};", usize::MAX, usize::MAX));
+        term.image_store.place_image(7, usize::MAX, usize::MAX, usize::MAX, usize::MAX);
+        assert!(term.image_store.row_mask.len() <= (MAX_ROWS - 1) / 64 + 1);
+        assert!(term.image_store.get_cell(MAX_ROWS - 1, MAX_COLS - 1).is_some());
     }
 }

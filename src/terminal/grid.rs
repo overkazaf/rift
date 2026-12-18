@@ -540,6 +540,7 @@ pub fn cells_text(cells: &[Cell]) -> String {
 //   hyperlinks or colored underlines never permanently exhaust the table.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// Borrowed view of a cell's extra attributes (returned by `Terminal::cell_extra`
 /// with zero locks and zero allocations).
@@ -573,8 +574,10 @@ pub(crate) struct Interner {
     buckets: std::collections::HashMap<u64, Vec<u16>>,
     /// Clock hand in `1..=u16::MAX` for second-chance eviction when full.
     clock: u16,
-    /// Per-slot second-chance reference bit (updated atomically under read lock).
-    referenced: Box<[AtomicU64; REF_WORDS]>,
+    /// Per-slot second-chance reference bit (updated atomically without locks).
+    referenced: Arc<[AtomicU64; REF_WORDS]>,
+    /// Monotonic counter bumped whenever a slot is recycled via `pick_victim`.
+    recycle_gen: Arc<AtomicU64>,
 }
 
 #[inline]
@@ -598,7 +601,8 @@ impl Interner {
             items: vec![Extra::default()],
             buckets: std::collections::HashMap::new(),
             clock: 1,
-            referenced,
+            referenced: Arc::from(referenced),
+            recycle_gen: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -694,6 +698,7 @@ impl Interner {
                 }
             }
             self.items[victim as usize] = Extra { cluster: cluster.to_string(), link, ulc, ulc_packed: packed };
+            self.recycle_gen.fetch_add(1, Ordering::Release);
             victim
         };
         self.buckets.entry(h).or_default().push(id);
@@ -704,9 +709,47 @@ impl Interner {
     }
 }
 
+struct GlobalInterner {
+    lock: std::sync::RwLock<Interner>,
+    referenced: Arc<[AtomicU64; REF_WORDS]>,
+    recycle_gen: Arc<AtomicU64>,
+}
+
+fn global_interner() -> &'static GlobalInterner {
+    static I: std::sync::OnceLock<GlobalInterner> = std::sync::OnceLock::new();
+    I.get_or_init(|| {
+        let inner = Interner::new();
+        let referenced = inner.referenced.clone();
+        let recycle_gen = inner.recycle_gen.clone();
+        GlobalInterner { lock: std::sync::RwLock::new(inner), referenced, recycle_gen }
+    })
+}
+
 fn interner() -> &'static std::sync::RwLock<Interner> {
-    static I: std::sync::OnceLock<std::sync::RwLock<Interner>> = std::sync::OnceLock::new();
-    I.get_or_init(|| std::sync::RwLock::new(Interner::new()))
+    &global_interner().lock
+}
+
+/// Monotonic generation bumped whenever the global `Interner` recycles a slot.
+/// Zero in normal sessions (< 65,535 unique extras); lets `Terminal::local_extras`
+/// detect global slot reuse with a single atomic load.
+#[inline]
+pub(crate) fn extra_recycle_gen() -> u64 {
+    global_interner().recycle_gen.load(Ordering::Acquire)
+}
+
+/// Lock-free second-chance touch of a global `Interner` slot so entries read
+/// through `Terminal::local_extras` stay hot and avoid premature clock eviction.
+#[inline]
+pub(crate) fn touch_extra_slot(id: u16) {
+    if id == 0 {
+        return;
+    }
+    let idx = (id as usize) >> 6;
+    let bit = 1u64 << (id & 63);
+    let word = &global_interner().referenced[idx];
+    if (word.load(Ordering::Relaxed) & bit) == 0 {
+        word.fetch_or(bit, Ordering::Relaxed);
+    }
 }
 
 impl Color {

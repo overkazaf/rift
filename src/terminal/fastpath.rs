@@ -35,7 +35,9 @@ impl Terminal {
             }
             return;
         }
-        self.scroll_offset = 0;
+        if self.scroll_on_output && self.scroll_offset != 0 {
+            self.scroll_to_bottom();
+        }
         let x = self.pen_extra();
         let template = super::Cell::with_pen(' ', self.fg, self.bg, self.attrs.bits(), x);
         let cols = self.cols;
@@ -52,22 +54,30 @@ impl Terminal {
             let room = cols - col;
             let n = room.min(bytes.len());
             let r = self.cursor_row;
-            let row = &mut self.grid.rows[r];
+            let mut cleared_extra = 0u16;
+            {
+                let row = &mut self.grid.rows[r];
 
-            // Overwriting the right half of a wide char orphans its left half.
-            if row[col].c == '\0' && !row[col].is_spacer() && col > 0 {
-                row[col - 1].c = ' ';
-                row[col - 1].clear_cluster();
+                // Overwriting the right half of a wide char orphans its left half.
+                if row[col].c == '\0' && !row[col].is_spacer() && col > 0 {
+                    row[col - 1].c = ' ';
+                    row[col - 1].clear_cluster();
+                    cleared_extra = row[col - 1].extra_id();
+                }
+                for (slot, &b) in row[col..col + n].iter_mut().zip(&bytes[..n]) {
+                    *slot = template;
+                    slot.c = b as char;
+                }
+                // Overwriting the left half of a wide char orphans its continuation.
+                let after = col + n;
+                if after < cols && row[after].c == '\0' && !row[after].is_spacer() {
+                    row[after].c = ' ';
+                }
             }
-            for (slot, &b) in row[col..col + n].iter_mut().zip(&bytes[..n]) {
-                *slot = template;
-                slot.c = b as char;
+            if cleared_extra != 0 {
+                self.sync_local_extra_id(cleared_extra);
             }
-            // Overwriting the left half of a wide char orphans its continuation.
             let after = col + n;
-            if after < cols && row[after].c == '\0' && !row[after].is_spacer() {
-                row[after].c = ' ';
-            }
             self.grid.raise(r, after.min(cols));
             self.last_printed = Some(bytes[n - 1] as char);
 
@@ -147,7 +157,7 @@ impl Terminal {
                     self.recycle_row(old);
                 }
             }
-            self.blocks.shift_lines(excess);
+            self.shift_top_lines(excess);
         }
         self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
     }

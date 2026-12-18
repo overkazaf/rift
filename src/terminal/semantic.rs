@@ -313,7 +313,7 @@ impl Terminal {
                 path.push(b';');
                 path.extend_from_slice(extra);
             }
-            if path.first() == Some(&b'/') {
+            if path.first() == Some(&b'/') && !path.iter().any(|b| b.is_ascii_control()) {
                 self.cwd = Some(String::from_utf8_lossy(&path).into_owned());
             }
         }
@@ -385,6 +385,13 @@ fn strip_ps1(line: &str) -> Option<&str> {
     Some(line[best..].trim())
 }
 
+/// Reject empty paths or paths containing ASCII control characters
+/// (`\x00-\x1f`, `\x7f`) so untrusted OSC 7 / OSC 1337 sequences cannot inject
+/// control bytes (e.g. `^C` / `\n`) into downstream CWD consumers.
+fn is_safe_cwd(s: &str) -> bool {
+    !s.is_empty() && !s.bytes().any(|b| b.is_ascii_control())
+}
+
 /// Parse `file://host/path` (or a bare absolute path) into a decoded path.
 pub fn parse_file_uri(uri: &[u8]) -> Option<String> {
     let rest = if let Some(r) = uri.strip_prefix(b"file://") {
@@ -396,7 +403,7 @@ pub fn parse_file_uri(uri: &[u8]) -> Option<String> {
         return None;
     };
     let decoded = percent_decode(rest);
-    String::from_utf8(decoded).ok().filter(|s| !s.is_empty())
+    String::from_utf8(decoded).ok().filter(|s| is_safe_cwd(s))
 }
 
 pub fn percent_decode(input: &[u8]) -> Vec<u8> {
@@ -461,6 +468,29 @@ mod tests {
         assert_eq!(t.cwd.as_deref(), Some("/tmp"));
         feed(&mut t, b"\x1b]1337;CurrentDir=/var/log\x07");
         assert_eq!(t.cwd.as_deref(), Some("/var/log"));
+    }
+
+    #[test]
+    fn osc7_and_osc1337_reject_ascii_control_chars() {
+        assert!(parse_file_uri(b"file://h/tmp/%03id%0a").is_none());
+        assert!(parse_file_uri(b"file://h/tmp/a%00b").is_none());
+        assert!(parse_file_uri(b"file://h/tmp/a%7fb").is_none());
+        assert!(parse_file_uri(b"file://h/tmp/a%1bb").is_none());
+        assert!(parse_file_uri(b"/tmp/foo\nbar").is_none());
+
+        let mut t = Terminal::new(40, 6);
+        feed(&mut t, b"\x1b]7;file://mac/safe/dir\x07");
+        assert_eq!(t.cwd.as_deref(), Some("/safe/dir"));
+
+        // Hostile OSC 7 with percent-encoded ^C and LF must be rejected.
+        feed(&mut t, b"\x1b]7;file://evil/tmp/%03id%0a\x07");
+        assert_eq!(t.cwd.as_deref(), Some("/safe/dir"));
+
+        // Hostile OSC 1337 with raw control chars must be rejected.
+        t.handle_osc1337(&[b"CurrentDir=/tmp/\x03id\n"]);
+        assert_eq!(t.cwd.as_deref(), Some("/safe/dir"));
+        t.handle_osc1337(&[b"CurrentDir=/tmp/del\x7f"]);
+        assert_eq!(t.cwd.as_deref(), Some("/safe/dir"));
     }
 
     #[test]

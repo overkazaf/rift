@@ -213,9 +213,14 @@ impl PtyKind {
         }
     }
 
+    #[allow(dead_code)] // backwards-compatible wrapper; Tab::resize_to uses resize_with_pixels
     pub fn resize(&self, cols: u16, rows: u16) {
+        self.resize_with_pixels(cols, rows, 0, 0);
+    }
+
+    pub fn resize_with_pixels(&self, cols: u16, rows: u16, pixel_width: u16, pixel_height: u16) {
         match self {
-            PtyKind::Local(p) => p.resize(cols, rows, 0, 0),
+            PtyKind::Local(p) => p.resize(cols, rows, pixel_width, pixel_height),
             PtyKind::Ssh(s) => s.resize(cols, rows),
             PtyKind::Inert => {}
         }
@@ -239,6 +244,9 @@ pub struct Pane {
     pub exited: Option<u32>,
     /// Output / input timing for the agent supervisor (see `crate::agents`).
     pub act: PaneActivity,
+    /// Last pixel dimensions `(width, height)` forwarded to `TIOCSWINSZ`, so
+    /// font-zoom / DPI changes re-send pixel geometry even if `(cols, rows)` stayed equal.
+    last_pixel_size: (u16, u16),
 }
 
 /// Output and input timing of a pane, used by Agent Mission Control to tell an
@@ -293,6 +301,7 @@ impl Pane {
                 carry_pos: 0,
                 exited: None,
                 act: PaneActivity::default(),
+                last_pixel_size: (0, 0),
             },
             Err(err) => {
                 log::error!("Pane {id}: failed to spawn shell: {err}");
@@ -319,6 +328,7 @@ impl Pane {
             carry_pos: 0,
             exited: None,
             act: PaneActivity::default(),
+            last_pixel_size: (0, 0),
         }
     }
 
@@ -337,6 +347,7 @@ impl Pane {
             carry_pos: 0,
             exited: None,
             act: PaneActivity::default(),
+            last_pixel_size: (0, 0),
         }
     }
 
@@ -437,11 +448,32 @@ impl Pane {
         }
     }
 
+    #[allow(dead_code)] // backwards-compatible wrapper; Tab::resize_to uses resize_with_pixels
     pub fn resize(&mut self, cols: usize, rows: usize) {
-        if cols != self.terminal.cols || rows != self.terminal.rows {
+        self.resize_with_pixels(cols, rows, 0, 0);
+    }
+
+    /// Resize the terminal and notify the PTY (`TIOCSWINSZ`) with both cell
+    /// dimensions and physical pixel dimensions `(pixel_width, pixel_height)`.
+    /// Also forwards updated pixel dimensions on zoom/DPI changes even when
+    /// `(cols, rows)` stayed unchanged.
+    pub fn resize_with_pixels(&mut self, cols: usize, rows: usize, pixel_width: u16, pixel_height: u16) {
+        let cells_changed = cols != self.terminal.cols || rows != self.terminal.rows;
+        let px = (pixel_width, pixel_height);
+        let pixels_changed = px != (0, 0) && px != self.last_pixel_size;
+        if cells_changed {
             self.terminal.resize(cols, rows);
-            self.pty.resize(cols as u16, rows as u16);
         }
+        if cells_changed || pixels_changed {
+            self.last_pixel_size = px;
+            self.pty.resize_with_pixels(cols as u16, rows as u16, pixel_width, pixel_height);
+        }
+    }
+
+    /// Last pixel dimensions `(width, height)` sent to the PTY.
+    #[allow(dead_code)]
+    pub fn last_pixel_size(&self) -> (u16, u16) {
+        self.last_pixel_size
     }
 
     pub fn title(&self) -> Option<&str> {
@@ -663,5 +695,15 @@ mod tests {
         assert_eq!(scan_printable_ascii(b""), 0);
         assert_eq!(scan_printable_ascii(b" ~"), 2);
         assert_eq!(scan_printable_ascii(b"0123456789abcdef\x1b[0m"), 16);
+    }
+
+    #[test]
+    fn resize_with_pixels_tracks_and_resends_pixel_dims_on_zoom() {
+        let mut pane = Pane::scripted(0, 80, 24);
+        pane.resize_with_pixels(80, 24, 800, 480);
+        assert_eq!(pane.last_pixel_size(), (800, 480));
+        // Same (cols, rows) after DPI/font zoom still updates pixel dimensions.
+        pane.resize_with_pixels(80, 24, 1600, 960);
+        assert_eq!(pane.last_pixel_size(), (1600, 960));
     }
 }
