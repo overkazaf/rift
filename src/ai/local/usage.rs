@@ -7,7 +7,8 @@
 //! memory for the Privacy Report.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use super::Feature;
@@ -118,18 +119,38 @@ pub fn now() -> u64 {
 pub struct Ledger {
     entries: VecDeque<Entry>,
     days: BTreeMap<u64, Day>,
+    /// Unflushed per-day deltas recorded by this process since the last merge-persist.
+    pending: BTreeMap<u64, Day>,
+    loaded_from_disk: bool,
+}
+
+fn add_day(dst: &mut Day, src: Day) {
+    dst.cloud_bytes = dst.cloud_bytes.saturating_add(src.cloud_bytes);
+    dst.cloud_reqs = dst.cloud_reqs.saturating_add(src.cloud_reqs);
+    dst.local_bytes = dst.local_bytes.saturating_add(src.local_bytes);
+    dst.local_reqs = dst.local_reqs.saturating_add(src.local_reqs);
+}
+
+fn merge_days(base: &mut BTreeMap<u64, Day>, deltas: &BTreeMap<u64, Day>) {
+    for (&day, &delta) in deltas {
+        add_day(base.entry(day).or_default(), delta);
+    }
+    while base.len() > KEEP_DAYS {
+        let first = *base.keys().next().unwrap();
+        base.remove(&first);
+    }
 }
 
 impl Ledger {
     pub fn record(&mut self, e: Entry) {
-        let d = self.days.entry(day_of(e.ts)).or_default();
-        if e.cloud {
-            d.cloud_bytes += e.bytes;
-            d.cloud_reqs += 1;
+        let day = day_of(e.ts);
+        let delta = if e.cloud {
+            Day { cloud_bytes: e.bytes, cloud_reqs: 1, local_bytes: 0, local_reqs: 0 }
         } else {
-            d.local_bytes += e.bytes;
-            d.local_reqs += 1;
-        }
+            Day { cloud_bytes: 0, cloud_reqs: 0, local_bytes: e.bytes, local_reqs: 1 }
+        };
+        add_day(self.days.entry(day).or_default(), delta);
+        add_day(self.pending.entry(day).or_default(), delta);
         self.entries.push_back(e);
         while self.entries.len() > KEEP_ENTRIES {
             self.entries.pop_front();
@@ -151,10 +172,7 @@ impl Ledger {
 
     /// `day<TAB>cloud_bytes<TAB>cloud_reqs<TAB>local_bytes<TAB>local_reqs` per line.
     pub fn serialize(&self) -> String {
-        self.days
-            .iter()
-            .map(|(k, d)| format!("{k}\t{}\t{}\t{}\t{}\n", d.cloud_bytes, d.cloud_reqs, d.local_bytes, d.local_reqs))
-            .collect()
+        serialize_days(&self.days)
     }
 
     pub fn parse(s: &str) -> Self {
@@ -171,13 +189,23 @@ impl Ledger {
             };
             days.insert(k, Day { cloud_bytes: cb, cloud_reqs: cr, local_bytes: lb, local_reqs: lr });
         }
-        Self { entries: VecDeque::new(), days }
+        Self { entries: VecDeque::new(), days, pending: BTreeMap::new(), loaded_from_disk: false }
     }
+}
+
+fn serialize_days(days: &BTreeMap<u64, Day>) -> String {
+    days.iter()
+        .map(|(k, d)| format!("{k}\t{}\t{}\t{}\t{}\n", d.cloud_bytes, d.cloud_reqs, d.local_bytes, d.local_reqs))
+        .collect()
 }
 
 // ── Global ledger ──
 
 static LEDGER: Mutex<Option<Ledger>> = Mutex::new(None);
+/// Serializes disk read-merge-write without ever blocking `LEDGER` readers on the UI thread.
+static IO_LOCK: Mutex<()> = Mutex::new(());
+static LOAD_STARTED: AtomicBool = AtomicBool::new(false);
+static PERSIST_NONCE: AtomicU64 = AtomicU64::new(0);
 
 pub fn usage_path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("RIFT_AI_USAGE_FILE") {
@@ -191,29 +219,110 @@ fn persist_enabled() -> bool {
     !cfg!(test) || std::env::var_os("RIFT_AI_USAGE_FILE").is_some()
 }
 
+/// Non-blocking ledger access: never performs disk I/O while holding `LEDGER`.
 fn with_ledger<R>(f: impl FnOnce(&mut Ledger) -> R) -> Option<R> {
     let mut g = LEDGER.lock().ok()?;
-    let l = g.get_or_insert_with(|| {
-        if persist_enabled() {
-            usage_path().and_then(|p| std::fs::read_to_string(p).ok()).map(|s| Ledger::parse(&s)).unwrap_or_default()
-        } else {
-            Ledger::default()
-        }
-    });
+    let l = g.get_or_insert_with(Ledger::default);
     Some(f(l))
 }
 
-fn persist(l: &Ledger) {
+/// Load persisted totals from disk once on a background thread so `today()`
+/// never stalls the UI render loop.
+fn ensure_loaded_async() {
     if !persist_enabled() {
         return;
     }
-    let Some(path) = usage_path() else { return };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    if LOAD_STARTED.swap(true, Ordering::AcqRel) {
+        return;
     }
-    let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, l.serialize()).and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
+    let Some(path) = usage_path() else { return };
+    std::thread::spawn(move || {
+        let _io = IO_LOCK.lock();
+        let disk = std::fs::read_to_string(&path)
+            .ok()
+            .map(|s| Ledger::parse(&s).days)
+            .unwrap_or_default();
+        let changed = with_ledger(|l| {
+            if l.loaded_from_disk {
+                return false;
+            }
+            let mut merged = disk;
+            merge_days(&mut merged, &l.pending);
+            l.days = merged;
+            l.loaded_from_disk = true;
+            true
+        })
+        .unwrap_or(false);
+        if changed {
+            crate::wake::wake();
+        }
+    });
+}
+
+/// Reload `path`, merge `deltas` into it, and atomically replace `path` using a
+/// PID+nonce-suffixed temporary file so concurrent Rift instances neither race
+/// on temp filenames nor overwrite each other's totals.
+pub(crate) fn persist_merge_to(path: &Path, deltas: &BTreeMap<u64, Day>) -> std::io::Result<BTreeMap<u64, Day>> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut merged = std::fs::read_to_string(path)
+        .ok()
+        .map(|s| Ledger::parse(&s).days)
+        .unwrap_or_default();
+    merge_days(&mut merged, deltas);
+
+    let nonce = PERSIST_NONCE.fetch_add(1, Ordering::Relaxed);
+    let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("ai_usage");
+    let tmp = path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!(".{stem}.tmp.{}.{nonce}", std::process::id()));
+    let body = serialize_days(&merged);
+
+    let write_res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(body.as_bytes())?;
+        f.flush()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(e) = write_res {
         let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(merged)
+}
+
+fn persist_deltas(deltas: BTreeMap<u64, Day>) {
+    if !persist_enabled() || deltas.is_empty() {
+        return;
+    }
+    let Some(path) = usage_path() else { return };
+    let _io = IO_LOCK.lock();
+    match persist_merge_to(&path, &deltas) {
+        Ok(merged) => {
+            with_ledger(|l| {
+                let mut combined = merged;
+                merge_days(&mut combined, &l.pending);
+                l.days = combined;
+                l.loaded_from_disk = true;
+            });
+        }
+        Err(_) => {
+            // Put unflushed deltas back so the next write retries them.
+            with_ledger(|l| {
+                merge_days(&mut l.pending, &deltas);
+            });
+        }
     }
 }
 
@@ -234,16 +343,24 @@ pub fn record(feature: Feature, config: &LlmConfig, payload: &str) {
 
 pub fn record_entry(e: Entry) {
     let cloud = e.cloud;
-    with_ledger(|l| {
+    // Snapshot pending deltas under the lock, then release `LEDGER` BEFORE any disk I/O.
+    let to_persist = with_ledger(|l| {
         l.record(e);
-        // Local-only traffic is flushed together with the next cloud write.
         if cloud {
-            persist(l);
+            std::mem::take(&mut l.pending)
+        } else {
+            BTreeMap::new()
         }
     });
+    if let Some(deltas) = to_persist {
+        if !deltas.is_empty() {
+            persist_deltas(deltas);
+        }
+    }
 }
 
 pub fn today() -> Day {
+    ensure_loaded_async();
     with_ledger(|l| l.today(now())).unwrap_or_default()
 }
 
@@ -369,5 +486,32 @@ mod tests {
         assert_eq!(format_bytes(1023), "1023 B");
         assert_eq!(format_bytes(1536), "1.5 KB");
         assert_eq!(format_bytes(5 << 20), "5.0 MB");
+    }
+
+    #[test]
+    fn persist_merge_combines_multi_process_deltas_without_clobbering() {
+        let dir = std::env::temp_dir().join(format!("rift-usage-merge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("ai_usage");
+        let day = 20_000u64;
+
+        let mut d1 = BTreeMap::new();
+        d1.insert(day, Day { cloud_bytes: 1000, cloud_reqs: 1, local_bytes: 50, local_reqs: 1 });
+        let m1 = persist_merge_to(&path, &d1).unwrap();
+        assert_eq!(m1[&day], Day { cloud_bytes: 1000, cloud_reqs: 1, local_bytes: 50, local_reqs: 1 });
+
+        // Second process merges its own delta on top of what process 1 wrote.
+        let mut d2 = BTreeMap::new();
+        d2.insert(day, Day { cloud_bytes: 2500, cloud_reqs: 2, local_bytes: 0, local_reqs: 0 });
+        let m2 = persist_merge_to(&path, &d2).unwrap();
+        assert_eq!(m2[&day], Day { cloud_bytes: 3500, cloud_reqs: 3, local_bytes: 50, local_reqs: 1 });
+
+        // Reloading from disk reflects the combined total, and no stray temp file remains.
+        let reloaded = Ledger::parse(&std::fs::read_to_string(&path).unwrap());
+        assert_eq!(reloaded.days[&day], m2[&day]);
+        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+        assert_eq!(entries.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

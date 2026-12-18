@@ -49,6 +49,15 @@ pub(crate) fn popover_top(rect_y: usize, rect_h: usize, ch: usize, pop_h: usize,
     above.max(rect_y)
 }
 
+/// Horizontal anchor for the OS IME candidate popup inside the Cmd+K input,
+/// measured in terminal cells (`str_cells`) rather than char count so CJK
+/// text and preedit align with the rendered caret.
+pub(crate) fn ime_caret_x(ir_x: usize, pad_x: usize, cw: usize, cols: usize, shown: &str, shown_cursor: usize) -> usize {
+    let prefix: String = shown.chars().take(shown_cursor).collect();
+    let vis_cursor = crate::ai::chat::markdown::str_cells(&prefix).min(cols);
+    ir_x + pad_x + vis_cursor * cw
+}
+
 enum Bar {
     Fix { cmd: String, expl: String, dangerous: bool, can_accept: bool },
     Wait { query: String, secs: f32 },
@@ -283,10 +292,10 @@ pub fn draw(
         };
         cx.text_input(ir, &shown, shown_cursor, None, placeholder, true);
 
-        // IME candidate window anchor: the caret inside the input.
+        // IME candidate window anchor: the caret inside the input (cell-width aware for CJK).
         let cols = cx.cols(ir.w.saturating_sub(2 * tk.sp.md + 2 * tk.scale)).max(1);
-        let vis_cursor = shown_cursor.min(cols);
-        ai.ime_hint = Some(Rect::new(ir.x + tk.sp.md + vis_cursor * tk.cw, ir.y, tk.cw, ir.h));
+        let caret_x = ime_caret_x(ir.x, tk.sp.md, tk.cw, cols, &shown, shown_cursor);
+        ai.ime_hint = Some(Rect::new(caret_x, ir.y, tk.cw, ir.h));
 
         let enter_label = match &pop.mode {
             PopoverMode::Ask => "ask",
@@ -338,5 +347,15 @@ mod tests {
         assert!(y + 100 <= 40 + 17 * 20, "{y}");
         // Tiny pane: clamps to the pane top.
         assert_eq!(popover_top(40, 60, 20, 100, 1), 40);
+    }
+
+    #[test]
+    fn ime_caret_x_uses_display_cells_for_cjk() {
+        // 3 CJK chars = 6 display cells, not 3.
+        let x_cjk = ime_caret_x(100, 8, 10, 40, "你好吗abc", 3);
+        assert_eq!(x_cjk, 100 + 8 + 6 * 10);
+        // Clamps to `cols`.
+        let x_clamped = ime_caret_x(100, 8, 10, 4, "你好吗", 3);
+        assert_eq!(x_clamped, 100 + 8 + 4 * 10);
     }
 }

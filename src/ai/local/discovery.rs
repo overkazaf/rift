@@ -4,13 +4,16 @@
 //! thread, all probes in parallel, 300 ms each) and caches what answered.
 //! Absent servers are silent: no logs, no errors.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::ai::chat::json::Json;
 use crate::ai::LlmConfig;
 
 pub const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
+/// Minimum interval between background discovery refreshes triggered by UI opens.
+pub const REFRESH_COOLDOWN: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServerKind {
@@ -189,9 +192,55 @@ struct State {
     started: bool,
     done: bool,
     servers: Vec<LocalServer>,
+    last_refresh: Option<Instant>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { started: false, done: false, servers: Vec::new() });
+static STATE: Mutex<State> = Mutex::new(State {
+    started: false,
+    done: false,
+    servers: Vec::new(),
+    last_refresh: None,
+});
+static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+struct InFlightGuard;
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
+pub(crate) fn cooldown_elapsed(last: Option<Instant>, now: Instant, cooldown: Duration) -> bool {
+    last.is_none_or(|t| now.saturating_duration_since(t) >= cooldown)
+}
+
+fn spawn_probe_thread() {
+    if IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    if std::thread::Builder::new()
+        .name("ai-discovery".into())
+        .spawn(|| {
+            let _guard = InFlightGuard;
+            let found = discover_with(&default_probes(), PROBE_TIMEOUT);
+            if let Ok(mut s) = STATE.lock() {
+                s.servers = found;
+                s.started = true;
+                s.done = true;
+                s.last_refresh = Some(Instant::now());
+            }
+            GENERATION.fetch_add(1, Ordering::Release);
+            crate::wake::wake();
+        })
+        .is_err()
+    {
+        IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
 
 /// Start the one-time background discovery (idempotent).
 pub fn start() {
@@ -202,28 +251,26 @@ pub fn start() {
         }
         s.started = true;
     }
-    std::thread::spawn(|| {
-        let found = discover_with(&default_probes(), PROBE_TIMEOUT);
-        if let Ok(mut s) = STATE.lock() {
-            s.servers = found;
-            s.done = true;
-        }
-        crate::wake::wake();
-    });
+    spawn_probe_thread();
 }
 
 /// Re-run discovery (e.g. when the model picker opens); the previous result
-/// stays visible until the new one lands.
+/// stays visible until the new one lands. Guarded by an in-flight flag and a
+/// cooldown so rapid palette opens do not spawn bursts of probe threads.
 pub fn refresh() {
-    std::thread::spawn(|| {
-        let found = discover_with(&default_probes(), PROBE_TIMEOUT);
-        if let Ok(mut s) = STATE.lock() {
-            s.servers = found;
-            s.started = true;
-            s.done = true;
+    let now = Instant::now();
+    {
+        let Ok(s) = STATE.lock() else { return };
+        if !cooldown_elapsed(s.last_refresh, now, REFRESH_COOLDOWN) {
+            return;
         }
-        crate::wake::wake();
-    });
+    }
+    spawn_probe_thread();
+}
+
+/// Monotonic counter incremented whenever discovery finishes updating the cache.
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
 }
 
 /// Has the startup discovery finished?
@@ -315,5 +362,13 @@ mod tests {
         assert_eq!(found[0].base_url, ollama);
         assert_eq!(found[1].kind, ServerKind::LmStudio);
         assert_eq!(found[1].models.len(), 2);
+    }
+
+    #[test]
+    fn refresh_cooldown_prevents_rapid_reprobes() {
+        let now = Instant::now();
+        assert!(cooldown_elapsed(None, now, REFRESH_COOLDOWN));
+        assert!(!cooldown_elapsed(Some(now), now + Duration::from_secs(1), REFRESH_COOLDOWN));
+        assert!(cooldown_elapsed(Some(now), now + REFRESH_COOLDOWN, REFRESH_COOLDOWN));
     }
 }

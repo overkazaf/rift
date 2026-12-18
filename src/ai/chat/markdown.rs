@@ -243,10 +243,35 @@ pub fn wrap_spans(spans: &[Span], width: usize) -> Vec<Line> {
                 if !matches!(atoms.last(), Some((_, _, _, true))) || sp.style == Style::Code {
                     atoms.push((" ".into(), sp.style, 1, true));
                 }
+            } else if cells(c) == 0 {
+                // Preserve zero-width joiners (\u{200D}), variation selectors
+                // (\u{FE0F}/\u{FE0E}) and combining marks by attaching them to
+                // the current word or the preceding non-space atom (e.g. a wide emoji/CJK char).
+                if !c.is_control() {
+                    if !word.is_empty() {
+                        word.push(c);
+                    } else if let Some((prev, style, _, is_space)) = atoms.last_mut() {
+                        if !*is_space && *style == sp.style {
+                            prev.push(c);
+                        }
+                    }
+                }
             } else if is_wide(c) {
-                flush_word(&mut atoms, &mut word, &mut wcells);
-                atoms.push((c.to_string(), sp.style, 2, false));
-            } else if cells(c) > 0 || !word.is_empty() {
+                if word.is_empty()
+                    && atoms.last().is_some_and(|(prev, style, _, is_space)| {
+                        !*is_space && *style == sp.style && prev.ends_with('\u{200D}')
+                    })
+                {
+                    // ZWJ-joined emoji sequence: keep attached to the preceding atom.
+                    if let Some((prev, _, pw, _)) = atoms.last_mut() {
+                        prev.push(c);
+                        *pw += 2;
+                    }
+                } else {
+                    flush_word(&mut atoms, &mut word, &mut wcells);
+                    atoms.push((c.to_string(), sp.style, 2, false));
+                }
+            } else {
                 wcells += cells(c);
                 word.push(c);
             }
@@ -285,10 +310,10 @@ pub fn wrap_spans(spans: &[Span], width: usize) -> Vec<Line> {
             line_push(&mut cur, &text, style);
             cur_w = w;
         } else {
-            // Over-long word: hard split by cells.
+            // Over-long word: hard split by cells (never break before a zero-width char).
             for c in text.chars() {
                 let cw = cells(c);
-                if cur_w + cw > width && cur_w > 0 {
+                if cw > 0 && cur_w + cw > width && cur_w > 0 {
                     lines.push(std::mem::take(&mut cur));
                     cur_w = 0;
                 }
@@ -322,7 +347,7 @@ pub fn wrap_code_line(line: &str, width: usize) -> Vec<String> {
     for c in line.chars() {
         let c = if c == '\t' { ' ' } else { c };
         let cw = cells(c);
-        if w + cw > width && w > 0 {
+        if cw > 0 && w + cw > width && w > 0 {
             out.push(std::mem::take(&mut cur));
             w = 0;
         }
@@ -435,5 +460,22 @@ mod tests {
         assert_eq!(wrap_code_line("abcdef", 4), vec!["abcd", "ef"]);
         assert_eq!(wrap_code_line("中中中", 5), vec!["中中", "中"]);
         assert_eq!(wrap_code_line("", 4), vec![""]);
+    }
+
+    #[test]
+    fn wrap_spans_preserves_emoji_zwj_vs16_and_combining_marks() {
+        // Compound ZWJ family emoji + VS16 warning + wide emoji with VS16.
+        let src = "ok \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} \u{26A0}\u{FE0F} \u{26A1}\u{FE0F} 中\u{0301}";
+        let wrapped = wrap_spans(&[Span::new(src, Style::Normal)], 40);
+        let joined = text(&wrapped).join("");
+        assert_eq!(joined, src, "ZWJ, VS16, and combining marks must not be dropped");
+        assert!(joined.contains('\u{200D}'));
+        assert!(joined.contains('\u{FE0F}'));
+        assert!(joined.contains('\u{0301}'));
+
+        // Narrow wrap keeps the ZWJ emoji intact on one line when it fits.
+        let narrow = wrap_spans(&[Span::new("hi \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", Style::Normal)], 6);
+        let lines = text(&narrow);
+        assert_eq!(lines, vec!["hi", "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"]);
     }
 }

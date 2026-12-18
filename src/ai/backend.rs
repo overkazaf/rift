@@ -61,6 +61,9 @@ pub fn complete_with(config: &LlmConfig, prompt: &str, feature: Feature, structu
 }
 
 fn call(config: &LlmConfig, messages: &[Message], feature: Feature, structured: bool) -> Result<String, String> {
+    if let Some(err) = config.unsupported_provider_error() {
+        return Err(err);
+    }
     let ollama = config.provider == "ollama";
     let loopback = is_loopback_url(&config.api_url);
     let (url, body) = build_body(config, messages, structured);
