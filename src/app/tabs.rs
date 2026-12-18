@@ -2,8 +2,9 @@
 //! chevrons, right-click tab context menu, drag-to-reorder, middle-click close,
 //! inline rename (double-click), and consolidated tab activation.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use unicode_width::UnicodeWidthChar;
 use winit::event::KeyEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, NamedKey};
@@ -15,8 +16,14 @@ use crate::ui::tabbar::{self, TabBarHit, TabBarViewport, TabEditor, TabHit};
 use crate::ui::MenuAction;
 use crate::window::manager::TabEvent;
 
-/// Pixels the pointer must travel before a press becomes a tab drag.
-const DRAG_THRESHOLD: usize = 6;
+/// Logical px the pointer must travel before a press becomes a tab drag.
+const DRAG_THRESHOLD_LOGICAL: f64 = 6.0;
+/// Auto-scroll step cadence while dragging a tab past a visible overflow edge.
+const DRAG_AUTOSCROLL: Duration = Duration::from_millis(120);
+
+fn drag_threshold(app: &App) -> usize {
+    (DRAG_THRESHOLD_LOGICAL * app.win.scale_factor).round().max(4.0) as usize
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct TabDrag {
@@ -34,6 +41,7 @@ pub struct TabUi {
     pub editor: Option<TabEditor>,
     /// Leftmost visible tab index when tabs overflow `MIN_TAB_COLS`.
     pub scroll_offset: usize,
+    last_drag_scroll: Option<Instant>,
 }
 
 impl TabUi {
@@ -69,6 +77,42 @@ fn to_tab_hit(h: TabBarHit) -> Option<TabHit> {
         TabBarHit::Close(i) => Some(TabHit::Close(i)),
         TabBarHit::Plus => Some(TabHit::Plus),
         TabBarHit::ScrollLeft | TabBarHit::ScrollRight => None,
+    }
+}
+
+/// Maximum valid `scroll_offset` for `tab_count` given the current viewport
+/// (`tab_count.saturating_sub(visible)`).
+pub(crate) fn max_scroll_offset_for(tab_count: usize, vp: &TabBarViewport) -> usize {
+    let visible = vp.visible_end.saturating_sub(vp.visible_start).max(1);
+    tab_count.saturating_sub(visible)
+}
+
+fn max_scroll_offset(app: &App) -> usize {
+    match bar_viewport(app) {
+        Some(vp) => max_scroll_offset_for(app.win.wm.tab_count(), &vp),
+        None => 0,
+    }
+}
+
+/// Scroll overflowing tabs by `delta` steps (positive = right, negative = left).
+/// Returns true if `scroll_offset` changed.
+pub fn scroll_by(app: &mut App, delta: i32) -> bool {
+    if delta == 0 {
+        return false;
+    }
+    let max = max_scroll_offset(app);
+    let old = app.win.mui.tabs.scroll_offset.min(max);
+    let next = if delta > 0 {
+        old.saturating_add(delta as usize).min(max)
+    } else {
+        old.saturating_sub(delta.unsigned_abs() as usize)
+    };
+    app.win.mui.tabs.scroll_offset = next;
+    if next != old {
+        app.request_redraw();
+        true
+    } else {
+        false
     }
 }
 
@@ -147,7 +191,9 @@ pub fn activate_tab(app: &mut App, idx: usize) {
                 p.write(b"\x1b[O");
             }
         }
-        app.win.selection.clear();
+        super::mouse::clear_selection(app);
+        app.win.blocks_ui.selected = None;
+        app.win.mui.scrollbar.drag = None;
         app.win.mui.scrollbar.reset();
         app.win.mouse_tracker.reset();
         super::overlays::clear_ime(app);
@@ -190,7 +236,9 @@ pub(crate) fn close_tab(app: &mut App, idx: usize) {
     if app.win.wm.tab_count() <= 1 || idx >= app.win.wm.tab_count() {
         return;
     }
-    app.win.selection.clear();
+    super::mouse::clear_selection(app);
+    app.win.blocks_ui.selected = None;
+    app.win.mui.scrollbar.drag = None;
     app.win.mui.scrollbar.reset();
     app.win.mouse_tracker.reset();
     super::overlays::clear_ime(app);
@@ -210,7 +258,7 @@ pub fn press(app: &mut App, event_loop: &ActiveEventLoop) {
             app.win.mui.tabs.scroll_offset = app.win.mui.tabs.scroll_offset.saturating_sub(1);
         }
         Some(TabBarHit::ScrollRight) => {
-            let max = app.win.wm.tab_count().saturating_sub(1);
+            let max = max_scroll_offset(app);
             app.win.mui.tabs.scroll_offset = (app.win.mui.tabs.scroll_offset + 1).min(max);
         }
         Some(TabBarHit::Plus) => {
@@ -315,8 +363,10 @@ pub fn handle_tab_menu_move(app: &mut App) -> bool {
 
 /// Keyboard navigation for the tab context menu.
 pub fn handle_tab_menu_key(app: &mut App, event: &KeyEvent, event_loop: &ActiveEventLoop) -> bool {
+    let shift = app.win.modifiers.shift_key();
     match &event.logical_key {
         Key::Named(NamedKey::Escape) => app.win.tab_menu.close(),
+        Key::Named(NamedKey::Tab) if shift => app.win.tab_menu.move_sel(-1),
         Key::Named(NamedKey::ArrowDown) | Key::Named(NamedKey::Tab) => app.win.tab_menu.move_sel(1),
         Key::Named(NamedKey::ArrowUp) => app.win.tab_menu.move_sel(-1),
         Key::Named(NamedKey::Home) => app.win.tab_menu.select_edge(false),
@@ -339,11 +389,11 @@ fn run_tab_menu_cmd(app: &mut App, cmd: TabMenuCmd, event_loop: &ActiveEventLoop
         TabMenuCmd::Duplicate(idx) => {
             if idx < app.win.wm.tab_count() {
                 activate_tab(app, idx);
-                let p = app.win.wm.active_pane();
-                let (c, r) = (p.terminal.cols, p.terminal.rows);
+                let (c, r) = shortcuts::full_tab_size(app);
                 app.win.wm.new_tab(c, r);
                 let new_idx = app.win.wm.active_tab;
                 activate_tab(app, new_idx);
+                shortcuts::resize_from_window(app);
             }
         }
         TabMenuCmd::Close(idx) => request_close_tab(app, idx),
@@ -377,13 +427,28 @@ fn run_tab_menu_cmd(app: &mut App, cmd: TabMenuCmd, event_loop: &ActiveEventLoop
             if app.win.wm.tab_count() <= 1 || idx >= app.win.wm.tab_count() {
                 return;
             }
-            let cwd = app.win.wm.tabs[idx].active_pane().terminal.cwd.clone();
-            super::window_ops::open_window(
+            use crate::window::pane::PtyKind;
+            let pane = app.win.wm.tabs[idx].active_pane();
+            let cwd = match pane.pty {
+                PtyKind::Local(_) | PtyKind::Inert => pane.terminal.cwd.clone(),
+                PtyKind::Ssh(_) => None,
+            };
+            let orig_win = app.win.id;
+            let running = super::window_ops::tab_running_processes(&app.win.wm.tabs[idx], &app.agents);
+            let opened = super::window_ops::open_window(
                 app,
                 event_loop,
                 super::window_ops::OpenSpec { cwd, ..Default::default() },
             );
-            close_tab(app, idx);
+            if opened.is_some() {
+                if running > 0 {
+                    // Never silently kill running jobs: confirm in the original window.
+                    app.focus_window(orig_win);
+                    request_close_tab(app, idx);
+                } else {
+                    close_tab(app, idx);
+                }
+            }
         }
     }
     app.request_redraw();
@@ -395,22 +460,58 @@ pub fn on_cursor_moved(app: &mut App) -> bool {
     let (x, y) = (app.win.cursor_x, app.win.cursor_y);
 
     if let Some(mut d) = app.win.mui.tabs.drag {
-        if !d.active && x.abs_diff(d.from_x) >= DRAG_THRESHOLD {
+        if !d.active && x.abs_diff(d.from_x) >= drag_threshold(app) {
             d.active = true;
         }
         if d.active {
             if let Some(vp) = bar_viewport(app) {
-                let target = vp
+                let n = app.win.wm.tab_count();
+                let max_scroll = max_scroll_offset_for(n, &vp);
+                let now = Instant::now();
+                let can_step = app
+                    .win
+                    .mui
                     .tabs
-                    .iter()
-                    .find(|&&(_, (a, b))| x >= a && x < b)
-                    .map(|&(idx, _)| idx)
-                    .unwrap_or_else(|| {
-                        if let Some(&(first, (a, _))) = vp.tabs.first() {
-                            if x < a { return first; }
-                        }
-                        vp.tabs.last().map_or(d.cur, |&(last, _)| last)
-                    });
+                    .last_drag_scroll
+                    .map_or(true, |t| now.duration_since(t) >= DRAG_AUTOSCROLL);
+                let first_x0 = vp.tabs.first().map(|&(_, (a, _))| a).unwrap_or(0);
+                let last_x1 = vp.tabs.last().map(|&(_, (_, b))| b).unwrap_or(0);
+
+                // Auto-scroll overflowed tab bar when dragging past either visible edge.
+                let mut target = if x < first_x0 && vp.visible_start > 0 {
+                    if can_step {
+                        app.win.mui.tabs.last_drag_scroll = Some(now);
+                        let next_off = vp.visible_start.saturating_sub(1);
+                        app.win.mui.tabs.scroll_offset = next_off;
+                        next_off
+                    } else {
+                        vp.visible_start
+                    }
+                } else if x >= last_x1 && vp.visible_end < n {
+                    if can_step {
+                        app.win.mui.tabs.last_drag_scroll = Some(now);
+                        let next_off = (vp.scroll_offset + 1).min(max_scroll);
+                        app.win.mui.tabs.scroll_offset = next_off;
+                        let vis = vp.visible_end.saturating_sub(vp.visible_start).max(1);
+                        (next_off + vis - 1).min(n.saturating_sub(1))
+                    } else {
+                        vp.visible_end.saturating_sub(1)
+                    }
+                } else {
+                    app.win.mui.tabs.last_drag_scroll = None;
+                    vp.tabs
+                        .iter()
+                        .find(|&&(_, (a, b))| x >= a && x < b)
+                        .map(|&(idx, _)| idx)
+                        .unwrap_or_else(|| {
+                            if x < first_x0 {
+                                vp.visible_start
+                            } else {
+                                vp.tabs.last().map_or(d.cur, |&(last, _)| last)
+                            }
+                        })
+                };
+                target = target.min(n.saturating_sub(1));
                 if target != d.cur && app.win.wm.move_tab(d.cur, target) {
                     d.cur = target;
                     sync_tab_events(app);
@@ -437,6 +538,7 @@ pub fn on_cursor_moved(app: &mut App) -> bool {
 
 /// Left button released: ends a tab drag. True when one was in progress.
 pub fn end_drag(app: &mut App) -> bool {
+    app.win.mui.tabs.last_drag_scroll = None;
     let was = app.win.mui.tabs.drag.take().is_some();
     if was {
         app.request_redraw();
@@ -478,19 +580,71 @@ pub fn cancel_edit(app: &mut App) {
     }
 }
 
-/// A press that is not on the editor's own field commits the rename.
-pub fn press_outside_editor(app: &mut App) {
-    let Some(ed) = &app.win.mui.tabs.editor else { return };
-    let inside = bar_viewport(app)
-        .and_then(|vp| vp.tabs.iter().find(|&&(i, _)| i == ed.idx).map(|&(_, slot)| slot))
-        .map_or(false, |slot| {
-            let (x, y, w, h) = tabbar::editor_rect(slot, app.tab_bar_height());
-            let (px, py) = (app.win.cursor_x, app.win.cursor_y);
-            px >= x && px < x + w && py >= y && py < y + h
-        });
-    if !inside {
-        commit_edit(app);
+/// Compute character caret position inside an inline tab rename field for
+/// click pixel `px`, matching `tabbar::render_editor`'s horizontal layout.
+pub(crate) fn editor_caret_for_x(text: &str, click_x: usize, field_x: usize, cw: usize) -> usize {
+    const PAD: usize = 6;
+    let cw = cw.max(1);
+    let tx = field_x + PAD;
+    if click_x <= tx {
+        return 0;
     }
+    let rel = click_x - tx;
+    let mut px = 0usize;
+    for (idx, c) in text.chars().enumerate() {
+        let w = c.width().unwrap_or(0).max(1) * cw;
+        if rel < px + w / 2 {
+            return idx;
+        }
+        px += w;
+    }
+    text.chars().count()
+}
+
+/// Pure hit-test + caret positioning for a press while a tab rename editor is open.
+/// Returns `true` when the press landed inside `editor_rect` (consumed, caret placed)
+/// and `false` when outside (caller should commit and forward the click).
+pub(crate) fn handle_editor_press_in_rect(
+    ed: &mut TabEditor,
+    rect: (usize, usize, usize, usize),
+    px: usize,
+    py: usize,
+    cw: usize,
+) -> bool {
+    let (x, y, w, h) = rect;
+    let inside = px >= x && px < x + w && py >= y && py < y + h;
+    if inside {
+        ed.all = false;
+        ed.caret = editor_caret_for_x(&ed.text, px, x, cw);
+        true
+    } else {
+        false
+    }
+}
+
+/// Handles a press while an inline tab rename editor is open.
+/// Returns `true` when the click landed INSIDE the editor (consumed + caret
+/// positioned so it never falls through to close/drag the tab); returns `false`
+/// when no editor is open or the click landed outside (committing the rename).
+pub fn press_outside_editor(app: &mut App) -> bool {
+    let Some(ed_idx) = app.win.mui.tabs.editor.as_ref().map(|e| e.idx) else {
+        return false;
+    };
+    let rect = bar_viewport(app)
+        .and_then(|vp| vp.tabs.iter().find(|&&(i, _)| i == ed_idx).map(|&(_, slot)| slot))
+        .map(|slot| tabbar::editor_rect(slot, app.tab_bar_height()));
+    let (px, py) = (app.win.cursor_x, app.win.cursor_y);
+    let cw = app.win.renderer.cell_width();
+    if let Some(rect) = rect {
+        if let Some(ed) = app.win.mui.tabs.editor.as_mut() {
+            if handle_editor_press_in_rect(ed, rect, px, py, cw) {
+                app.request_redraw();
+                return true;
+            }
+        }
+    }
+    commit_edit(app);
+    false
 }
 
 /// Insert committed IME text into the rename field. False when not editing.
@@ -508,7 +662,34 @@ pub fn insert_text(app: &mut App, text: &str) -> bool {
 /// Key handling while renaming (consumes every key).
 pub fn handle_key(app: &mut App, event: &KeyEvent) -> bool {
     let m = app.win.modifiers;
+    let primary = if cfg!(target_os = "macos") {
+        m.super_key() && !m.control_key()
+    } else {
+        m.control_key() && !m.super_key()
+    };
     let Some(ed) = app.win.mui.tabs.editor.as_mut() else { return false };
+    if primary {
+        if let Some(ch) = super::overlays::shortcut_key_char(event) {
+            match ch.as_str() {
+                "v" => {
+                    if let Some(text) = crate::window::selection::paste_from_clipboard() {
+                        ed.insert_str(&crate::window::selection::sanitize_paste(text.lines().next().unwrap_or(""), false));
+                    }
+                }
+                "a" => ed.select_all(),
+                "c" => crate::window::selection::copy_to_clipboard(&ed.text),
+                "x" => {
+                    crate::window::selection::copy_to_clipboard(&ed.text);
+                    ed.select_all();
+                    ed.backspace();
+                }
+                _ => {}
+            }
+            app.request_redraw();
+            return true;
+        }
+        return true;
+    }
     match &event.logical_key {
         Key::Named(NamedKey::Enter) => {
             commit_edit(app);
@@ -525,24 +706,54 @@ pub fn handle_key(app: &mut App, event: &KeyEvent) -> bool {
         Key::Named(NamedKey::Home) => ed.home(),
         Key::Named(NamedKey::End) => ed.end(),
         Key::Named(NamedKey::Space) if !m.super_key() && !m.control_key() => ed.insert_str(" "),
-        Key::Character(s) if m.super_key() => match s.to_ascii_lowercase().as_str() {
-            "v" => {
-                if let Some(text) = crate::window::selection::paste_from_clipboard() {
-                    ed.insert_str(&crate::window::selection::sanitize_paste(text.lines().next().unwrap_or(""), false));
-                }
-            }
-            "a" => ed.select_all(),
-            "c" => crate::window::selection::copy_to_clipboard(&ed.text),
-            "x" => {
-                crate::window::selection::copy_to_clipboard(&ed.text);
-                ed.select_all();
-                ed.backspace();
-            }
-            _ => {}
-        },
-        Key::Character(s) if !m.control_key() => ed.insert_str(s),
+        Key::Character(s) if !m.control_key() && !m.super_key() => ed.insert_str(s),
         _ => {}
     }
     app.request_redraw();
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn press_inside_editor_consumes_click_and_positions_caret() {
+        let mut ed = TabEditor::new(0, "hello");
+        assert!(ed.all);
+        let rect = tabbar::editor_rect((0, 200), 34); // (6, 4, 188, 26)
+        // Click inside editor at ~2 chars from text origin (field_x=6, pad=6 -> tx=12; cw=10 -> x=33 -> caret=2)
+        assert!(handle_editor_press_in_rect(&mut ed, rect, 33, 12, 10));
+        assert!(!ed.all);
+        assert_eq!(ed.caret, 2);
+
+        // Click on the far right (overlapping where the tab's close zone would be) is STILL consumed!
+        assert!(handle_editor_press_in_rect(&mut ed, rect, rect.0 + rect.2 - 1, 12, 10));
+        assert_eq!(ed.caret, 5);
+
+        // Click outside editor returns false (caller commits edit and proceeds).
+        assert!(!handle_editor_press_in_rect(&mut ed, rect, 250, 12, 10));
+        assert!(!handle_editor_press_in_rect(&mut ed, rect, 30, 50, 10));
+    }
+
+    #[test]
+    fn cjk_caret_positioning_uses_display_width() {
+        // "中文a": '中' (2*10=20px), '文' (20px), 'a' (10px), tx = 6 + 6 = 12
+        assert_eq!(editor_caret_for_x("中文a", 12, 6, 10), 0);
+        assert_eq!(editor_caret_for_x("中文a", 25, 6, 10), 1); // past half of '中' (12+10=22)
+        assert_eq!(editor_caret_for_x("中文a", 45, 6, 10), 2); // past half of '文' (32+10=42)
+        assert_eq!(editor_caret_for_x("中文a", 80, 6, 10), 3);
+    }
+
+    #[test]
+    fn scroll_right_cap_stops_at_tab_count_minus_visible() {
+        // 10 tabs, 600px wide, 34px plus, 10px cell_w -> overflowing viewport
+        let vp = tabbar::layout_scrolled(600, 10, 34, 10, 0);
+        let vis = vp.visible_end - vp.visible_start;
+        assert!(vis < 10);
+        assert_eq!(max_scroll_offset_for(10, &vp), 10 - vis);
+        // Non-overflowing: max scroll offset is 0
+        let vp_fit = tabbar::layout_scrolled(1200, 3, 34, 10, 0);
+        assert_eq!(max_scroll_offset_for(3, &vp_fit), 0);
+    }
 }

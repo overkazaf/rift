@@ -30,16 +30,22 @@ use super::App;
 
 // ── Unified Overlay Stack (Single Source of Truth) ──────────────────────
 //
-// Layering order (front to back):
-//   1. `BlockingModal`     — ConfirmModal, ExecPreview (never dismiss on backdrop)
-//   2. `TransientPopover`  — ContextMenu, TabContextMenu, InlineAi popover, TabRename, Autocomplete
-//   3. `ActiveModal`       — Single mutually exclusive overlay slot (opening one closes any previous)
+// Strict layering order (front to back):
+//   1. `BlockingModal`     — ConfirmModal, ExecPreview, SshDialog, WebViewDialog
+//                            (ConfirmModal & ExecPreview never dismiss on backdrop)
+//   2. `FullOverlay`       — Single mutually exclusive overlay slot
+//   3. `TransientPopover`  — ContextMenu, TabContextMenu, TabRename, InlineAi popover, Autocomplete
+//   4. `BrowserEditing`    — Embedded browser address bar
+//   5. `Terminal`          — Active pane PTY
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum OverlayLayer {
-    BlockingModal,
-    TransientPopover,
-    ActiveModal,
+    Terminal = 0,
+    BrowserEditing = 1,
+    TransientPopover = 2,
+    FullOverlay = 3,
+    BlockingModal = 4,
 }
 
 #[allow(dead_code)]
@@ -48,13 +54,9 @@ pub enum OverlayId {
     // BlockingModal
     Confirm,
     ExecPreview,
-    // TransientPopover
-    ContextMenu,
-    TabContextMenu,
-    InlineAi,
-    TabRename,
-    Autocomplete,
-    // ActiveModal (mutually exclusive)
+    SshDialog,
+    WebViewDialog,
+    // FullOverlay (mutually exclusive)
     Tutorial,
     Workflow,
     TimeWarp,
@@ -62,8 +64,6 @@ pub enum OverlayId {
     ObserverSummary,
     Welcome,
     Preferences,
-    SshDialog,
-    WebViewDialog,
     CommandPalette,
     Search,
     CompareView,
@@ -81,23 +81,35 @@ pub enum OverlayId {
     PortDashboard,
     RegexPlayground,
     History,
+    // TransientPopover
+    ContextMenu,
+    TabContextMenu,
+    InlineAi,
+    TabRename,
+    Autocomplete,
+    // BrowserEditing
+    BrowserEditing,
 }
 
 impl OverlayId {
     #[allow(dead_code)]
     pub fn layer(self) -> OverlayLayer {
         match self {
-            Self::Confirm | Self::ExecPreview => OverlayLayer::BlockingModal,
+            Self::Confirm | Self::ExecPreview | Self::SshDialog | Self::WebViewDialog => {
+                OverlayLayer::BlockingModal
+            }
             Self::ContextMenu | Self::TabContextMenu | Self::InlineAi | Self::TabRename | Self::Autocomplete => {
                 OverlayLayer::TransientPopover
             }
-            _ => OverlayLayer::ActiveModal,
+            Self::BrowserEditing => OverlayLayer::BrowserEditing,
+            _ => OverlayLayer::FullOverlay,
         }
     }
 }
 
-/// Topmost blocking modal, if any.
-pub fn active_blocking(app: &App) -> Option<OverlayId> {
+/// Topmost strict blocking modal (never dismissible on backdrop, blocks menu bar).
+#[allow(dead_code)]
+pub fn active_strict_blocking(app: &App) -> Option<OverlayId> {
     if app.win.confirm.visible() {
         Some(OverlayId::Confirm)
     } else if app.win.exec_preview.visible {
@@ -107,7 +119,22 @@ pub fn active_blocking(app: &App) -> Option<OverlayId> {
     }
 }
 
-/// Topmost active modal overlay, if any (single source of truth for keyboard,
+/// Topmost blocking modal layer (`Confirm` > `ExecPreview` > `SshDialog` > `WebViewDialog`).
+pub fn active_blocking(app: &App) -> Option<OverlayId> {
+    if app.win.confirm.visible() {
+        Some(OverlayId::Confirm)
+    } else if app.win.exec_preview.visible {
+        Some(OverlayId::ExecPreview)
+    } else if app.win.ssh_dialog.visible {
+        Some(OverlayId::SshDialog)
+    } else if app.win.webview_dialog.visible {
+        Some(OverlayId::WebViewDialog)
+    } else {
+        None
+    }
+}
+
+/// Topmost full-overlay modal, if any (single source of truth for keyboard,
 /// mouse, wheel, IME, and blocks_ui gating).
 pub fn active_modal(app: &App) -> Option<OverlayId> {
     let global = app.is_focused_window();
@@ -125,10 +152,6 @@ pub fn active_modal(app: &App) -> Option<OverlayId> {
         Some(OverlayId::Welcome)
     } else if app.win.prefs.visible {
         Some(OverlayId::Preferences)
-    } else if app.win.ssh_dialog.visible {
-        Some(OverlayId::SshDialog)
-    } else if app.win.webview_dialog.visible {
-        Some(OverlayId::WebViewDialog)
     } else if app.win.command_palette.visible {
         Some(OverlayId::CommandPalette)
     } else if app.win.search.visible {
@@ -168,7 +191,7 @@ pub fn active_modal(app: &App) -> Option<OverlayId> {
     }
 }
 
-/// True whenever any blocking or active modal overlay owns input.
+/// True whenever any blocking or full modal overlay owns input.
 pub fn any_modal_open(app: &App) -> bool {
     active_blocking(app).is_some() || active_modal(app).is_some()
 }
@@ -180,44 +203,73 @@ pub fn clear_ime(app: &mut App) {
     app.win.ime_area = None;
 }
 
-/// Close all non-blocking modals & transient popovers so opening a new modal
-/// never leaves a ghost-stacked panel underneath.
+/// Close all non-strict-blocking modals & transient popovers so opening a new
+/// modal never leaves a ghost-stacked panel, leaked live preview, active drag,
+/// or orphaned background task underneath.
 pub fn close_active_modals(app: &mut App) {
     let was_fullscreen_view = app.win.tutorial.playing() || app.win.timewarp_browser.active;
+    app.clear_all_drags();
     app.win.mui.menu.close();
     app.win.tab_menu.close();
     app.win.autocomplete.dismiss();
+    app.win.inline_ai.popover = None;
+    if app.win.browser.editing {
+        app.win.browser.editing = false;
+        app.win.browser.field_drag = false;
+        if let Some(wv) = &app.win.webview {
+            app.win.browser.field.set_text(&wv.url);
+        }
+    }
     if app.win.mui.tabs.editor.is_some() {
         super::tabs::cancel_edit(app);
     }
     if app.win.tutorial.visible() {
         app.win.tutorial.close();
     }
+    if app.workflows.overlay_visible() {
+        app.workflows.ui.close_all();
+    }
     app.win.timewarp_browser.exit();
     crate::ui::kit::gallery::set_visible(false);
     app.win.observer_summary = None;
+    app.win.observer_scroll = 0;
     app.win.welcome.visible = false;
     app.win.prefs.visible = false;
     app.win.ssh_dialog.visible = false;
     app.win.webview_dialog.visible = false;
     if app.win.command_palette.visible {
-        app.win.command_palette.visible = false;
+        app.win.command_palette.close();
         sync_palette_preview(app);
     }
     app.win.search.visible = false;
     app.win.compare_view.visible = false;
     app.win.file_manager.visible = false;
-    app.win.git_panel.visible = false;
-    app.win.cicd.visible = false;
+    // Toggle off visible async dev-tool panels so their in-flight `BgTask`s are cancelled.
+    if app.win.git_panel.visible {
+        app.win.git_panel.toggle();
+    }
+    if app.win.cicd.visible {
+        app.win.cicd.toggle();
+    }
     app.win.heatmap.visible = false;
-    app.win.docker.visible = false;
-    app.win.network_monitor.visible = false;
-    app.win.process_tree.visible = false;
+    if app.win.docker.visible {
+        app.win.docker.toggle();
+    }
+    if app.win.network_monitor.visible {
+        app.win.network_monitor.toggle();
+    }
+    if app.win.process_tree.visible {
+        app.win.process_tree.toggle();
+    }
     app.mcp.overlay.visible = false;
     app.win.agents_ui.policy_log.visible = false;
     app.review.ui.visible = false;
-    app.win.system_info.visible = false;
-    app.win.port_dashboard.visible = false;
+    if app.win.system_info.visible {
+        app.win.system_info.toggle();
+    }
+    if app.win.port_dashboard.visible {
+        app.win.port_dashboard.toggle();
+    }
     app.win.regex_playground.visible = false;
     app.win.history.visible = false;
     clear_ime(app);
@@ -345,11 +397,126 @@ fn win_size(app: &App) -> (usize, usize) {
     })
 }
 
-fn is_backdrop_margin(app: &App, x: usize, y: usize) -> bool {
+fn panel_title_h(tk: &crate::ui::kit::Tokens) -> usize {
+    let unit = (4 * tk.scale).max(1);
+    (tk.row_h + tk.sp.sm).div_ceil(unit) * unit
+}
+
+fn panel_footer_h(tk: &crate::ui::kit::Tokens) -> usize {
+    tk.row_h + tk.sp.xs
+}
+
+/// Pure modal panel rectangle matching the UI-kit `render()` layout of `modal`.
+/// Used for accurate backdrop click hit-testing (no fixed 10% dead zones or edge mis-dismissals).
+pub(crate) fn modal_panel_rect_for(
+    modal: OverlayId,
+    w: usize,
+    h: usize,
+    tk: &crate::ui::kit::Tokens,
+    observer_lines: usize,
+    ssh_saved_count: usize,
+    mcp_rows: usize,
+    policy_area: Option<crate::ui::kit::Rect>,
+    policy_rows: usize,
+) -> Option<crate::ui::kit::Rect> {
+    use crate::ui::kit::layout::{bottom_sheet, centered, centered_px, side_panel, Side};
+    use crate::ui::kit::Rect;
+
+    let title_h = panel_title_h(tk);
+    let footer_h = panel_footer_h(tk);
+    let centered_cols = |cols: usize, want_h: usize| {
+        centered_px(w, h, cols * tk.cw + 2 * tk.sp.lg, want_h, tk.sp.xl)
+    };
+
+    Some(match modal {
+        OverlayId::Welcome => {
+            let want = title_h + footer_h + 2 * tk.sp.md + 11 * tk.row_h;
+            centered_cols(58, want)
+        }
+        OverlayId::ObserverSummary => {
+            let want = title_h + footer_h + 2 * tk.sp.md + (observer_lines + 1) * tk.row_h;
+            centered_cols(56, want)
+        }
+        OverlayId::UiGallery => centered(w, h, 94, 1180, 92, tk.sp.xl),
+        OverlayId::SshDialog => {
+            let list_want = title_h + footer_h + 2 * tk.sp.md + (ssh_saved_count + 1).min(12) * tk.row_h;
+            let input_want = title_h + footer_h + 2 * tk.sp.md + 4 * (tk.input_h + tk.sp.sm) + tk.row_h;
+            centered_cols(52, list_want.max(input_want))
+        }
+        OverlayId::WebViewDialog => {
+            let want = title_h + footer_h + 2 * tk.sp.md + tk.input_h;
+            centered_cols(56, want)
+        }
+        OverlayId::CompareView => centered(w, h, 96, usize::MAX / 4, 94, tk.sp.xl),
+        OverlayId::FileManager => {
+            let panel_w = (w * 3 / 10).max(28 * tk.cw);
+            side_panel(w, h, Side::Left, panel_w).inset(tk.sp.sm, tk.sp.sm)
+        }
+        OverlayId::GitPanel => centered_cols(64, h * 3 / 4),
+        OverlayId::Cicd => centered_cols(64, h * 3 / 4),
+        OverlayId::Heatmap => {
+            let gap = 2 * tk.scale;
+            let cell = 12 * tk.scale;
+            let grid_h = 7 * (cell + gap);
+            let want_h = title_h + footer_h + 2 * tk.sp.md + grid_h + 3 * tk.row_h;
+            centered_px(w, h, (48 * tk.cw) + 2 * tk.sp.lg + 2, want_h, tk.sp.xl)
+        }
+        OverlayId::Docker => centered_cols(78, h * 3 / 4),
+        OverlayId::NetworkMonitor => centered_cols(80, h * 3 / 4),
+        OverlayId::ProcessTree => centered_cols(64, h * 3 / 4),
+        OverlayId::McpOverlay => {
+            let want = title_h + footer_h + 2 * tk.sp.md + (mcp_rows.max(4) + 3) * tk.row_h;
+            centered_cols(96, want.min(h * 3 / 4))
+        }
+        OverlayId::PolicyLog => {
+            let area = policy_area.unwrap_or(Rect::new(0, 0, w, h));
+            let want_h = title_h + footer_h + 2 * tk.sp.md + (policy_rows.max(3) + 1) * tk.row_h;
+            let pw = (92 * tk.cw + 2 * tk.sp.lg)
+                .min(area.w.saturating_sub(2 * tk.sp.xl))
+                .max(30 * tk.cw.min(area.w / 30));
+            let ph = want_h
+                .min(area.h.saturating_sub(2 * tk.sp.xl))
+                .max(tk.row_h * 6);
+            Rect::new(
+                area.x + area.w.saturating_sub(pw) / 2,
+                area.y + area.h.saturating_sub(ph) / 2,
+                pw.min(area.w),
+                ph.min(area.h),
+            )
+        }
+        OverlayId::Review => centered(w, h, 96, 4000, 92, tk.sp.xl),
+        OverlayId::SystemInfo => centered_cols(60, h.saturating_sub(2 * tk.sp.xl)),
+        OverlayId::PortDashboard => centered(w, h, 94, 140 * tk.cw, 100, tk.sp.xl),
+        OverlayId::RegexPlayground => centered_cols(96, h * 85 / 100),
+        OverlayId::History => {
+            let chrome_h = title_h + footer_h + tk.input_h + tk.sp.sm + 2 * tk.sp.md;
+            let max_total_h = (h * 3 / 5).max(tk.row_h * 10).min(h.saturating_sub(tk.row_h));
+            let rows_budget = max_total_h.saturating_sub(chrome_h);
+            let visible_rows = 10usize.min((rows_budget / tk.row_h.max(1)).max(1)).max(1);
+            let sheet_h = (chrome_h + visible_rows * tk.row_h).min(h);
+            let sheet = bottom_sheet(w, h, sheet_h + tk.sp.sm);
+            Rect::new(sheet.x + tk.sp.sm, sheet.y, sheet.w.saturating_sub(2 * tk.sp.sm), sheet_h)
+        }
+        _ => return None,
+    })
+}
+
+fn is_outside_modal(app: &App, modal: OverlayId, x: usize, y: usize) -> bool {
     let (w, h) = win_size(app);
-    let mx = (w / 10).max(16);
-    let my = (h / 10).max(16);
-    x < mx || x + mx > w || y < my || y + my > h
+    let tk = crate::ui::kit::Tokens::new(
+        &app.win.renderer.theme,
+        app.win.renderer.cell_width(),
+        app.win.renderer.cell_height(),
+    );
+    let observer_lines = app.win.observer_summary.as_deref().map_or(0, |s| s.lines().count());
+    let ssh_saved = app.win.ssh_dialog.saved_hosts().len();
+    let mcp_rows = app.mcp.shared.as_ref().map_or(0, |s| s.activity_len());
+    let policy_area = crate::agents::runtime::current_dock_rect(app).map(|d| {
+        crate::ui::kit::Rect::new(d.right(), 0, w.saturating_sub(d.right()), h)
+    });
+    let policy_rows = app.win.agents_ui.policy_log.rows().len();
+    modal_panel_rect_for(modal, w, h, &tk, observer_lines, ssh_saved, mcp_rows, policy_area, policy_rows)
+        .is_some_and(|r| !r.contains(x, y))
 }
 
 /// CursorMoved capture for overlays. Returns `true` when an overlay owns
@@ -393,20 +560,39 @@ pub fn handle_mouse_input(
     button: MouseButton,
     event_loop: &ActiveEventLoop,
 ) -> bool {
-    // 1. Blocking modals (ConfirmModal, ExecPreview): strictly modal, never dismiss on backdrop.
+    // 1. Blocking modals: Confirm & ExecPreview never dismiss on backdrop;
+    //    SshDialog & WebViewDialog dismiss on clicks outside their dialog rect.
     if let Some(blocking) = active_blocking(app) {
-        if blocking == OverlayId::Confirm && state == ElementState::Pressed && button == MouseButton::Left {
-            if let Some((req, choice)) = app.win.confirm.click(app.win.cursor_x, app.win.cursor_y) {
-                crate::ui::confirm::resolve(app, req, choice);
+        if state == ElementState::Released {
+            app.clear_all_drags();
+            return true;
+        }
+        if button != MouseButton::Left {
+            return true;
+        }
+        match blocking {
+            OverlayId::Confirm => {
+                if let Some((req, choice)) = app.win.confirm.click(app.win.cursor_x, app.win.cursor_y) {
+                    crate::ui::confirm::resolve(app, req, choice);
+                }
+                app.request_redraw();
             }
-            app.request_redraw();
+            OverlayId::ExecPreview => {}
+            OverlayId::SshDialog | OverlayId::WebViewDialog => {
+                if is_outside_modal(app, blocking, app.win.cursor_x, app.win.cursor_y) {
+                    close_active_modals(app);
+                    app.request_redraw();
+                }
+            }
+            _ => {}
         }
         return true;
     }
 
-    // 2. Active modals: handle clicks internally or dismiss non-destructive modal on backdrop click.
+    // 2. Full overlays: handle clicks internally or dismiss non-destructive modal outside its rect.
     let Some(modal) = active_modal(app) else { return false };
     if state != ElementState::Pressed {
+        app.clear_all_drags();
         return true;
     }
     if button != MouseButton::Left {
@@ -444,12 +630,10 @@ pub fn handle_mouse_input(
         OverlayId::TimeWarp => {
             // Non-destructive full-screen replay: ignore clicks (Esc exits).
         }
-        // Other non-destructive centered panels: clicking outside on the backdrop dismisses.
+        // Non-destructive overlays: clicking strictly outside the panel rect dismisses.
         OverlayId::Welcome
         | OverlayId::ObserverSummary
         | OverlayId::UiGallery
-        | OverlayId::SshDialog
-        | OverlayId::WebViewDialog
         | OverlayId::CompareView
         | OverlayId::FileManager
         | OverlayId::GitPanel
@@ -465,7 +649,7 @@ pub fn handle_mouse_input(
         | OverlayId::PortDashboard
         | OverlayId::RegexPlayground
         | OverlayId::History => {
-            if is_backdrop_margin(app, x, y) {
+            if is_outside_modal(app, modal, x, y) {
                 close_active_modals(app);
                 app.request_redraw();
             }
@@ -575,6 +759,10 @@ pub fn handle_mouse_wheel(app: &mut App, delta: MouseScrollDelta) -> bool {
             }
             app.request_redraw();
         }
+        OverlayId::ObserverSummary => {
+            scroll_observer_summary(app, if up { -(steps as isize) } else { steps as isize });
+            app.request_redraw();
+        }
         _ => {}
     }
     true
@@ -582,44 +770,22 @@ pub fn handle_mouse_wheel(app: &mut App, delta: MouseScrollDelta) -> bool {
 
 // ── Keyboard Dispatch ───────────────────────────────────────────────────
 
-/// Route key events to the topmost visible overlay.
+/// Route key events strictly following modal layering:
+/// BlockingModal > FullOverlay > TransientPopover > BrowserEditing > Docks > Autocomplete > Terminal.
 /// Returns true if the event was consumed.
 pub fn try_intercept(app: &mut App, event: &KeyEvent, event_loop: &ActiveEventLoop) -> bool {
-    // 1. Blocking modals beat everything.
+    // 1. Blocking modals beat everything (Confirm, ExecPreview, SshDialog, WebViewDialog).
     if let Some(blocking) = active_blocking(app) {
         return match blocking {
             OverlayId::Confirm => handle_confirm(app, event),
             OverlayId::ExecPreview => handle_exec_preview(app, event),
+            OverlayId::SshDialog => handle_ssh(app, event),
+            OverlayId::WebViewDialog => handle_webview_dialog(app, event),
             _ => true,
         };
     }
 
-    // 2. Transient popovers above normal content.
-    if app.win.mui.menu.visible {
-        return super::mouse::handle_menu_key(app, event);
-    }
-    if app.win.tab_menu.visible {
-        return super::tabs::handle_tab_menu_key(app, event, event_loop);
-    }
-    if app.win.mui.tabs.editor.is_some() {
-        return super::tabs::handle_key(app, event);
-    }
-
-    // Queue countdown: Esc pauses the queue instead of reaching the agent.
-    if crate::workflow::countdown_active(app)
-        && !app.workflows.overlay_visible()
-        && matches!(event.logical_key, Key::Named(NamedKey::Escape))
-    {
-        crate::workflow::cancel_countdown(app);
-        return true;
-    }
-
-    // WebView address bar editing
-    if app.win.browser.editing {
-        return crate::network::browser::handle_key(app, event);
-    }
-
-    // 3. Active modal overlay (single source of truth).
+    // 2. Full overlay modals (single source of truth).
     if let Some(modal) = active_modal(app) {
         return match modal {
             OverlayId::Tutorial => handle_tutorial(app, event),
@@ -632,17 +798,9 @@ pub fn try_intercept(app: &mut App, event: &KeyEvent, event_loop: &ActiveEventLo
                 }
                 true
             }
-            OverlayId::ObserverSummary => {
-                if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
-                    app.win.observer_summary = None;
-                    app.request_redraw();
-                }
-                true
-            }
+            OverlayId::ObserverSummary => handle_observer_summary(app, event),
             OverlayId::Welcome => handle_welcome(app, event),
             OverlayId::Preferences => handle_prefs(app, event),
-            OverlayId::SshDialog => handle_ssh(app, event),
-            OverlayId::WebViewDialog => handle_webview_dialog(app, event),
             OverlayId::CommandPalette => handle_command_palette(app, event, event_loop),
             OverlayId::Search => handle_search(app, event),
             OverlayId::CompareView => handle_compare(app, event),
@@ -664,7 +822,35 @@ pub fn try_intercept(app: &mut App, event: &KeyEvent, event_loop: &ActiveEventLo
         };
     }
 
-    // 4. Docked sidebars (agents dock, AI chat) and inline autocomplete.
+    // 3. Transient popovers (strictly below BlockingModal and FullOverlay).
+    if app.win.mui.menu.visible {
+        return super::mouse::handle_menu_key(app, event);
+    }
+    if app.win.tab_menu.visible {
+        return super::tabs::handle_tab_menu_key(app, event, event_loop);
+    }
+    if app.win.mui.tabs.editor.is_some() {
+        return super::tabs::handle_key(app, event);
+    }
+    if app.win.inline_ai.popover.is_some() && crate::ai::inline::on_key_modal(app, event) {
+        return true;
+    }
+
+    // Queue countdown: Esc pauses the queue instead of reaching the agent.
+    if crate::workflow::countdown_active(app)
+        && !app.workflows.overlay_visible()
+        && matches!(event.logical_key, Key::Named(NamedKey::Escape))
+    {
+        crate::workflow::cancel_countdown(app);
+        return true;
+    }
+
+    // 4. Browser address bar editing (strictly below modals and transient popovers).
+    if app.win.browser.editing {
+        return crate::network::browser::handle_key(app, event);
+    }
+
+    // 5. Docked sidebars (agents dock, AI chat) and inline autocomplete.
     if app.win.agents_ui.focused && crate::agents::runtime::handle_key(app, event) {
         return true;
     }
@@ -685,12 +871,157 @@ fn primary_mod(app: &App) -> bool {
     }
 }
 
+/// True when a `Key::Character` event should be accepted as typed text in an
+/// overlay text input: rejects Cmd/Ctrl chords, allows macOS Option-composed
+/// symbols (`@`, `|`, `\`, `[`, `]`, accented chars) and Linux/Windows AltGr
+/// compositions whose logical key differs from the unmodified base key.
+fn allow_composed_text(mods: winit::keyboard::ModifiersState, event: &KeyEvent) -> bool {
+    if mods.super_key() || mods.control_key() {
+        return false;
+    }
+    if !mods.alt_key() {
+        return true;
+    }
+    if cfg!(target_os = "macos") {
+        return true;
+    }
+    use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+    event.logical_key != event.key_without_modifiers()
+}
+
+/// Write a panel-initiated shell command (`HistoryAction::Execute`,
+/// `PaletteAction::Shell`, `DockerAction::RunCommand`) safely into the active
+/// pane: checks that the pane is at an idle shell prompt and routes dangerous
+/// commands through `ExecPreview` before touching the PTY.
+pub(super) fn execute_panel_command(app: &mut App, raw_cmd: &str) {
+    let cmd = crate::window::selection::sanitize_paste(raw_cmd, false);
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    {
+        let pane = app.win.wm.active_pane();
+        if pane.exited.is_some() {
+            app.toast("Cannot run command: pane has exited", ToastSeverity::Warning);
+            return;
+        }
+        if pane.terminal.is_alt_screen() {
+            app.toast("Cannot run command while a full-screen program is active", ToastSeverity::Warning);
+            return;
+        }
+        if pane.terminal.blocks.osc_seen() {
+            if !pane.terminal.at_shell_prompt() {
+                app.toast("Wait for the shell prompt before running a command", ToastSeverity::Warning);
+                return;
+            }
+            if pane.terminal.typed_input().is_some_and(|t| !t.trim().is_empty()) {
+                app.toast("Clear the current command line before running a command", ToastSeverity::Warning);
+                return;
+            }
+        } else if pane.pty.shell_and_foreground().is_some_and(|(shell, fg)| shell != fg) {
+            app.toast("Cannot run command while a foreground process is active", ToastSeverity::Warning);
+            return;
+        }
+    }
+
+    let cwd = app.win.wm.active_pane().terminal.cwd.clone();
+    if let Some(preview) = crate::tools::exec_preview::ExecPreview::check_for_enter(trimmed, cwd.as_deref()) {
+        app.win.exec_preview = preview;
+        app.win.exec_preview.visible = true;
+        app.win.exec_preview_pending = Some(trimmed.to_string());
+        app.request_redraw();
+        return;
+    }
+
+    write_panel_command_now(app, trimmed);
+}
+
+/// Write a verified command to the active pane and submit it.
+fn write_panel_command_now(app: &mut App, cmd: &str) {
+    let bracketed = app.win.wm.active_pane().terminal.bracketed_paste;
+    let pane = app.win.wm.active_pane_mut();
+    pane.terminal.scroll_to_bottom();
+    if bracketed {
+        pane.write(b"\x1b[200~");
+        pane.write(cmd.as_bytes());
+        pane.write(b"\x1b[201~");
+        pane.write(b"\r");
+    } else {
+        pane.write(format!("{cmd}\r").as_bytes());
+    }
+    if app.observer.enabled {
+        app.observer.on_command(cmd);
+    }
+    if app.audit.enabled {
+        let pane_id = app.win.wm.active_pane().id;
+        app.audit.log_command(cmd, pane_id);
+    }
+    if app.win.wm.process_all_output() {
+        app.win.wm.flush_all_responses();
+    }
+}
+
+/// Insert a command from History without executing it.
+pub(super) fn insert_panel_command(app: &mut App, raw_cmd: &str) {
+    if app.win.wm.active_pane().exited.is_some() {
+        return;
+    }
+    let bracketed = app.win.wm.active_pane().terminal.bracketed_paste;
+    let cmd = crate::window::selection::sanitize_paste(raw_cmd, bracketed);
+    if cmd.is_empty() {
+        return;
+    }
+    super::mouse::write_paste(app, &cmd, bracketed);
+}
+
+fn observer_max_scroll(app: &App) -> usize {
+    let lines = app.win.observer_summary.as_deref().map_or(0, |s| s.lines().count());
+    lines.saturating_sub(1)
+}
+
+fn scroll_observer_summary(app: &mut App, delta: isize) {
+    let max = observer_max_scroll(app);
+    if delta < 0 {
+        app.win.observer_scroll = app.win.observer_scroll.saturating_sub(delta.unsigned_abs());
+    } else {
+        app.win.observer_scroll = app.win.observer_scroll.saturating_add(delta as usize).min(max);
+    }
+}
+
+fn handle_observer_summary(app: &mut App, event: &KeyEvent) -> bool {
+    let m = app.win.modifiers;
+    let plain = !m.super_key() && !m.control_key() && !m.alt_key();
+    match &event.logical_key {
+        Key::Named(NamedKey::Escape) => {
+            app.win.observer_summary = None;
+            app.win.observer_scroll = 0;
+        }
+        Key::Named(NamedKey::ArrowUp) => scroll_observer_summary(app, -1),
+        Key::Named(NamedKey::ArrowDown) => scroll_observer_summary(app, 1),
+        Key::Named(NamedKey::PageUp) => scroll_observer_summary(app, -10),
+        Key::Named(NamedKey::PageDown) | Key::Named(NamedKey::Space) => scroll_observer_summary(app, 10),
+        Key::Named(NamedKey::Home) => app.win.observer_scroll = 0,
+        Key::Named(NamedKey::End) => app.win.observer_scroll = observer_max_scroll(app),
+        Key::Character(s) if plain && s.eq_ignore_ascii_case("v") => {
+            app.observer.toggle();
+            app.win.observer_summary = Some(app.observer.generate_summary());
+            app.win.observer_scroll = 0;
+        }
+        Key::Character(s) if plain && s.eq_ignore_ascii_case("k") => scroll_observer_summary(app, -1),
+        Key::Character(s) if plain && s.eq_ignore_ascii_case("j") => scroll_observer_summary(app, 1),
+        _ => return true,
+    }
+    app.request_redraw();
+    true
+}
+
 fn handle_confirm(app: &mut App, event: &KeyEvent) -> bool {
     use crate::ui::confirm::ConfirmKey;
     let m = app.win.modifiers;
     let plain = !m.super_key() && !m.control_key() && !m.alt_key();
     let k = match event.logical_key {
         Key::Named(NamedKey::ArrowLeft) | Key::Named(NamedKey::ArrowUp) => Some(ConfirmKey::Left),
+        Key::Named(NamedKey::Tab) if m.shift_key() => Some(ConfirmKey::Left),
         Key::Named(NamedKey::ArrowRight) | Key::Named(NamedKey::ArrowDown) | Key::Named(NamedKey::Tab) => {
             Some(ConfirmKey::Right)
         }
@@ -714,32 +1045,43 @@ fn handle_confirm(app: &mut App, event: &KeyEvent) -> bool {
 
 /// Preview-Then-Accept modal: Enter/Y confirms (Critical commands additionally
 /// require the user to have typed "yes" first — see `ExecPreview::handle_key`),
-/// Esc/N cancels. Confirming sends only `\r` — the command's own characters
-/// were already streamed to the PTY as the user typed them.
+/// Esc/N cancels. When triggered by Enter at the shell prompt, confirming sends
+/// only `\r`; when triggered by a panel (`History`/`Palette`/`Docker`),
+/// confirming writes and submits the deferred `exec_preview_pending` command.
 fn handle_exec_preview(app: &mut App, event: &KeyEvent) -> bool {
     let m = app.win.modifiers;
-    let plain = !m.super_key() && !m.control_key() && !m.alt_key();
-    let ek = match event.logical_key {
-        Key::Named(NamedKey::Enter) => Some(ExecPreviewKey::Enter),
-        Key::Named(NamedKey::Escape) => Some(ExecPreviewKey::Escape),
-        Key::Named(NamedKey::Backspace) => Some(ExecPreviewKey::Backspace),
-        Key::Character(ref s) if plain => s.chars().next().map(ExecPreviewKey::Char),
-        _ => None,
-    };
-    if let Some(k) = ek {
-        if let Some(action) = app.win.exec_preview.handle_key(k) {
-            match action {
-                ExecPreviewAction::Execute => {
+    let mut action = None;
+    match &event.logical_key {
+        Key::Named(NamedKey::Enter) => action = app.win.exec_preview.handle_key(ExecPreviewKey::Enter),
+        Key::Named(NamedKey::Escape) => action = app.win.exec_preview.handle_key(ExecPreviewKey::Escape),
+        Key::Named(NamedKey::Backspace) => action = app.win.exec_preview.handle_key(ExecPreviewKey::Backspace),
+        Key::Character(s) if allow_composed_text(m, event) => {
+            for c in s.chars().filter(|c| !c.is_control()) {
+                action = app.win.exec_preview.handle_key(ExecPreviewKey::Char(c));
+                if action.is_some() {
+                    break;
+                }
+            }
+        }
+        _ => return true,
+    }
+    if let Some(act) = action {
+        let pending = app.win.exec_preview_pending.take();
+        match act {
+            ExecPreviewAction::Execute => {
+                if let Some(cmd) = pending {
+                    write_panel_command_now(app, &cmd);
+                } else {
                     app.win.wm.active_pane_mut().write(b"\r");
                     if app.win.wm.process_all_output() {
                         app.win.wm.flush_all_responses();
                     }
                 }
-                ExecPreviewAction::Cancel => {}
             }
+            ExecPreviewAction::Cancel => {}
         }
-        app.request_redraw();
     }
+    app.request_redraw();
     true
 }
 
@@ -780,6 +1122,8 @@ pub fn apply_prefs_change(app: &mut App, change: PrefsChange) {
             for ws in app.all_window_states_mut() {
                 ws.base_font_size = size;
                 ws.active_font_size = size;
+                ws.selection.clear();
+                ws.mui.clear_last_click();
             }
             super::shortcuts::reinit_font_from_active(app);
         }
@@ -851,6 +1195,15 @@ fn handle_prefs(app: &mut App, event: &KeyEvent) -> bool {
     }
 
     let plain = !m.super_key() && !m.control_key() && !m.alt_key();
+    if matches!(event.logical_key, Key::Named(NamedKey::Tab)) && m.shift_key() {
+        // Reverse section navigation across the 6 Preferences sections
+        // (Phase-3 wiring note: switch to PrefsKey::BackTab once added).
+        for _ in 0..5 {
+            let _ = app.win.prefs.handle_key_ex(PrefsKey::Tab);
+        }
+        app.request_redraw();
+        return true;
+    }
     let pk = match event.logical_key {
         Key::Named(NamedKey::ArrowUp) => Some(PrefsKey::Up),
         Key::Named(NamedKey::ArrowDown) => Some(PrefsKey::Down),
@@ -875,7 +1228,7 @@ fn handle_prefs(app: &mut App, event: &KeyEvent) -> bool {
 fn handle_ssh(app: &mut App, event: &KeyEvent) -> bool {
     let m = app.win.modifiers;
     if primary_mod(app) {
-        if let Some(ch) = addr_bar_key_char(event) {
+        if let Some(ch) = shortcut_key_char(event) {
             if ch == "v" {
                 if let Some(text) = crate::window::selection::paste_from_clipboard() {
                     let clean = crate::window::selection::sanitize_paste(text.lines().next().unwrap_or(""), false);
@@ -889,26 +1242,32 @@ fn handle_ssh(app: &mut App, event: &KeyEvent) -> bool {
         }
         return true;
     }
-    let plain = !m.super_key() && !m.control_key() && !m.alt_key();
-    let sdk = match event.logical_key {
-        Key::Named(NamedKey::Escape) => Some(SshDialogKey::Escape),
-        Key::Named(NamedKey::Tab) => Some(SshDialogKey::Tab),
-        Key::Named(NamedKey::ArrowUp) => Some(SshDialogKey::Up),
-        Key::Named(NamedKey::ArrowDown) => Some(SshDialogKey::Down),
-        Key::Named(NamedKey::Backspace) => Some(SshDialogKey::Backspace),
-        Key::Named(NamedKey::Delete) => Some(SshDialogKey::Delete),
-        Key::Named(NamedKey::Enter) => Some(SshDialogKey::Enter),
-        Key::Named(NamedKey::Space) => Some(SshDialogKey::Char(' ')),
-        Key::Character(ref s) if plain => s.chars().next().map(SshDialogKey::Char),
-        _ => None,
-    };
-    if let Some(k) = sdk {
-        if let Some(req) = app.win.ssh_dialog.handle_key(k) {
-            log::info!("SSH dialog: connecting to {}@{}:{} (alias: {})", req.user, req.host, req.port, req.alias);
-            super::shortcuts::do_ssh_connect(app, req);
+    let mut req_out = None;
+    match &event.logical_key {
+        Key::Named(NamedKey::Escape) => req_out = app.win.ssh_dialog.handle_key(SshDialogKey::Escape),
+        Key::Named(NamedKey::Tab) if m.shift_key() => req_out = app.win.ssh_dialog.handle_key(SshDialogKey::Up),
+        Key::Named(NamedKey::Tab) => req_out = app.win.ssh_dialog.handle_key(SshDialogKey::Tab),
+        Key::Named(NamedKey::ArrowUp) => req_out = app.win.ssh_dialog.handle_key(SshDialogKey::Up),
+        Key::Named(NamedKey::ArrowDown) => req_out = app.win.ssh_dialog.handle_key(SshDialogKey::Down),
+        Key::Named(NamedKey::Backspace) => req_out = app.win.ssh_dialog.handle_key(SshDialogKey::Backspace),
+        Key::Named(NamedKey::Delete) => req_out = app.win.ssh_dialog.handle_key(SshDialogKey::Delete),
+        Key::Named(NamedKey::Enter) => req_out = app.win.ssh_dialog.handle_key(SshDialogKey::Enter),
+        Key::Named(NamedKey::Space) => req_out = app.win.ssh_dialog.handle_key(SshDialogKey::Char(' ')),
+        Key::Character(s) if allow_composed_text(m, event) => {
+            for c in s.chars().filter(|c| !c.is_control()) {
+                req_out = app.win.ssh_dialog.handle_key(SshDialogKey::Char(c));
+            }
         }
-        app.request_redraw();
+        _ => return true,
     }
+    if let Some(req) = req_out {
+        log::info!("SSH dialog: connecting to {}@{}:{} (alias: {})", req.user, req.host, req.port, req.alias);
+        super::shortcuts::do_ssh_connect(app, req);
+    }
+    if !app.win.ssh_dialog.visible {
+        clear_ime(app);
+    }
+    app.request_redraw();
     true
 }
 
@@ -916,7 +1275,7 @@ fn handle_webview_dialog(app: &mut App, event: &KeyEvent) -> bool {
     let m = app.win.modifiers;
     // Cmd/Ctrl+V paste, Cmd/Ctrl+C copy, Cmd/Ctrl+X cut, Cmd/Ctrl+A select all
     if primary_mod(app) {
-        if let Some(ref s) = addr_bar_key_char(event) {
+        if let Some(ref s) = shortcut_key_char(event) {
             match s.as_str() {
                 "v" => {
                     if let Some(text) = crate::window::selection::paste_from_clipboard() {
@@ -941,21 +1300,26 @@ fn handle_webview_dialog(app: &mut App, event: &KeyEvent) -> bool {
         }
         return true;
     }
-    let plain = !m.super_key() && !m.control_key() && !m.alt_key();
-    let wk = match event.logical_key {
-        Key::Named(NamedKey::Escape) => Some(WvDialogKey::Escape),
-        Key::Named(NamedKey::Backspace) => Some(WvDialogKey::Backspace),
-        Key::Named(NamedKey::Enter) => Some(WvDialogKey::Enter),
-        Key::Named(NamedKey::Space) => Some(WvDialogKey::Char(' ')),
-        Key::Character(ref s) if plain => s.chars().next().map(WvDialogKey::Char),
-        _ => None,
-    };
-    if let Some(k) = wk {
-        if let Some(url) = app.win.webview_dialog.handle_key(k) {
-            super::shortcuts::open_webview(app, &url);
+    let mut url_out = None;
+    match &event.logical_key {
+        Key::Named(NamedKey::Escape) => url_out = app.win.webview_dialog.handle_key(WvDialogKey::Escape),
+        Key::Named(NamedKey::Backspace) => url_out = app.win.webview_dialog.handle_key(WvDialogKey::Backspace),
+        Key::Named(NamedKey::Enter) => url_out = app.win.webview_dialog.handle_key(WvDialogKey::Enter),
+        Key::Named(NamedKey::Space) => url_out = app.win.webview_dialog.handle_key(WvDialogKey::Char(' ')),
+        Key::Character(s) if allow_composed_text(m, event) => {
+            for c in s.chars().filter(|c| !c.is_control()) {
+                url_out = app.win.webview_dialog.handle_key(WvDialogKey::Char(c));
+            }
         }
-        app.request_redraw();
+        _ => return true,
     }
+    if let Some(url) = url_out {
+        super::shortcuts::open_webview(app, &url);
+    }
+    if !app.win.webview_dialog.visible {
+        clear_ime(app);
+    }
+    app.request_redraw();
     true
 }
 
@@ -1059,7 +1423,7 @@ fn handle_search(app: &mut App, event: &KeyEvent) -> bool {
 
     // Alt+C / Cmd+Alt+C toggles case sensitivity; Alt+R / Cmd+Alt+R toggles regex mode.
     if alt && !ctrl {
-        if let Some(ch) = addr_bar_key_char(event) {
+        if let Some(ch) = shortcut_key_char(event) {
             match ch.as_str() {
                 "c" => {
                     let act = app.win.search.toggle_case();
@@ -1080,7 +1444,7 @@ fn handle_search(app: &mut App, event: &KeyEvent) -> bool {
 
     // Cmd/Ctrl shortcuts: Paste, Copy, Cut, Select All, Next/Prev match (G), Refocus (F).
     if cmd || ctrl {
-        if let Some(ch) = addr_bar_key_char(event) {
+        if let Some(ch) = shortcut_key_char(event) {
             match ch.as_str() {
                 "v" => {
                     if let Some(text) = crate::window::selection::paste_from_clipboard() {
@@ -1142,29 +1506,67 @@ fn handle_search(app: &mut App, event: &KeyEvent) -> bool {
         _ => {}
     }
 
-    let sk = match event.logical_key {
-        Key::Named(NamedKey::Escape) => Some(SearchKey::Escape),
-        Key::Named(NamedKey::Backspace) => Some(SearchKey::Backspace),
-        Key::Named(NamedKey::Enter) if shift => Some(SearchKey::ShiftEnter),
-        Key::Named(NamedKey::Enter) => Some(SearchKey::Enter),
-        Key::Named(NamedKey::Space) => Some(SearchKey::Space),
-        Key::Character(ref s) if !alt => s.chars().next().map(SearchKey::Char),
-        _ => None,
-    };
-    if let Some(k) = sk {
-        if let Some(action) = app.win.search.handle_key(k) {
-            apply_search_action(app, action);
+    match &event.logical_key {
+        Key::Named(NamedKey::Escape) => {
+            if let Some(action) = app.win.search.handle_key(SearchKey::Escape) {
+                apply_search_action(app, action);
+            }
         }
-        if !app.win.search.visible {
-            clear_ime(app);
+        Key::Named(NamedKey::Backspace) => {
+            if let Some(action) = app.win.search.handle_key(SearchKey::Backspace) {
+                apply_search_action(app, action);
+            }
         }
-        app.request_redraw();
+        Key::Named(NamedKey::Enter) if shift => {
+            if let Some(action) = app.win.search.handle_key(SearchKey::ShiftEnter) {
+                apply_search_action(app, action);
+            }
+        }
+        Key::Named(NamedKey::Enter) => {
+            if let Some(action) = app.win.search.handle_key(SearchKey::Enter) {
+                apply_search_action(app, action);
+            }
+        }
+        Key::Named(NamedKey::Space) => {
+            if let Some(action) = app.win.search.handle_key(SearchKey::Space) {
+                apply_search_action(app, action);
+            }
+        }
+        Key::Character(s) if allow_composed_text(m, event) => {
+            let clean: String = s.chars().filter(|c| !c.is_control()).collect();
+            if !clean.is_empty() {
+                let _ = app.win.search.insert_str(&clean);
+                run_search_update(app);
+            }
+        }
+        _ => return true,
     }
+    if !app.win.search.visible {
+        clear_ime(app);
+    }
+    app.request_redraw();
     true
 }
 
+/// Build the PTY byte sequence that erases the word prefix immediately before
+/// the cursor (using Unicode character count, NEVER UTF-8 byte length) and
+/// writes the accepted completion.
+pub(crate) fn autocomplete_replacement_bytes(line_before_cursor: &str, accepted: &str) -> Vec<u8> {
+    let current_word = line_before_cursor.split_whitespace().last().unwrap_or("");
+    let del_chars = current_word.chars().count();
+    let mut out = vec![0x7fu8; del_chars];
+    out.extend_from_slice(accepted.as_bytes());
+    out
+}
+
 fn handle_autocomplete(app: &mut App, event: &KeyEvent) -> bool {
+    let shift = app.win.modifiers.shift_key();
     match event.logical_key {
+        Key::Named(NamedKey::Tab) if shift => {
+            app.win.autocomplete.select_prev();
+            app.request_redraw();
+            return true;
+        }
         Key::Named(NamedKey::Tab) | Key::Named(NamedKey::ArrowDown) => {
             app.win.autocomplete.select_next();
             app.request_redraw();
@@ -1177,13 +1579,18 @@ fn handle_autocomplete(app: &mut App, event: &KeyEvent) -> bool {
         }
         Key::Named(NamedKey::Enter) => {
             if let Some(text) = app.win.autocomplete.accept() {
-                let terminal = &app.win.wm.active_pane().terminal;
-                let row = terminal.cursor_row;
-                let col = terminal.cursor_col;
-                let line: String = crate::terminal::grid::cells_text(&terminal.grid[row][..col.min(terminal.grid[row].len())]);
-                let current_word = line.split_whitespace().last().unwrap_or("");
-                let mut out = vec![0x7fu8; current_word.len()];
-                out.extend_from_slice(text.as_bytes());
+                let line = {
+                    let terminal = &app.win.wm.active_pane().terminal;
+                    if terminal.grid.is_empty() {
+                        String::new()
+                    } else {
+                        let row = terminal.cursor_row.min(terminal.grid.len() - 1);
+                        let row_cells = &terminal.grid[row];
+                        let col = terminal.cursor_col.min(row_cells.len());
+                        crate::terminal::grid::cells_text(&row_cells[..col])
+                    }
+                };
+                let out = autocomplete_replacement_bytes(&line, &text);
                 app.win.wm.active_pane_mut().write(&out);
             }
             app.request_redraw();
@@ -1204,7 +1611,7 @@ fn handle_autocomplete(app: &mut App, event: &KeyEvent) -> bool {
 fn handle_history(app: &mut App, event: &KeyEvent) -> bool {
     let m = app.win.modifiers;
     if m.super_key() || m.control_key() {
-        if let Some(ch) = addr_bar_key_char(event) {
+        if let Some(ch) = shortcut_key_char(event) {
             match ch.as_str() {
                 "v" => {
                     if let Some(text) = crate::window::selection::paste_from_clipboard() {
@@ -1245,32 +1652,35 @@ fn handle_history(app: &mut App, event: &KeyEvent) -> bool {
         return true;
     }
 
-    let hk = match event.logical_key {
-        Key::Named(NamedKey::Escape) => Some(HistoryKey::Escape),
-        Key::Named(NamedKey::Backspace) => Some(HistoryKey::Backspace),
-        Key::Named(NamedKey::Enter) => Some(HistoryKey::Enter),
-        Key::Named(NamedKey::Tab) => Some(HistoryKey::Tab),
-        Key::Named(NamedKey::ArrowUp) => Some(HistoryKey::Up),
-        Key::Named(NamedKey::ArrowDown) => Some(HistoryKey::Down),
-        Key::Named(NamedKey::Space) => Some(HistoryKey::Char(' ')),
-        Key::Character(ref s) if !m.alt_key() => s.chars().next().map(HistoryKey::Char),
-        _ => None,
-    };
-    if let Some(k) = hk {
-        if let Some(action) = app.win.history.handle_key(k) {
-            match action {
-                HistoryAction::Execute(cmd) => {
-                    let cmd = crate::window::selection::sanitize_paste(&cmd, false);
-                    app.win.wm.active_pane_mut().write(format!("{cmd}\n").as_bytes());
-                }
-                HistoryAction::Insert(cmd) => {
-                    let cmd = crate::window::selection::sanitize_paste(&cmd, false);
-                    app.win.wm.active_pane_mut().write(cmd.as_bytes());
+    let mut action = None;
+    match &event.logical_key {
+        Key::Named(NamedKey::Escape) => action = app.win.history.handle_key(HistoryKey::Escape),
+        Key::Named(NamedKey::Backspace) => action = app.win.history.handle_key(HistoryKey::Backspace),
+        Key::Named(NamedKey::Enter) => action = app.win.history.handle_key(HistoryKey::Enter),
+        Key::Named(NamedKey::Tab) => action = app.win.history.handle_key(HistoryKey::Tab),
+        Key::Named(NamedKey::ArrowUp) => action = app.win.history.handle_key(HistoryKey::Up),
+        Key::Named(NamedKey::ArrowDown) => action = app.win.history.handle_key(HistoryKey::Down),
+        Key::Named(NamedKey::Space) => action = app.win.history.handle_key(HistoryKey::Char(' ')),
+        Key::Character(s) if allow_composed_text(m, event) => {
+            for c in s.chars().filter(|c| !c.is_control()) {
+                action = app.win.history.handle_key(HistoryKey::Char(c));
+                if action.is_some() {
+                    break;
                 }
             }
         }
-        app.request_redraw();
+        _ => return true,
     }
+    if let Some(act) = action {
+        match act {
+            HistoryAction::Execute(cmd) => execute_panel_command(app, &cmd),
+            HistoryAction::Insert(cmd) => insert_panel_command(app, &cmd),
+        }
+    }
+    if !app.win.history.visible {
+        clear_ime(app);
+    }
+    app.request_redraw();
     true
 }
 
@@ -1305,7 +1715,7 @@ pub fn open_command_palette(app: &mut App) {
 
 /// Apply a pending theme live-preview (or rollback) requested by the palette.
 /// The committed theme stays in `app.config`, so a rollback just re-applies it.
-fn sync_palette_preview(app: &mut App) {
+pub(super) fn sync_palette_preview(app: &mut App) {
     match app.win.command_palette.take_preview() {
         Some(Preview::Theme(name)) => {
             if let Some(theme) = crate::config::Config::theme_by_name(&name) {
@@ -1318,63 +1728,86 @@ fn sync_palette_preview(app: &mut App) {
 }
 
 fn handle_command_palette(app: &mut App, event: &KeyEvent, event_loop: &ActiveEventLoop) -> bool {
-    let cmd = app.win.modifiers.super_key();
-    let ctrl = app.win.modifiers.control_key();
-    let alt = app.win.modifiers.alt_key();
+    let m = app.win.modifiers;
+    let cmd = m.super_key();
+    let ctrl = m.control_key();
+    let alt = m.alt_key();
+    let shift = m.shift_key();
     let mut paste: Option<String> = None;
-    let pk = match event.logical_key {
-        Key::Named(NamedKey::Escape) => Some(PaletteKey::Escape),
-        Key::Named(NamedKey::Backspace) if cmd => Some(PaletteKey::DeleteToStart),
-        Key::Named(NamedKey::Backspace) if alt => Some(PaletteKey::DeleteWord),
-        Key::Named(NamedKey::Backspace) => Some(PaletteKey::Backspace),
-        Key::Named(NamedKey::Delete) => Some(PaletteKey::Delete),
-        Key::Named(NamedKey::Enter) if cmd => Some(PaletteKey::EnterKeepOpen),
-        Key::Named(NamedKey::Enter) => Some(PaletteKey::Enter),
-        Key::Named(NamedKey::Tab) => Some(PaletteKey::Tab),
-        Key::Named(NamedKey::ArrowUp) => Some(PaletteKey::Up),
-        Key::Named(NamedKey::ArrowDown) => Some(PaletteKey::Down),
-        Key::Named(NamedKey::ArrowLeft) if cmd => Some(PaletteKey::Home),
-        Key::Named(NamedKey::ArrowLeft) if alt => Some(PaletteKey::WordLeft),
-        Key::Named(NamedKey::ArrowLeft) => Some(PaletteKey::Left),
-        Key::Named(NamedKey::ArrowRight) if cmd => Some(PaletteKey::End),
-        Key::Named(NamedKey::ArrowRight) if alt => Some(PaletteKey::WordRight),
-        Key::Named(NamedKey::ArrowRight) => Some(PaletteKey::Right),
-        Key::Named(NamedKey::Home) => Some(PaletteKey::Home),
-        Key::Named(NamedKey::End) => Some(PaletteKey::End),
-        Key::Named(NamedKey::PageUp) => Some(PaletteKey::PageUp),
-        Key::Named(NamedKey::PageDown) => Some(PaletteKey::PageDown),
-        Key::Named(NamedKey::Space) => Some(PaletteKey::Char(' ')),
-        Key::Character(ref s) if cmd => match s.to_ascii_lowercase().as_str() {
-            "p" => Some(PaletteKey::Escape), // Cmd+P again closes
-            "a" => Some(PaletteKey::Home),
-            "v" => {
+    let mut multi_chars: Option<String> = None;
+    let pk = if cmd {
+        match shortcut_key_char(event).as_deref() {
+            Some("p") => Some(PaletteKey::Escape), // Cmd+P / Cmd+Shift+P again closes
+            Some("a") => Some(PaletteKey::Home),
+            Some("v") => {
+                paste = crate::window::selection::paste_from_clipboard();
+                None
+            }
+            _ => match event.logical_key {
+                Key::Named(NamedKey::Backspace) => Some(PaletteKey::DeleteToStart),
+                Key::Named(NamedKey::Enter) => Some(PaletteKey::EnterKeepOpen),
+                Key::Named(NamedKey::ArrowLeft) => Some(PaletteKey::Home),
+                Key::Named(NamedKey::ArrowRight) => Some(PaletteKey::End),
+                _ => None,
+            },
+        }
+    } else if ctrl {
+        match shortcut_key_char(event).as_deref() {
+            Some("p") if shift => Some(PaletteKey::Escape), // Linux/Windows Ctrl+Shift+P closes
+            Some("n") | Some("j") => Some(PaletteKey::Down),
+            Some("p") | Some("k") => Some(PaletteKey::Up),
+            Some("a") => Some(PaletteKey::Home),
+            Some("e") => Some(PaletteKey::End),
+            Some("b") => Some(PaletteKey::Left),
+            Some("f") => Some(PaletteKey::Right),
+            Some("u") => Some(PaletteKey::DeleteToStart),
+            Some("w") => Some(PaletteKey::DeleteWord),
+            Some("v") if !cfg!(target_os = "macos") => {
                 paste = crate::window::selection::paste_from_clipboard();
                 None
             }
             _ => None,
-        },
-        Key::Character(ref s) if ctrl => match s.to_ascii_lowercase().as_str() {
-            "n" | "j" => Some(PaletteKey::Down),
-            "p" | "k" => Some(PaletteKey::Up),
-            "a" => Some(PaletteKey::Home),
-            "e" => Some(PaletteKey::End),
-            "b" => Some(PaletteKey::Left),
-            "f" => Some(PaletteKey::Right),
-            "u" => Some(PaletteKey::DeleteToStart),
-            "w" => Some(PaletteKey::DeleteWord),
-            "v" if !cfg!(target_os = "macos") => {
-                paste = crate::window::selection::paste_from_clipboard();
-                None
+        }
+    } else {
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => Some(PaletteKey::Escape),
+            Key::Named(NamedKey::Backspace) if alt => Some(PaletteKey::DeleteWord),
+            Key::Named(NamedKey::Backspace) => Some(PaletteKey::Backspace),
+            Key::Named(NamedKey::Delete) => Some(PaletteKey::Delete),
+            Key::Named(NamedKey::Enter) => Some(PaletteKey::Enter),
+            Key::Named(NamedKey::Tab) => Some(PaletteKey::Tab),
+            Key::Named(NamedKey::ArrowUp) => Some(PaletteKey::Up),
+            Key::Named(NamedKey::ArrowDown) => Some(PaletteKey::Down),
+            Key::Named(NamedKey::ArrowLeft) if alt => Some(PaletteKey::WordLeft),
+            Key::Named(NamedKey::ArrowLeft) => Some(PaletteKey::Left),
+            Key::Named(NamedKey::ArrowRight) if alt => Some(PaletteKey::WordRight),
+            Key::Named(NamedKey::ArrowRight) => Some(PaletteKey::Right),
+            Key::Named(NamedKey::Home) => Some(PaletteKey::Home),
+            Key::Named(NamedKey::End) => Some(PaletteKey::End),
+            Key::Named(NamedKey::PageUp) => Some(PaletteKey::PageUp),
+            Key::Named(NamedKey::PageDown) => Some(PaletteKey::PageDown),
+            Key::Named(NamedKey::Space) => Some(PaletteKey::Char(' ')),
+            Key::Character(s) if allow_composed_text(m, event) => {
+                let clean: String = s.chars().filter(|c| !c.is_control()).collect();
+                if clean.chars().count() > 1 {
+                    multi_chars = Some(clean);
+                    None
+                } else {
+                    clean.chars().next().map(PaletteKey::Char)
+                }
             }
             _ => None,
-        },
-        Key::Character(ref s) => s.chars().next().map(PaletteKey::Char),
-        _ => None,
+        }
     };
     if let Some(text) = paste {
         // Single-line input: take the first line only, minus control chars.
         let first = crate::window::selection::sanitize_paste(text.lines().next().unwrap_or(""), false);
         for c in first.chars() {
+            let _ = app.win.command_palette.handle_key(PaletteKey::Char(c));
+        }
+    }
+    if let Some(text) = multi_chars {
+        for c in text.chars() {
             let _ = app.win.command_palette.handle_key(PaletteKey::Char(c));
         }
     }
@@ -1421,12 +1854,13 @@ pub fn palette_wheel(app: &mut App, lines: i32) {
     app.request_redraw();
 }
 
-/// Commit a theme: update renderer and the persisted config together.
+/// Commit a theme: update renderer and persist to config.toml together.
 fn apply_theme(app: &mut App, name: &str) {
     if let Some(theme) = crate::config::Config::theme_by_name(name) {
         app.config.theme = theme.clone();
         app.config.theme_name = name.to_string();
         app.set_theme_all(theme);
+        super::window_ops::save_config_base(app);
     }
 }
 
@@ -1443,8 +1877,11 @@ fn dispatch_palette_action(app: &mut App, action: PaletteAction, event_loop: &Ac
             for ws in app.all_window_states_mut() {
                 ws.base_font_size = size;
                 ws.active_font_size = size;
+                ws.selection.clear();
+                ws.mui.clear_last_click();
             }
             super::shortcuts::reinit_font_from_active(app);
+            super::window_ops::save_config_base(app);
             app.toast(format!("Font size: {size:.0}px"), ToastSeverity::Info);
         }
         PaletteAction::OpenUrl(input) => crate::network::browser::open(app, &input),
@@ -1463,12 +1900,11 @@ fn dispatch_palette_action(app: &mut App, action: PaletteAction, event_loop: &Ac
             }
         }
         PaletteAction::Cd(path) => {
-            let line = format!("cd {}\n", shell_quote_path(&path));
-            app.win.wm.active_pane_mut().write(line.as_bytes());
+            let line = format!("cd {}", shell_quote_path(&path));
+            execute_panel_command(app, &line);
         }
         PaletteAction::Shell(cmd) => {
-            let cmd = crate::window::selection::sanitize_paste(&cmd, false);
-            app.win.wm.active_pane_mut().write(format!("{cmd}\n").as_bytes());
+            execute_panel_command(app, &cmd);
         }
         PaletteAction::AskAi(question) => {
             let req = crate::ai::hub::AskRequest::new(question, crate::ai::hub::Intent::Explain);
@@ -1538,6 +1974,13 @@ fn handle_file_manager(app: &mut App, event: &KeyEvent) -> bool {
 fn handle_git_panel(app: &mut App, event: &KeyEvent) -> bool {
     let m = app.win.modifiers;
     let plain = !m.super_key() && !m.control_key() && !m.alt_key();
+    if matches!(event.logical_key, Key::Named(NamedKey::Tab)) && m.shift_key() {
+        // 3 tabs in GitPanel: advance twice mod 3 = step backward 1.
+        app.win.git_panel.handle_key(GitPanelKey::Tab);
+        app.win.git_panel.handle_key(GitPanelKey::Tab);
+        app.request_redraw();
+        return true;
+    }
     let gk = match event.logical_key {
         Key::Named(NamedKey::Escape) => GitPanelKey::Escape,
         Key::Named(NamedKey::ArrowUp) => GitPanelKey::Up,
@@ -1611,9 +2054,10 @@ fn handle_docker(app: &mut App, event: &KeyEvent) -> bool {
     if let Some(action) = app.win.docker.handle_key(dk) {
         match action {
             DockerAction::RunCommand(cmd) => {
-                let cmd = crate::window::selection::sanitize_paste(&cmd, false);
-                app.win.wm.active_pane_mut().write(format!("{cmd}\n").as_bytes());
-                app.win.docker.visible = false;
+                if app.win.docker.visible {
+                    app.win.docker.toggle();
+                }
+                execute_panel_command(app, &cmd);
             }
         }
     }
@@ -1801,10 +2245,10 @@ fn handle_port_dashboard(app: &mut App, event: &KeyEvent) -> bool {
 }
 
 fn handle_regex_playground(app: &mut App, event: &KeyEvent) -> bool {
-    let ctrl = app.win.modifiers.control_key();
-    let cmd = app.win.modifiers.super_key();
-    if cmd {
-        if let Some(ch) = addr_bar_key_char(event) {
+    let m = app.win.modifiers;
+    let ctrl = m.control_key();
+    if primary_mod(app) {
+        if let Some(ch) = shortcut_key_char(event) {
             if ch == "v" {
                 if let Some(text) = crate::window::selection::paste_from_clipboard() {
                     let clean = crate::window::selection::sanitize_paste(text.lines().next().unwrap_or(""), false);
@@ -1813,53 +2257,180 @@ fn handle_regex_playground(app: &mut App, event: &KeyEvent) -> bool {
                     }
                     app.request_redraw();
                 }
+                return true;
+            }
+            if ctrl {
+                match ch.as_str() {
+                    "i" => {
+                        app.win.regex_playground.handle_key(RegexKey::CtrlI);
+                        app.request_redraw();
+                        return true;
+                    }
+                    "m" => {
+                        app.win.regex_playground.handle_key(RegexKey::CtrlM);
+                        app.request_redraw();
+                        return true;
+                    }
+                    "s" => {
+                        app.win.regex_playground.handle_key(RegexKey::CtrlS);
+                        app.request_redraw();
+                        return true;
+                    }
+                    _ => {}
+                }
             }
             return true;
         }
         return true;
     }
-    let rk = match &event.logical_key {
-        Key::Named(NamedKey::Escape) => Some(RegexKey::Escape),
-        Key::Named(NamedKey::Backspace) => Some(RegexKey::Backspace),
-        Key::Named(NamedKey::Enter) => Some(RegexKey::Enter),
-        Key::Named(NamedKey::Tab) => Some(RegexKey::Tab),
-        Key::Named(NamedKey::Space) => Some(RegexKey::Char(' ')),
-        Key::Character(s) if ctrl && s.eq_ignore_ascii_case("i") => Some(RegexKey::CtrlI),
-        Key::Character(s) if ctrl && s.eq_ignore_ascii_case("m") => Some(RegexKey::CtrlM),
-        Key::Character(s) if ctrl && s.eq_ignore_ascii_case("s") => Some(RegexKey::CtrlS),
-        Key::Character(s) if !ctrl => s.chars().next().map(RegexKey::Char),
-        _ => None,
-    };
-    if let Some(k) = rk {
-        app.win.regex_playground.handle_key(k);
+    if ctrl {
+        match shortcut_key_char(event).as_deref() {
+            Some("i") => app.win.regex_playground.handle_key(RegexKey::CtrlI),
+            Some("m") => app.win.regex_playground.handle_key(RegexKey::CtrlM),
+            Some("s") => app.win.regex_playground.handle_key(RegexKey::CtrlS),
+            _ => return true,
+        }
+        app.request_redraw();
+        return true;
+    }
+    match &event.logical_key {
+        Key::Named(NamedKey::Escape) => app.win.regex_playground.handle_key(RegexKey::Escape),
+        Key::Named(NamedKey::Backspace) => app.win.regex_playground.handle_key(RegexKey::Backspace),
+        Key::Named(NamedKey::Enter) => app.win.regex_playground.handle_key(RegexKey::Enter),
+        Key::Named(NamedKey::Tab) => app.win.regex_playground.handle_key(RegexKey::Tab),
+        Key::Named(NamedKey::Space) => app.win.regex_playground.handle_key(RegexKey::Char(' ')),
+        Key::Character(s) if allow_composed_text(m, event) => {
+            for c in s.chars().filter(|c| !c.is_control()) {
+                app.win.regex_playground.handle_key(RegexKey::Char(c));
+            }
+        }
+        _ => return true,
+    }
+    if !app.win.regex_playground.visible {
+        clear_ime(app);
     }
     app.request_redraw();
     true
 }
 
-fn addr_bar_key_char(event: &KeyEvent) -> Option<String> {
+/// Resolve the base lowercase key character for modified shortcut matching
+/// (`Alt+C`, `Alt+R`, `Cmd+V`, `Ctrl+Shift+P`, etc.). Prefers
+/// `key_without_modifiers()` so macOS Option+C (`"ç"`) / Option+R (`"®"`)
+/// resolve cleanly to `"c"` / `"r"`.
+pub(crate) fn shortcut_key_char(event: &KeyEvent) -> Option<String> {
     use winit::keyboard::PhysicalKey;
-    if let Key::Character(s) = &event.logical_key {
-        return Some(s.to_lowercase());
+    use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+    if let Key::Character(s) = event.key_without_modifiers() {
+        if let Some(c) = s.chars().next() {
+            if (c as u32) >= 0x20 {
+                return Some(c.to_lowercase().to_string());
+            }
+        }
     }
-    // Fallback: decode from physical key (Cmd/Alt can alter logical_key on macOS)
+    if let Key::Character(s) = &event.logical_key {
+        if let Some(c) = s.chars().next() {
+            if (c as u32) >= 0x20 {
+                return Some(c.to_lowercase().to_string());
+            }
+        }
+    }
+    // Fallback: decode from physical key
     if let PhysicalKey::Code(code) = event.physical_key {
         let c = match code {
             winit::keyboard::KeyCode::KeyA => "a",
+            winit::keyboard::KeyCode::KeyB => "b",
             winit::keyboard::KeyCode::KeyC => "c",
+            winit::keyboard::KeyCode::KeyE => "e",
             winit::keyboard::KeyCode::KeyF => "f",
             winit::keyboard::KeyCode::KeyG => "g",
+            winit::keyboard::KeyCode::KeyI => "i",
             winit::keyboard::KeyCode::KeyJ => "j",
             winit::keyboard::KeyCode::KeyK => "k",
+            winit::keyboard::KeyCode::KeyM => "m",
             winit::keyboard::KeyCode::KeyN => "n",
             winit::keyboard::KeyCode::KeyP => "p",
             winit::keyboard::KeyCode::KeyR => "r",
+            winit::keyboard::KeyCode::KeyS => "s",
             winit::keyboard::KeyCode::KeyU => "u",
             winit::keyboard::KeyCode::KeyV => "v",
+            winit::keyboard::KeyCode::KeyW => "w",
             winit::keyboard::KeyCode::KeyX => "x",
             _ => return None,
         };
         return Some(c.to_string());
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modal_layering_priority_is_strictly_ordered() {
+        assert!(OverlayLayer::BlockingModal > OverlayLayer::FullOverlay);
+        assert!(OverlayLayer::FullOverlay > OverlayLayer::TransientPopover);
+        assert!(OverlayLayer::TransientPopover > OverlayLayer::BrowserEditing);
+        assert!(OverlayLayer::BrowserEditing > OverlayLayer::Terminal);
+
+        // Blocking modals outrank FullOverlay, TransientPopover, and BrowserEditing.
+        for id in [OverlayId::Confirm, OverlayId::ExecPreview, OverlayId::SshDialog, OverlayId::WebViewDialog] {
+            assert_eq!(id.layer(), OverlayLayer::BlockingModal);
+            assert!(id.layer() > OverlayId::CommandPalette.layer());
+            assert!(id.layer() > OverlayId::InlineAi.layer());
+            assert!(id.layer() > OverlayId::ContextMenu.layer());
+            assert!(id.layer() > OverlayId::BrowserEditing.layer());
+        }
+        // FullOverlay outranks TransientPopover and BrowserEditing.
+        assert!(OverlayId::CommandPalette.layer() > OverlayId::InlineAi.layer());
+        assert!(OverlayId::Search.layer() > OverlayId::BrowserEditing.layer());
+        // TransientPopover (InlineAi, ContextMenu) outranks BrowserEditing.
+        assert!(OverlayId::InlineAi.layer() > OverlayId::BrowserEditing.layer());
+        assert!(OverlayId::ContextMenu.layer() > OverlayId::BrowserEditing.layer());
+    }
+
+    #[test]
+    fn autocomplete_cjk_uses_char_count_not_utf8_byte_len() {
+        // "cd 测试" -> current_word = "测试" (2 chars, 6 UTF-8 bytes)
+        let bytes = autocomplete_replacement_bytes("cd 测试", "测试目录/");
+        assert_eq!(&bytes[..2], &[0x7f, 0x7f]);
+        assert_eq!(&bytes[2..], "测试目录/".as_bytes());
+        assert_eq!(bytes.len(), 2 + "测试目录/".len(), "must delete 2 chars, not 6 bytes");
+
+        // ASCII prefix: "git ch" -> 2 DEL bytes + "checkout"
+        let ascii = autocomplete_replacement_bytes("git ch", "checkout");
+        assert_eq!(&ascii[..2], &[0x7f, 0x7f]);
+        assert_eq!(&ascii[2..], b"checkout");
+
+        // Empty line: 0 DEL bytes
+        let empty = autocomplete_replacement_bytes("", "ls");
+        assert_eq!(empty, b"ls");
+    }
+
+    #[test]
+    fn modal_rect_hit_testing_matches_panel_bounds() {
+        let theme = crate::config::Theme::rift_neon();
+        let tk = crate::ui::kit::Tokens::new(&theme, 10, 20);
+        // Welcome modal on 1600x1000 is centered ~600px wide:
+        // x=250 (15.6% from edge, which old 10% margin missed!) is strictly outside Welcome.
+        let welcome = modal_panel_rect_for(OverlayId::Welcome, 1600, 1000, &tk, 0, 0, 0, None, 0).unwrap();
+        assert!(!welcome.contains(250, 500), "backdrop outside Welcome must dismiss");
+        assert!(welcome.contains(800, 500), "center of Welcome must not dismiss");
+
+        // UiGallery is 94% width (capped 1180) x 92% height on 1200x900:
+        // x=80 (6.6% from edge, which old 10% margin mis-dismissed!) is INSIDE UiGallery.
+        let gallery = modal_panel_rect_for(OverlayId::UiGallery, 1200, 900, &tk, 0, 0, 0, None, 0).unwrap();
+        assert!(gallery.contains(80, 450), "edge inside UiGallery must NOT mis-dismiss");
+        assert!(!gallery.contains(5, 450), "true margin outside UiGallery must dismiss");
+
+        // FileManager is docked left (~30% width): left edge is inside, right side is outside.
+        let fm = modal_panel_rect_for(OverlayId::FileManager, 1200, 800, &tk, 0, 0, 0, None, 0).unwrap();
+        assert!(fm.contains(50, 400));
+        assert!(!fm.contains(800, 400));
+
+        // History is a bottom sheet: top of screen is outside, bottom area is inside.
+        let hist = modal_panel_rect_for(OverlayId::History, 1200, 800, &tk, 0, 0, 0, None, 0).unwrap();
+        assert!(!hist.contains(600, 50));
+        assert!(hist.contains(600, 750));
+    }
 }

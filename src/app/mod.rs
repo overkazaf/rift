@@ -76,7 +76,8 @@ pub struct WindowState {
     /// Whether Bar/Underline cursor blinks (~2Hz).
     pub cursor_blink: bool,
     pub modifiers: ModifiersState,
-    pub recorder: Option<Recorder>,
+    /// Active recording target `(pane_uid, output_path)` when a pane's `Recorder` is running.
+    pub recording_pane: Option<(usize, PathBuf)>,
     pub prefs: Preferences,
     pub welcome: Welcome,
     pub ssh_dialog: SshDialog,
@@ -118,6 +119,8 @@ pub struct WindowState {
     pub hover_pane: Option<usize>,
     /// (pane, view row, col) under the pointer when it sits on an OSC 8 link.
     pub link_hover: Option<(usize, usize, usize)>,
+    /// True when the pointer sits on ANY clickable URL (OSC 8 or plain-text http/https).
+    pub url_hover: bool,
     pub dragging_border: Option<usize>,
     /// Divider currently under the mouse (pre-order index), for highlight.
     pub hover_border: Option<usize>,
@@ -141,6 +144,9 @@ pub struct WindowState {
     pub error_detector: ErrorDetector,
     pub error_notif: ErrorNotification,
     pub exec_preview: ExecPreview,
+    /// Deferred command to write+submit when `exec_preview` was triggered by a
+    /// panel (`History` / `Palette` / `Docker`) rather than Enter at the prompt.
+    pub exec_preview_pending: Option<String>,
     pub file_manager: FileManager,
     pub git_panel: GitPanel,
     pub cicd: CicdPanel,
@@ -154,6 +160,7 @@ pub struct WindowState {
     pub regex_playground: RegexPlayground,
     pub history: HistorySearch,
     pub observer_summary: Option<String>,
+    pub observer_scroll: usize,
     /// Mission Control dock of this window (selection, composer, policy log).
     pub agents_ui: crate::agents::ui::AgentsUi,
 
@@ -193,7 +200,7 @@ impl WindowState {
             scale_factor: 1.0,
             cursor_blink: true,
             modifiers: ModifiersState::empty(),
-            recorder: None,
+            recording_pane: None,
             prefs: Preferences::new(config),
             welcome: if first && !crate::tools::tutorial::startup_pending() { Welcome::new_auto() } else { Welcome::hidden() },
             ssh_dialog: SshDialog::new(),
@@ -226,6 +233,7 @@ impl WindowState {
             window_focused: true,
             hover_pane: None,
             link_hover: None,
+            url_hover: false,
             dragging_border: None,
             hover_border: None,
             last_border_click: None,
@@ -240,6 +248,7 @@ impl WindowState {
             error_detector: ErrorDetector::new(),
             error_notif: ErrorNotification::new(),
             exec_preview: ExecPreview::hidden(),
+            exec_preview_pending: None,
             file_manager: FileManager::new(),
             git_panel: GitPanel::new(),
             cicd: CicdPanel::new(),
@@ -253,6 +262,7 @@ impl WindowState {
             regex_playground: RegexPlayground::new(),
             history: HistorySearch::new(),
             observer_summary: None,
+            observer_scroll: 0,
             agents_ui: Default::default(),
             needs_render: true,
             sched: Default::default(),
@@ -441,8 +451,58 @@ impl App {
         (6.0 * self.win.scale_factor).round().max(4.0) as usize
     }
 
+    /// Cancel every in-progress pointer drag across terminal, chrome, and docks
+    /// (called on focus loss and modal open so drags never stick).
+    pub fn clear_all_drags(&mut self) {
+        let mut dirty = false;
+        if self.win.dragging_border.take().is_some() {
+            dirty = true;
+        }
+        if self.win.mui.scrollbar.drag.take().is_some() {
+            dirty = true;
+        }
+        if self.win.mui.tabs.drag.take().is_some() {
+            dirty = true;
+        }
+        if self.win.selection.dragging {
+            self.win.selection.dragging = false;
+            dirty = true;
+        }
+        if self.win.chat.divider_drag {
+            self.win.chat.divider_drag = false;
+            dirty = true;
+        }
+        if self.win.browser.divider_drag || self.win.browser.field_drag {
+            self.win.browser.divider_drag = false;
+            self.win.browser.field_drag = false;
+            dirty = true;
+        }
+        if self.win.agents_ui.resizing {
+            self.win.agents_ui.resizing = false;
+            dirty = true;
+        }
+        self.win.mouse_pressed = false;
+        if dirty {
+            self.request_redraw();
+        }
+    }
+
+    /// True if any pane in this window currently has an active asciinema `Recorder`.
+    pub fn is_recording(&self) -> bool {
+        if let Some((uid, _)) = &self.win.recording_pane {
+            if self.win.wm.locate_pane(*uid).is_some() {
+                return true;
+            }
+        }
+        self.win
+            .wm
+            .tabs
+            .iter()
+            .any(|t| t.panes().into_iter().any(|p| p.recorder.is_some()))
+    }
+
     pub fn update_title(&mut self) {
-        let rec = if self.win.recorder.is_some() { " [REC]" } else { "" };
+        let rec = if self.is_recording() { " [REC]" } else { "" };
         let bcast = if self.win.broadcast { " [BROADCAST]" } else { "" };
         let tab_count = self.win.wm.tab_count();
         let tab_idx = self.win.wm.active_tab + 1;
@@ -456,25 +516,50 @@ impl App {
     }
 
     pub fn toggle_recording(&mut self) {
-        if self.win.recorder.is_some() {
-            let rec = self.win.recorder.take().unwrap();
-            rec.finish();
-            log::info!("Recording stopped");
-            self.toast("Recording stopped", ToastSeverity::Info);
-        } else {
-            let pane = self.win.wm.active_pane();
-            let now = chrono_timestamp();
-            let path = PathBuf::from(format!("recordings/rift-{now}.cast"));
-            match Recorder::start(&path, pane.terminal.cols, pane.terminal.rows) {
-                Ok(rec) => {
-                    log::info!("Recording started: {}", path.display());
-                    self.win.recorder = Some(rec);
-                    self.toast("Recording started", ToastSeverity::Success);
+        // Stop any active pane recorder first (captures both PTY output + input).
+        let mut stopped = false;
+        let saved_path = self.win.recording_pane.take().map(|(_, p)| p);
+        for tab in &mut self.win.wm.tabs {
+            for pane in tab.panes_mut() {
+                if let Some(rec) = pane.recorder.take() {
+                    rec.finish();
+                    stopped = true;
                 }
-                Err(e) => {
-                    log::error!("Failed to start recording: {e}");
-                    self.toast(format!("Recording failed: {e}"), ToastSeverity::Danger);
+            }
+        }
+        if stopped {
+            if let Some(path) = saved_path {
+                log::info!("Recording stopped: {}", path.display());
+                self.toast(format!("Recording saved: {}", path.display()), ToastSeverity::Info);
+            } else {
+                log::info!("Recording stopped");
+                self.toast("Recording stopped", ToastSeverity::Info);
+            }
+            self.update_title();
+            return;
+        }
+
+        let pane_id = self.win.wm.active_pane().id;
+        let cols = self.win.wm.active_pane().terminal.cols;
+        let rows = self.win.wm.active_pane().terminal.rows;
+        let now = chrono_timestamp();
+        let base_dir = crate::config::rift_dir().unwrap_or_else(|| PathBuf::from("."));
+        let path = base_dir.join("recordings").join(format!("rift-{now}.cast"));
+        match Recorder::start(&path, cols, rows) {
+            Ok(rec) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
                 }
+                log::info!("Recording started (pane {pane_id}): {}", path.display());
+                self.win.wm.active_pane_mut().recorder = Some(rec);
+                self.win.recording_pane = Some((pane_id, path));
+                self.toast("Recording started", ToastSeverity::Success);
+            }
+            Err(e) => {
+                log::error!("Failed to start recording: {e}");
+                self.toast(format!("Recording failed: {e}"), ToastSeverity::Danger);
             }
         }
         self.update_title();
@@ -514,6 +599,16 @@ impl App {
         )
     }
 
+    /// Chrome-clipped terminal region (excludes tab bar, HUD, Agents/Browser/Chat
+    /// docks, while keeping window padding around panes).
+    pub fn chrome_area(&self) -> crate::window::PaneRect {
+        let (w, h) = self.win.window.as_ref().map_or((800, 600), |w| {
+            let s = w.inner_size();
+            (s.width as usize, s.height as usize)
+        });
+        self.chrome_area_for(w, h)
+    }
+
     pub fn chrome_area_for(&self, w: usize, h: usize) -> crate::window::PaneRect {
         let tbh = self.tab_bar_height();
         let ch = self.win.renderer.cell_height();
@@ -528,26 +623,64 @@ impl App {
         crate::window::PaneRect { x: dock, y: tbh, width, height: h.saturating_sub(tbh + hud_h) }
     }
 
-    /// Cell under the pointer when it lies on an OSC 8 hyperlink, using precomputed `layouts`.
-    fn link_cell_with_layouts(
+    /// True if window pixel `(x, y)` lies inside the terminal region (below tab
+    /// bar, above HUD, and outside Agents/Browser/Chat docks).
+    fn in_terminal_chrome(&self, x: usize, y: usize) -> bool {
+        let c = self.chrome_area();
+        x >= c.x && x < c.x + c.width && y >= c.y && y < c.y + c.height
+    }
+
+    /// Hover inspection for the cell under the pointer using precomputed `layouts`:
+    /// returns `(osc8_link_hover, any_clickable_url)` (fold- and scroll-aware).
+    fn hover_url_with_layouts(
         &self,
         layouts: &[(usize, crate::window::PaneRect, bool)],
-    ) -> Option<(usize, usize, usize)> {
-        let pane = self.win.hover_pane?;
-        let (_, rect, _) = layouts.iter().find(|(i, _, _)| *i == pane)?;
+    ) -> (Option<(usize, usize, usize)>, bool) {
+        let Some(pane) = self.win.hover_pane else {
+            return (None, false);
+        };
+        let Some((_, rect, _)) = layouts.iter().find(|(i, _, _)| *i == pane) else {
+            return (None, false);
+        };
         let (cw, ch) = (self.win.renderer.cell_width().max(1), self.win.renderer.cell_height().max(1));
-        if self.win.cursor_x < rect.x || self.win.cursor_y < rect.y {
-            return None;
+        if self.win.cursor_x < rect.x
+            || self.win.cursor_y < rect.y
+            || self.win.cursor_x >= rect.x + rect.width
+            || self.win.cursor_y >= rect.y + rect.height
+        {
+            return (None, false);
         }
         let (col, row) = ((self.win.cursor_x - rect.x) / cw, (self.win.cursor_y - rect.y) / ch);
-        let t = &self.win.wm.active_tab().pane(pane)?.terminal;
-        t.hyperlink_at(row, col)?;
-        Some((pane, row, col))
+        let Some(p) = self.win.wm.active_tab().pane(pane) else {
+            return (None, false);
+        };
+        let t = &p.terminal;
+        let osc8 = {
+            let folded = crate::blocks_ui::view::folded_view(t);
+            let rows = match &folded {
+                Some(fv) => fv.cell_rows(t),
+                None => t.visible_rows(),
+            };
+            rows.get(row)
+                .and_then(|cells| {
+                    let mut cell = cells.get(col)?;
+                    if cell.c == '\0' && col > 0 {
+                        cell = &cells[col - 1];
+                    }
+                    t.hyperlink_uri(cell.link()).map(|_| (pane, row, col))
+                })
+        };
+        if osc8.is_some() {
+            return (osc8, true);
+        }
+        let plain = mouse::url_at_terminal_cell(t, row, col).is_some();
+        (None, plain)
     }
 
     /// Pane under window pixel `(x, y)` using a precomputed `area`.
+    /// Returns `None` outside the terminal region (tab bar, HUD, or any dock).
     fn pane_at_in_area(&self, area: crate::window::PaneRect, x: usize, y: usize) -> Option<usize> {
-        if y < self.tab_bar_height() {
+        if !self.in_terminal_chrome(x, y) {
             return None;
         }
         let (cx, cy) = area.clamp_point(x, y);
@@ -555,9 +688,9 @@ impl App {
     }
 
     /// Pane under window pixel `(x, y)`; a point in the window padding maps
-    /// to the nearest pane. None above the content (tab bar).
+    /// to the nearest pane. `None` outside the terminal region (tab bar, HUD, docks).
     pub fn pane_at_point(&self, x: usize, y: usize) -> Option<usize> {
-        if y < self.tab_bar_height() {
+        if !self.in_terminal_chrome(x, y) {
             return None;
         }
         let area = self.content_area();
@@ -589,18 +722,26 @@ impl App {
             || self.win.mui.menu.visible
             || self.win.tab_menu.visible
             || self.win.mui.scrollbar.hover.is_some()
+            || !self.in_terminal_chrome(self.win.cursor_x, self.win.cursor_y)
         {
             self.set_cursor(CursorIcon::Default);
             return;
         }
         let tol = self.divider_hit_tolerance();
-        let icon = match self.win.wm.active_tab().border_at(area, self.win.cursor_x, self.win.cursor_y, tol) {
-            Some((_, crate::window::tab::SplitDir::Horizontal)) => CursorIcon::ColResize,
-            Some((_, crate::window::tab::SplitDir::Vertical)) => CursorIcon::RowResize,
-            None if block_interactive => CursorIcon::Pointer,
-            None if self.win.modifiers.super_key() && self.win.link_hover.is_some() => CursorIcon::Pointer,
-            None => CursorIcon::Text,
-        };
+        let border = self.win.wm.active_tab().border_at(area, self.win.cursor_x, self.win.cursor_y, tol);
+        let mouse_mode_hovered = self
+            .win
+            .hover_pane
+            .and_then(|idx| self.win.wm.active_tab().pane(idx))
+            .is_some_and(|p| p.terminal.mouse_mode != MouseMode::None);
+        let icon = cursor_icon_for_terminal(
+            border.map(|(_, dir)| dir),
+            block_interactive,
+            self.win.modifiers.super_key(),
+            self.win.modifiers.shift_key(),
+            self.win.link_hover.is_some() || self.win.url_hover,
+            mouse_mode_hovered,
+        );
         self.set_cursor(icon);
     }
 }
@@ -642,24 +783,33 @@ impl App {
             WindowEvent::CloseRequested => window_ops::request_close_active(self, event_loop),
             WindowEvent::RedrawRequested => lifecycle::redraw(self),
             WindowEvent::Resized(size) => lifecycle::handle_resize(self, size.width, size.height),
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+            WindowEvent::ScaleFactorChanged { scale_factor, mut inner_size_writer } => {
                 if (self.win.scale_factor - scale_factor).abs() > 1e-4 {
-                    log::info!("Display scale_factor changed: {} -> {}", self.win.scale_factor, scale_factor);
+                    let old_scale = self.win.scale_factor;
+                    log::info!("Display scale_factor changed: {old_scale} -> {scale_factor}");
                     self.win.scale_factor = scale_factor;
                     self.win.renderer.tab_bar_pad = (16.0 * scale_factor).round() as usize;
                     let physical = self.win.active_font_size * scale_factor as f32;
                     let font_path = crate::config::resolve_font_path(&self.config);
                     self.win.renderer.reinit_font_if_needed(&font_path, physical);
                     self.win.renderer.invalidate_all();
+                    // Compute the scaled physical inner size instead of resizing the PTY
+                    // against the stale pre-DPI inner_size (avoids premature half-size SIGWINCH).
                     if let Some(win) = &self.win.window {
-                        let s = win.inner_size();
-                        lifecycle::handle_resize(self, s.width, s.height);
+                        let cur = win.inner_size();
+                        let ratio = scale_factor / old_scale.max(0.1);
+                        let new_w = ((cur.width as f64) * ratio).round().max(1.0) as u32;
+                        let new_h = ((cur.height as f64) * ratio).round().max(1.0) as u32;
+                        let _ = inner_size_writer.request_inner_size(winit::dpi::PhysicalSize::new(new_w, new_h));
+                        lifecycle::handle_resize(self, new_w, new_h);
                     }
                     self.request_redraw();
                 }
             }
             WindowEvent::HoveredFile(path) => {
-                self.win.hovered_files.push(path);
+                if !self.win.hovered_files.contains(&path) {
+                    self.win.hovered_files.push(path);
+                }
                 self.request_redraw();
             }
             WindowEvent::HoveredFileCancelled => {
@@ -671,6 +821,7 @@ impl App {
             WindowEvent::DroppedFile(path) => {
                 self.win.hovered_files.clear();
                 if overlays::any_modal_open(self) {
+                    self.request_redraw();
                     return;
                 }
                 if let Some(idx) = self.pane_at_point(self.win.cursor_x, self.win.cursor_y) {
@@ -685,11 +836,14 @@ impl App {
             WindowEvent::ModifiersChanged(mods) => {
                 crate::input::note_modifiers(&mods);
                 let was_super = self.win.modifiers.super_key();
+                let was_shift = self.win.modifiers.shift_key();
                 self.win.modifiers = mods.state();
-                if was_super != self.win.modifiers.super_key() {
+                if was_super != self.win.modifiers.super_key() || was_shift != self.win.modifiers.shift_key() {
                     let area = self.content_area();
                     self.update_cursor_icon(area, false);
-                    self.request_redraw();
+                    if was_super != self.win.modifiers.super_key() {
+                        self.request_redraw();
+                    }
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -701,15 +855,27 @@ impl App {
                     return;
                 }
 
-                // 2. Docked panels (AI chat, Agents Mission Control, Browser)
-                if crate::ai::chat::on_cursor_moved(self) {
-                    return;
-                }
-                if crate::agents::runtime::on_cursor_moved(self) {
-                    return;
-                }
-                if crate::network::browser::on_cursor_moved(self) {
-                    return;
+                // 2. Docked panels (AI chat, Agents Mission Control, Browser) — skipped
+                //    while a terminal/border/scrollbar/tab/mouse-mode drag is active so
+                //    dragging across dock boundaries never freezes.
+                let term_drag_active = self.win.dragging_border.is_some()
+                    || self.win.mui.scrollbar.drag.is_some()
+                    || self.win.mui.tabs.drag.is_some()
+                    || self.win.selection.dragging
+                    || self.win.mouse_tracker.pressed().is_some();
+                if !term_drag_active {
+                    if crate::ai::chat::on_cursor_moved(self) {
+                        self.win.last_cursor = None;
+                        return;
+                    }
+                    if crate::agents::runtime::on_cursor_moved(self) {
+                        self.win.last_cursor = None;
+                        return;
+                    }
+                    if crate::network::browser::on_cursor_moved(self) {
+                        self.win.last_cursor = None;
+                        return;
+                    }
                 }
 
                 // 3. Tab context menu, pane context menu, scrollbar / tab drags, hover
@@ -744,7 +910,7 @@ impl App {
                 // 5. Hover highlight + links + blocks + centralized cursor icon
                 let tbh = self.tab_bar_height();
                 let mut block_interactive = false;
-                let layouts = if self.win.cursor_y >= tbh {
+                let layouts = if self.in_terminal_chrome(self.win.cursor_x, self.win.cursor_y) {
                     let layouts = self.win.wm.pane_layouts(area);
                     let old_hover = self.win.hover_pane;
                     self.win.hover_pane = self.pane_at_in_area(area, self.win.cursor_x, self.win.cursor_y);
@@ -761,7 +927,8 @@ impl App {
                     {
                         self.request_redraw();
                     }
-                    let link = self.link_cell_with_layouts(&layouts);
+                    let (link, any_url) = self.hover_url_with_layouts(&layouts);
+                    self.win.url_hover = any_url;
                     if link != self.win.link_hover {
                         self.win.link_hover = link;
                         self.request_redraw();
@@ -771,6 +938,7 @@ impl App {
                     }
                     Some(layouts)
                 } else {
+                    self.win.url_hover = false;
                     if self.win.hover_pane.take().is_some()
                         || self.win.hover_border.take().is_some()
                         || self.win.link_hover.take().is_some()
@@ -793,7 +961,15 @@ impl App {
                         let t = &self.win.wm.active_pane().terminal;
                         (t.mouse_mode, t.mouse_encoding)
                     };
-                    if matches!(mode, MouseMode::ButtonTrack | MouseMode::AnyEvent) {
+                    let active = self.win.wm.active_tab().active;
+                    let send_move = match mode {
+                        MouseMode::ButtonTrack => self.win.mouse_tracker.pressed().is_some(),
+                        MouseMode::AnyEvent => {
+                            self.win.mouse_tracker.pressed().is_some() || self.win.hover_pane == Some(active)
+                        }
+                        _ => false,
+                    };
+                    if send_move {
                         let cw = self.win.renderer.cell_width().max(1);
                         let ch = self.win.renderer.cell_height().max(1);
                         let active_rect = layouts
@@ -815,6 +991,7 @@ impl App {
                 if self.win.hover_pane.take().is_some() { dirty = true; }
                 if self.win.hover_border.take().is_some() { dirty = true; }
                 if self.win.link_hover.take().is_some() { dirty = true; }
+                self.win.url_hover = false;
                 if self.win.blocks_ui.hover.take().is_some() { dirty = true; }
                 self.win.last_cursor = None;
                 if dirty {
@@ -824,6 +1001,16 @@ impl App {
             WindowEvent::MouseInput { state, button, .. } => {
                 // 1. Unified overlay mouse capture (blocking & active modals never leak clicks!)
                 if overlays::handle_mouse_input(self, state, button, event_loop) {
+                    return;
+                }
+
+                // Non-left press dismisses open context menus before dock checks.
+                if state == ElementState::Pressed
+                    && button != MouseButton::Left
+                    && (self.win.mui.menu.visible || self.win.tab_menu.visible)
+                {
+                    mouse::dismiss_menu(self);
+                    tabs::dismiss_tab_menu(self);
                     return;
                 }
 
@@ -838,11 +1025,25 @@ impl App {
                 match (state, button) {
                     (ElementState::Pressed, MouseButton::Left) => {
                         self.win.mouse_pressed = true;
-                        // Tab context menu takes priority over everything underneath.
+                        // Transient popovers (tab menu, pane context menu, InlineAi popover,
+                        // inline tab rename) take priority BEFORE docked panels.
                         if tabs::handle_tab_menu_press(self, event_loop) {
                             self.win.mouse_pressed = false;
                             return;
                         }
+                        if mouse::handle_menu_press(self) {
+                            self.win.mouse_pressed = false;
+                            return;
+                        }
+                        if self.win.inline_ai.popover.is_some() && crate::ai::inline::on_click(self) {
+                            self.win.mouse_pressed = false;
+                            return;
+                        }
+                        if tabs::press_outside_editor(self) {
+                            self.win.mouse_pressed = false;
+                            return;
+                        }
+                        // Docked panels (AI chat, Agents Mission Control, Browser).
                         if crate::ai::chat::on_mouse_press(self) {
                             self.win.mouse_pressed = false;
                             return;
@@ -852,6 +1053,7 @@ impl App {
                             return;
                         }
                         if crate::network::browser::on_mouse_press(self) {
+                            self.win.mouse_pressed = false;
                             return;
                         }
                         if mouse::on_left_press(self) {
@@ -865,22 +1067,25 @@ impl App {
                         let tbh = self.tab_bar_height();
                         if self.win.cursor_y < tbh {
                             shortcuts::handle_click(self, event_loop);
+                            self.win.mouse_pressed = false;
+                        } else if !self.in_terminal_chrome(self.win.cursor_x, self.win.cursor_y) {
+                            // Click in HUD or other non-terminal chrome: do not leak into PTY.
+                            self.win.mouse_pressed = false;
                         } else {
                             let area = self.content_area();
                             let tol = self.divider_hit_tolerance();
                             if let Some((border, _)) = self.win.wm.active_tab().border_at(area, self.win.cursor_x, self.win.cursor_y, tol) {
-                                panes::register_border_click(self, border);
-                                self.win.dragging_border = Some(border);
+                                if !panes::register_border_click(self, border) {
+                                    self.win.dragging_border = Some(border);
+                                } else {
+                                    self.win.mouse_pressed = false;
+                                }
                                 return;
                             }
                             if let Some(idx) = self.pane_at_in_area(area, self.win.cursor_x, self.win.cursor_y) {
                                 if idx != self.win.wm.active_tab().active {
                                     panes::focus_pane_idx(self, idx);
                                     self.request_redraw();
-                                    if self.win.modifiers.super_key() {
-                                        self.win.mouse_pressed = false;
-                                        return;
-                                    }
                                 }
                             }
                             // Re-read mouse_mode & encoding AFTER focus_pane_idx so the newly
@@ -894,6 +1099,7 @@ impl App {
                                 return;
                             }
                             if self.win.modifiers.super_key() {
+                                self.win.mouse_pressed = false;
                                 if let Some(url) = mouse::url_at_cursor(self) {
                                     if self.win.modifiers.shift_key() || !cfg!(feature = "webview") {
                                         crate::tools::url_detect::open_url(&url);
@@ -920,7 +1126,7 @@ impl App {
                         }
                     }
                     (ElementState::Released, MouseButton::Left) => {
-                        let was_pressed = std::mem::replace(&mut self.win.mouse_pressed, false);
+                        self.win.mouse_pressed = false;
                         if crate::agents::runtime::on_mouse_release(self) {
                             return;
                         }
@@ -940,7 +1146,9 @@ impl App {
                         }
                         if self.win.selection.dragging {
                             mouse::finish_selection(self);
-                        } else if was_pressed && !self.win.modifiers.shift_key() {
+                        } else if self.win.mouse_tracker.pressed() == Some(MouseBtn::Left) {
+                            // Gate release on tracked press (independent of Shift!) so
+                            // phantom Release(Left) never fires and mouse_tracker never sticks.
                             let (mouse_mode, mouse_enc) = {
                                 let t = &self.win.wm.active_pane().terminal;
                                 (t.mouse_mode, t.mouse_encoding)
@@ -958,6 +1166,8 @@ impl App {
                                 ) {
                                     self.win.wm.active_pane_mut().write(&seq);
                                 }
+                            } else {
+                                self.win.mouse_tracker.reset();
                             }
                         }
                     }
@@ -965,16 +1175,12 @@ impl App {
                         if crate::agents::runtime::on_right_press(self) {
                             return;
                         }
-                        mouse::dismiss_menu(self);
-                        tabs::dismiss_tab_menu(self);
                         if self.win.cursor_y < self.tab_bar_height() {
                             tabs::right_click(self);
-                        } else {
-                            if let Some(idx) = self.pane_at_point(self.win.cursor_x, self.win.cursor_y) {
-                                if idx != self.win.wm.active_tab().active {
-                                    panes::focus_pane_idx(self, idx);
-                                    self.request_redraw();
-                                }
+                        } else if let Some(idx) = self.pane_at_point(self.win.cursor_x, self.win.cursor_y) {
+                            if idx != self.win.wm.active_tab().active {
+                                panes::focus_pane_idx(self, idx);
+                                self.request_redraw();
                             }
                             let (mouse_mode, mouse_enc) = {
                                 let t = &self.win.wm.active_pane().terminal;
@@ -999,7 +1205,7 @@ impl App {
                         }
                     }
                     (ElementState::Released, MouseButton::Right) => {
-                        if !self.win.modifiers.shift_key() && self.win.mouse_tracker.pressed() == Some(MouseBtn::Right) {
+                        if self.win.mouse_tracker.pressed() == Some(MouseBtn::Right) {
                             let (mouse_mode, mouse_enc) = {
                                 let t = &self.win.wm.active_pane().terminal;
                                 (t.mouse_mode, t.mouse_encoding)
@@ -1017,21 +1223,18 @@ impl App {
                                 ) {
                                     self.win.wm.active_pane_mut().write(&seq);
                                 }
+                            } else {
+                                self.win.mouse_tracker.reset();
                             }
                         }
                     }
                     (ElementState::Pressed, MouseButton::Middle) => {
-                        if mouse::dismiss_menu(self) || tabs::dismiss_tab_menu(self) {
-                            return;
-                        }
                         if self.win.cursor_y < self.tab_bar_height() {
                             tabs::middle_click(self);
-                        } else {
-                            if let Some(idx) = self.pane_at_point(self.win.cursor_x, self.win.cursor_y) {
-                                if idx != self.win.wm.active_tab().active {
-                                    panes::focus_pane_idx(self, idx);
-                                    self.request_redraw();
-                                }
+                        } else if let Some(idx) = self.pane_at_point(self.win.cursor_x, self.win.cursor_y) {
+                            if idx != self.win.wm.active_tab().active {
+                                panes::focus_pane_idx(self, idx);
+                                self.request_redraw();
                             }
                             let (mouse_mode, mouse_enc) = {
                                 let t = &self.win.wm.active_pane().terminal;
@@ -1056,7 +1259,7 @@ impl App {
                         }
                     }
                     (ElementState::Released, MouseButton::Middle) => {
-                        if !self.win.modifiers.shift_key() && self.win.mouse_tracker.pressed() == Some(MouseBtn::Middle) {
+                        if self.win.mouse_tracker.pressed() == Some(MouseBtn::Middle) {
                             let (mouse_mode, mouse_enc) = {
                                 let t = &self.win.wm.active_pane().terminal;
                                 (t.mouse_mode, t.mouse_encoding)
@@ -1074,6 +1277,8 @@ impl App {
                                 ) {
                                     self.win.wm.active_pane_mut().write(&seq);
                                 }
+                            } else {
+                                self.win.mouse_tracker.reset();
                             }
                         }
                     }
@@ -1101,16 +1306,10 @@ impl App {
                 } else {
                     crate::input::reset_focus_state();
                     self.win.mouse_tracker.reset();
-                    self.win.mouse_pressed = false;
-                    let had_ime = !self.win.ime_preedit.is_empty() || self.win.ime_preedit_cursor.is_some();
+                    self.clear_all_drags();
                     overlays::clear_ime(self);
-                    if had_ime {
-                        self.request_redraw();
-                    }
                 }
-                if self.win.selection.active {
-                    self.request_redraw();
-                }
+                self.request_redraw();
                 let pane = self.win.wm.active_pane_mut();
                 if pane.terminal.focus_reporting {
                     let seq = if focused { b"\x1b[I" } else { b"\x1b[O" };
@@ -1119,17 +1318,18 @@ impl App {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state == ElementState::Pressed || event.repeat {
-                    // Cmd+Q — quit (strictly !shift && !ctrl && !alt) with multi-window running-process check
+                    // Quit: Cmd+Q on macOS, Ctrl+Shift+Q on Linux/Windows
                     let m = self.win.modifiers;
-                    if m.super_key() && !m.shift_key() && !m.control_key() && !m.alt_key() {
-                        if let winit::keyboard::Key::Character(ref s) = event.logical_key {
-                            if s.eq_ignore_ascii_case("q") {
-                                if !event.repeat && !self.win.confirm.visible() {
-                                    window_ops::request_quit(self, event_loop);
-                                }
-                                return;
-                            }
+                    let quit_mods = if cfg!(target_os = "macos") {
+                        m.super_key() && !m.shift_key() && !m.control_key() && !m.alt_key()
+                    } else {
+                        m.control_key() && m.shift_key() && !m.super_key() && !m.alt_key()
+                    };
+                    if quit_mods && overlays::shortcut_key_char(&event).as_deref() == Some("q") {
+                        if !event.repeat && !self.win.confirm.visible() {
+                            window_ops::request_quit(self, event_loop);
                         }
+                        return;
                     }
                     shortcuts::handle_key(self, &event, event_loop);
                 } else {
@@ -1138,6 +1338,25 @@ impl App {
             }
             _ => {}
         }
+    }
+}
+
+/// Pure cursor icon selection over the terminal content area.
+pub(crate) fn cursor_icon_for_terminal(
+    border: Option<crate::window::tab::SplitDir>,
+    block_interactive: bool,
+    cmd_held: bool,
+    shift_held: bool,
+    url_hovered: bool,
+    mouse_mode_hovered: bool,
+) -> CursorIcon {
+    match border {
+        Some(crate::window::tab::SplitDir::Horizontal) => CursorIcon::ColResize,
+        Some(crate::window::tab::SplitDir::Vertical) => CursorIcon::RowResize,
+        None if block_interactive => CursorIcon::Pointer,
+        None if cmd_held && url_hovered => CursorIcon::Pointer,
+        None if mouse_mode_hovered && !shift_held => CursorIcon::Default,
+        None => CursorIcon::Text,
     }
 }
 
@@ -1167,4 +1386,30 @@ fn days_to_ymd(mut days: u64) -> (u64, u64, u64) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
     (y, m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_hygiene_handles_mouse_mode_shift_bypass_and_cmd_url_hover() {
+        // Normal shell: Text cursor
+        assert_eq!(cursor_icon_for_terminal(None, false, false, false, false, false), CursorIcon::Text);
+        // Mouse-reporting TUI (tmux/vim/htop): Default cursor, switching to Text when Shift is held
+        assert_eq!(cursor_icon_for_terminal(None, false, false, false, false, true), CursorIcon::Default);
+        assert_eq!(cursor_icon_for_terminal(None, false, false, true, false, true), CursorIcon::Text);
+        // Cmd+Hover over plain-text or OSC-8 URL shows Pointer (even in mouse-mode TUI)
+        assert_eq!(cursor_icon_for_terminal(None, false, true, false, true, false), CursorIcon::Pointer);
+        assert_eq!(cursor_icon_for_terminal(None, false, true, false, true, true), CursorIcon::Pointer);
+        // Split dividers override everything
+        assert_eq!(
+            cursor_icon_for_terminal(Some(crate::window::tab::SplitDir::Horizontal), false, true, false, true, false),
+            CursorIcon::ColResize
+        );
+        assert_eq!(
+            cursor_icon_for_terminal(Some(crate::window::tab::SplitDir::Vertical), false, false, false, false, false),
+            CursorIcon::RowResize
+        );
+    }
 }

@@ -42,6 +42,11 @@ pub struct MouseUi {
 }
 
 impl MouseUi {
+    /// Clear remembered click anchor (called on tab/pane switch and selection clear).
+    pub fn clear_last_click(&mut self) {
+        self.last_click = None;
+    }
+
     /// Chrome state for the renderer this frame.
     pub fn chrome(&self, now: Instant) -> ChromeUi {
         ChromeUi {
@@ -50,6 +55,36 @@ impl MouseUi {
             scrollbar: self.scrollbar.bar(now),
             mcp_clients: 0, // set by lifecycle::redraw from the MCP server
         }
+    }
+}
+
+/// Clear active selection, reset selection mode to Char, and forget any stale
+/// click anchor so subsequent Shift+Drag / Shift+Click never jumps across panes/tabs.
+pub fn clear_selection(app: &mut App) {
+    app.win.selection.clear();
+    app.win.selection.mode = SelMode::Char;
+    app.win.mui.clear_last_click();
+}
+
+/// Whether a Shift+press should extend an existing selection / last click,
+/// vs starting a fresh selection / multi-click.
+///
+/// Inside mouse-reporting apps (`tmux`/`vim`/`htop`), holding Shift is the
+/// mouse-reporting bypass: when there is no active selection, it starts a
+/// fresh selection instead of extending from a stale `last_click`.
+pub(crate) fn should_extend_selection(
+    shift: bool,
+    selection_active: bool,
+    has_last_click: bool,
+    mouse_reporting: bool,
+) -> bool {
+    if !shift {
+        return false;
+    }
+    if mouse_reporting {
+        selection_active
+    } else {
+        selection_active || has_last_click
     }
 }
 
@@ -126,33 +161,53 @@ pub fn pixel_to_abs(app: &App, px: usize, py: usize) -> (usize, usize) {
     (abs, col.min(t.cols.saturating_sub(1)))
 }
 
-/// URL under the mouse cursor in the active pane's *visible* rows.
-pub fn url_at_cursor(app: &App) -> Option<String> {
-    let (row, col) = app.pixel_to_cell(app.win.cursor_x, app.win.cursor_y);
-    let t = &app.win.wm.active_pane().terminal;
+/// URL (OSC 8 hyperlink or plain-text http/https URL) at visible `(row, col)`
+/// of `terminal` (fold- and scroll-aware).
+pub fn url_at_terminal_cell(
+    t: &crate::terminal::Terminal,
+    row: usize,
+    col: usize,
+) -> Option<String> {
+    let scheme_ok = |uri: &str| {
+        ["http://", "https://", "mailto:", "file://", "ftp://"]
+            .iter()
+            .any(|p| uri.as_bytes().len() >= p.len() && uri.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes()))
+    };
     let folded = crate::blocks_ui::view::folded_view(t);
+    if folded.is_none() {
+        if let Some(uri) = t.hyperlink_at(row, col) {
+            if scheme_ok(uri) {
+                return Some(uri.to_string());
+            }
+        }
+    }
     let rows = match &folded {
         Some(fv) => fv.cell_rows(t),
         None => t.visible_rows(),
     };
     let cells = rows.get(row)?;
-    // OSC 8 hyperlink under the pointer wins over text-based URL detection.
-    if let Some(mut cell) = cells.get(col) {
-        if cell.c == '\0' && col > 0 {
-            cell = &cells[col - 1];
-        }
-        if let Some(uri) = t.hyperlink_uri(cell.link()) {
-            let scheme_ok = ["http://", "https://", "mailto:", "file://", "ftp://"]
-                .iter()
-                .any(|p| uri.as_bytes().len() >= p.len() && uri.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes()));
-            if scheme_ok {
-                return Some(uri.to_string());
+    // OSC 8 hyperlink under the pointer wins over text-based URL detection (folded path).
+    if folded.is_some() {
+        if let Some(mut cell) = cells.get(col) {
+            if cell.c == '\0' && col > 0 {
+                cell = &cells[col - 1];
+            }
+            if let Some(uri) = t.hyperlink_uri(t.cell_link(cell)) {
+                if scheme_ok(uri) {
+                    return Some(uri.to_string());
+                }
             }
         }
     }
     // '\0' (wide-glyph continuation) is kept: URL detection treats it as part of the URL.
     let line: String = cells.iter().map(|c| c.c).collect();
     crate::tools::url_detect::url_at_col(&line, col)
+}
+
+/// URL under the mouse cursor in the active pane's *visible* rows.
+pub fn url_at_cursor(app: &App) -> Option<String> {
+    let (row, col) = app.pixel_to_cell(app.win.cursor_x, app.win.cursor_y);
+    url_at_terminal_cell(&app.win.wm.active_pane().terminal, row, col)
 }
 
 // ── Clipboard / selection actions ───────────────────────────────────────
@@ -236,7 +291,7 @@ pub fn select_all(app: &mut App) {
 /// Erase scrollback and screen (Cmd+Alt+K / menu). The shell is asked to
 /// redraw its prompt with Ctrl+L unless a full-screen app owns the terminal.
 pub fn clear_buffer(app: &mut App) {
-    app.win.selection.clear();
+    clear_selection(app);
     let pane = app.win.wm.active_pane_mut();
     let shell_prompt = !pane.terminal.is_alt_screen() && pane.terminal.mouse_mode == MouseMode::None;
     pane.terminal.clear_buffer();
@@ -263,6 +318,29 @@ pub fn handle_wheel(app: &mut App, delta: MouseScrollDelta) {
     if app.win.mui.menu.visible || app.win.tab_menu.visible {
         return;
     }
+
+    // Wheel over the tab bar scrolls overflowing tabs instead of the terminal.
+    if app.win.cursor_y < app.tab_bar_height() {
+        let steps = match delta {
+            MouseScrollDelta::LineDelta(x, y) => {
+                let v = if x.abs() > y.abs() { -x } else { -y };
+                if v == 0.0 { 0 } else if v > 0.0 { v.ceil() as i32 } else { v.floor() as i32 }
+            }
+            MouseScrollDelta::PixelDelta(pos) => {
+                let v = if pos.x.abs() > pos.y.abs() { -pos.x } else { -pos.y };
+                let step_px = (app.win.renderer.cell_width().max(1) * 4) as f64;
+                pixel_lines(&mut app.win.mui.scroll_accum, v, step_px)
+            }
+        };
+        tabs::scroll_by(app, steps);
+        return;
+    }
+
+    // Reject wheel outside the terminal content area (e.g. over Browser chrome, HUD, or docks).
+    let Some(target_idx) = app.pane_at_point(app.win.cursor_x, app.win.cursor_y) else {
+        return;
+    };
+
     let lines = match delta {
         MouseScrollDelta::LineDelta(_, y) => {
             app.win.mui.scroll_accum = 0.0;
@@ -280,9 +358,6 @@ pub fn handle_wheel(app: &mut App, delta: MouseScrollDelta) {
     let n = lines.unsigned_abs() as usize;
 
     // Route wheel to the pane under the cursor WITHOUT stealing keyboard focus.
-    let target_idx = app
-        .pane_at_point(app.win.cursor_x, app.win.cursor_y)
-        .unwrap_or_else(|| app.win.wm.active_tab().active);
     let area = app.content_area();
     let pane_rect = app
         .win
@@ -445,9 +520,11 @@ pub fn begin_selection(app: &mut App) {
     let (row, col) = pixel_to_abs(app, x, y);
     let shift = app.win.modifiers.shift_key();
     let alt = app.win.modifiers.alt_key();
+    let mouse_reporting = app.win.wm.active_pane().terminal.mouse_mode != MouseMode::None;
 
-    // Shift+click extends the existing selection (or the last click point).
-    if shift && (app.win.selection.active || app.win.mui.last_click.is_some()) {
+    // Shift+click extends the existing selection (or the last click point when not
+    // bypassing terminal mouse reporting).
+    if should_extend_selection(shift, app.win.selection.active, app.win.mui.last_click.is_some(), mouse_reporting) {
         app.win.selection.extend_from_click(row, col);
         app.request_redraw();
         return;
@@ -554,10 +631,11 @@ pub fn open_context_menu(app: &mut App) {
     if y < app.tab_bar_height() {
         return;
     }
-    if let Some(idx) = app.pane_at_point(x, y) {
-        if idx != app.win.wm.active_tab().active {
-            panes::focus_pane_idx(app, idx);
-        }
+    let Some(idx) = app.pane_at_point(x, y) else {
+        return;
+    };
+    if idx != app.win.wm.active_tab().active {
+        panes::focus_pane_idx(app, idx);
     }
     let link = url_at_cursor(app);
     let items = context_menu::build_items_with_keymap(
@@ -579,6 +657,15 @@ pub fn dismiss_menu(app: &mut App) -> bool {
     } else {
         false
     }
+}
+
+/// Left press while the pane context menu is open (called before docks).
+pub fn handle_menu_press(app: &mut App) -> bool {
+    if !app.win.mui.menu.visible {
+        return false;
+    }
+    menu_press(app);
+    true
 }
 
 fn menu_press(app: &mut App) {
@@ -645,8 +732,10 @@ pub fn run_menu_cmd(app: &mut App, cmd: MenuCmd) {
 
 /// Key handling while the context menu is open (always consumes the key).
 pub fn handle_menu_key(app: &mut App, event: &KeyEvent) -> bool {
+    let shift = app.win.modifiers.shift_key();
     match &event.logical_key {
         Key::Named(NamedKey::Escape) => app.win.mui.menu.close(),
+        Key::Named(NamedKey::Tab) if shift => app.win.mui.menu.move_sel(-1),
         Key::Named(NamedKey::ArrowDown) | Key::Named(NamedKey::Tab) => app.win.mui.menu.move_sel(1),
         Key::Named(NamedKey::ArrowUp) => app.win.mui.menu.move_sel(-1),
         Key::Named(NamedKey::Home) => app.win.mui.menu.select_edge(false),
@@ -687,18 +776,19 @@ pub fn on_cursor_moved(app: &mut App) -> bool {
     false
 }
 
-/// Left press hook (after the browser hook). Returns true when consumed.
+/// Left press hook (after docks). Returns true when consumed.
 pub fn on_left_press(app: &mut App) -> bool {
-    if app.win.mui.menu.visible {
-        menu_press(app);
+    if handle_menu_press(app) {
         return true;
     }
     // Change Review chip on a pane.
     if !app.review.ui.visible && crate::review::on_click(app, app.win.cursor_x, app.win.cursor_y) {
         return true;
     }
-    // A click anywhere else commits an in-progress tab rename.
-    tabs::press_outside_editor(app);
+    // Inside-editor click positions caret and is consumed; outside commits.
+    if tabs::press_outside_editor(app) {
+        return true;
+    }
     if app.win.cursor_y >= app.tab_bar_height() && scrollbar_press(app) {
         return true;
     }
@@ -794,6 +884,25 @@ mod tests {
         assert_eq!(pixel_lines(&mut acc, -15.0, 20.0), 0);
         assert!((acc + 15.0).abs() < 1e-9);
         assert_eq!(pixel_lines(&mut acc, -10.0, 20.0), -1);
+    }
+
+    #[test]
+    fn shift_drag_inside_mouse_reporting_app_starts_fresh_selection() {
+        // Inside tmux/vim/htop (mouse_reporting = true):
+        // With no active selection, even if a stale last_click exists, Shift is a
+        // mouse-reporting bypass -> MUST NOT extend from stale last_click!
+        assert!(!should_extend_selection(true, false, true, true));
+        assert!(!should_extend_selection(true, false, false, true));
+        // If a selection IS currently active, Shift+Click extends it.
+        assert!(should_extend_selection(true, true, true, true));
+        assert!(should_extend_selection(true, true, false, true));
+
+        // Normal shell (mouse_reporting = false):
+        // Shift+Click extends from either an active selection or recent last_click.
+        assert!(should_extend_selection(true, false, true, false));
+        assert!(should_extend_selection(true, true, false, false));
+        assert!(!should_extend_selection(true, false, false, false));
+        assert!(!should_extend_selection(false, true, true, false));
     }
 
     #[test]

@@ -453,10 +453,11 @@ impl MouseTracker {
                 encode_mouse_event(action, self.pressed, row, col, mods, mode, encoding)
             }
             MouseAction::Release(btn) => {
-                if self.pressed == Some(btn) {
-                    self.pressed = None;
-                    self.last_cell = None;
+                if self.pressed != Some(btn) {
+                    return None;
                 }
+                self.pressed = None;
+                self.last_cell = None;
                 encode_mouse_event(action, self.pressed, row, col, mods, mode, encoding)
             }
             MouseAction::Move => {
@@ -1387,5 +1388,25 @@ mod tests {
         reset_focus_state();
         assert_eq!(current_alt_side(), AltSide::Unknown);
         assert!(!take_forwarded(PhysicalKey::Code(KeyCode::KeyA)));
+    }
+
+    #[test]
+    fn mouse_tracker_suppresses_phantom_release_and_handles_shift_release() {
+        let mut tr = MouseTracker::new();
+        let none = Mods::default();
+        let shift = Mods { shift: true, ..none };
+        // Releasing without a prior tracked press emits nothing (no phantom Release).
+        assert_eq!(
+            tr.encode(MouseAction::Release(MouseBtn::Left), 1, 2, none, MouseMode::ButtonTrack, MouseEncoding::Sgr),
+            None
+        );
+        // Press without Shift, then release WITH Shift held: still clears tracker and emits release.
+        assert!(tr.encode(MouseAction::Press(MouseBtn::Left), 1, 2, none, MouseMode::ButtonTrack, MouseEncoding::Sgr).is_some());
+        assert_eq!(tr.pressed(), Some(MouseBtn::Left));
+        assert_eq!(
+            tr.encode(MouseAction::Release(MouseBtn::Left), 1, 2, shift, MouseMode::ButtonTrack, MouseEncoding::Sgr),
+            Some(b"\x1b[<4;3;2m".to_vec())
+        );
+        assert_eq!(tr.pressed(), None);
     }
 }
