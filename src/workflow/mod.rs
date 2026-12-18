@@ -32,7 +32,9 @@ mod start;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::agents::{metrics, AgentEvent, AgentKind, AgentState, AgentRegistry};
@@ -57,6 +59,10 @@ pub struct BestRun {
     pub sm: BestOfN,
     /// Parsed diff of each candidate against the base.
     pub parsed: Vec<Option<ParsedDiff>>,
+    /// Per-candidate cancellation flag for running test subprocesses.
+    pub test_cancels: Vec<Arc<AtomicBool>>,
+    /// Per-candidate flag that stays `true` while a test subprocess thread is live.
+    pub test_running: Vec<Arc<AtomicBool>>,
     /// A merge / discard is in progress ("Merging").
     pub busy: Option<String>,
     /// Last result, shown under the candidates.
@@ -72,6 +78,8 @@ pub struct ReviewRun {
 pub struct FixRun {
     pub sm: FixTests,
     pub dir: PathBuf,
+    /// Cancellation flag for the currently running test subprocess.
+    pub cancel: Arc<AtomicBool>,
 }
 
 pub enum Run {
@@ -205,6 +213,8 @@ pub struct Workflows {
     /// Compare view to open once no modal is in the way.
     pub(crate) open_compare: Option<u64>,
     last_gone_check: Option<Instant>,
+    last_starting_paint: Option<Instant>,
+    last_countdown_paint: Option<Instant>,
     /// Problems in workflows.toml already shown to the user.
     pub(crate) warned: Vec<String>,
 }
@@ -217,8 +227,12 @@ impl Default for Workflows {
 
 /// How often runs check whether their panes still exist.
 const GONE_CHECK: Duration = Duration::from_millis(1000);
-/// Waiting for Change Review to produce a turn's trees.
-const RANGE_WAIT: Duration = Duration::from_secs(20);
+/// Waiting for Change Review to produce a turn's trees (aligned with snapshot timeout).
+const RANGE_WAIT: Duration = crate::review::git::SNAPSHOT_TIMEOUT;
+/// Redraw throttle while worktrees are starting (progress spinner).
+const STARTING_REDRAW: Duration = Duration::from_millis(120);
+/// Redraw throttle while a task-queue countdown is ticking.
+const COUNTDOWN_REDRAW: Duration = Duration::from_millis(200);
 
 impl Workflows {
     pub fn new() -> Workflows {
@@ -237,6 +251,8 @@ impl Workflows {
             rx,
             open_compare: None,
             last_gone_check: None,
+            last_starting_paint: None,
+            last_countdown_paint: None,
             warned: Vec::new(),
         }
     }
@@ -279,6 +295,99 @@ impl Workflows {
     /// Is `uid` driven by a run (so its queue must not interfere)?
     fn managed(&self, uid: usize) -> bool {
         self.runs.iter().any(|r| !r.is_finished() && r.panes().contains(&uid))
+    }
+
+    /// Active (unfinished) run IDs that currently own `uid`.
+    pub(crate) fn active_run_ids_for(&self, uid: usize) -> Vec<u64> {
+        self.runs.iter().filter(|r| !r.is_finished() && r.panes().contains(&uid)).map(|r| r.id()).collect()
+    }
+
+    /// Whether a queued `PendingSend` still belongs to a live workflow (or queue).
+    pub(crate) fn is_pending_live(&self, p: &PendingSend) -> bool {
+        match p.tag {
+            SendTag::Queue => true,
+            SendTag::Candidate { run } | SendTag::Writer { run } | SendTag::Reviewer { run } | SendTag::Fixer { run } => {
+                self.runs.iter().any(|r| r.id() == run && !r.is_finished())
+            }
+        }
+    }
+
+    /// Drop finished runs whose panes are all closed (and ready Best-of-N runs
+    /// whose candidates were all removed and are not open in the compare view).
+    pub(crate) fn prune_runs(&mut self, pane_exists: impl Fn(usize) -> bool) {
+        let compare_id = self.ui.compare.as_ref().map(|c| c.run).or(self.open_compare);
+        self.runs.retain(|r| {
+            if Some(r.id()) == compare_id {
+                return true;
+            }
+            if r.is_finished() {
+                return r.panes().iter().any(|u| pane_exists(*u));
+            }
+            if let Run::Best(b) = r {
+                if b.sm.phase == bestof::Phase::Ready && b.sm.cands.iter().all(|c| c.removed) {
+                    return false;
+                }
+            }
+            true
+        });
+    }
+
+    /// Pure core of [`flush_pending`], parameterized so cancellation retention
+    /// can be unit-tested without an `App`.
+    #[cfg(test)]
+    pub(crate) fn flush_pending_with<FExists, FReady, FSend, FFail>(
+        &mut self,
+        now: Instant,
+        mut pane_exists: FExists,
+        mut readiness: FReady,
+        mut on_send: FSend,
+        mut on_fail: FFail,
+    ) -> bool
+    where
+        FExists: FnMut(usize) -> bool,
+        FReady: FnMut(&PendingSend, Instant) -> Ready,
+        FSend: FnMut(&mut Self, &PendingSend),
+        FFail: FnMut(&mut Self, &PendingSend),
+    {
+        if self.pending.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        let mut keep = Vec::new();
+        let mut dead_uids: HashSet<usize> = HashSet::new();
+        for p in std::mem::take(&mut self.pending) {
+            if dead_uids.contains(&p.uid) || !self.is_pending_live(&p) || !pane_exists(p.uid) {
+                continue; // cancelled, aborted run, or pane gone
+            }
+            match readiness(&p, now) {
+                Ready::Wait => keep.push(p),
+                Ready::GiveUp => {
+                    changed = true;
+                    dead_uids.insert(p.uid);
+                    on_fail(self, &p);
+                    keep.retain(|q| !dead_uids.contains(&q.uid) && self.is_pending_live(q));
+                }
+                Ready::Send => {
+                    on_send(self, &p);
+                    changed = true;
+                }
+            }
+        }
+        let newly_added = std::mem::take(&mut self.pending);
+        keep.extend(newly_added);
+        keep.retain(|q| !dead_uids.contains(&q.uid) && self.is_pending_live(q));
+        self.pending = keep;
+        changed
+    }
+
+    /// Returns `true` when enough time has elapsed since `last` for a throttled redraw.
+    fn throttle_due(last: &mut Option<Instant>, now: Instant, interval: Duration) -> (bool, Instant) {
+        let due = last.is_none_or(|t| now.saturating_duration_since(t) >= interval);
+        if due {
+            *last = Some(now);
+        }
+        let next = last.unwrap_or(now) + interval;
+        (due, next)
     }
 
     // ── dock card ──
@@ -418,7 +527,7 @@ pub fn on_agent_event(app: &mut App, ev: &AgentEvent) {
     match ev {
         AgentEvent::TurnStarted { pane_uid, .. } => {
             app.workflows.armed.remove(pane_uid);
-            let ids: Vec<u64> = app.workflows.runs.iter().filter(|r| r.panes().contains(pane_uid)).map(|r| r.id()).collect();
+            let ids = app.workflows.active_run_ids_for(*pane_uid);
             for id in ids {
                 if let Some(Run::Best(b)) = app.workflows.run_mut(id) {
                     b.sm.on_event(bestof::Ev::TurnStarted(*pane_uid, now));
@@ -428,7 +537,7 @@ pub fn on_agent_event(app: &mut App, ev: &AgentEvent) {
         AgentEvent::TurnFinished { pane_uid, kind, .. } => {
             let uid = *pane_uid;
             let mut managed = false;
-            let ids: Vec<u64> = app.workflows.runs.iter().filter(|r| r.panes().contains(&uid)).map(|r| r.id()).collect();
+            let ids = app.workflows.active_run_ids_for(uid);
             for id in ids {
                 managed = true;
                 let is_best = matches!(app.workflows.run_mut(id), Some(Run::Best(_)));
@@ -483,9 +592,10 @@ fn gone(app: &mut App, uid: usize, now: Instant) {
     app.workflows.armed.remove(&uid);
     if app.workflows.countdown.as_ref().is_some_and(|c| c.uid == uid) {
         app.workflows.countdown = None;
+        app.workflows.last_countdown_paint = None;
     }
     app.workflows.pending.retain(|p| p.uid != uid);
-    let ids: Vec<u64> = app.workflows.runs.iter().filter(|r| r.panes().contains(&uid)).map(|r| r.id()).collect();
+    let ids = app.workflows.active_run_ids_for(uid);
     for id in ids {
         match app.workflows.run_mut(id) {
             Some(Run::Best(b)) => {
@@ -494,10 +604,16 @@ fn gone(app: &mut App, uid: usize, now: Instant) {
             }
             Some(Run::Review(r)) => {
                 let cmds = r.sm.on_event(review_loop::Ev::PaneGone(uid));
+                if r.sm.is_done() {
+                    r.waiting_range = None;
+                }
                 start::run_review_cmds(app, id, cmds);
             }
             Some(Run::Fix(f)) => {
                 let cmds = f.sm.on_event(fixtests::Ev::AgentGone);
+                if f.sm.is_done() {
+                    f.cancel.store(true, Ordering::Relaxed);
+                }
                 start::run_fix_cmds(app, id, cmds);
             }
             None => {}
@@ -531,9 +647,14 @@ pub fn poll(app: &mut App, wake_at: &mut Instant) {
         *wake_at = (*wake_at).min(now + Duration::from_millis(250));
     }
     if !app.workflows.starting.is_empty() {
-        // The progress spinner animates.
-        *wake_at = (*wake_at).min(now + Duration::from_millis(100));
-        changed = true;
+        // The progress spinner animates at a throttled cadence instead of every frame.
+        let (due, next) = Workflows::throttle_due(&mut app.workflows.last_starting_paint, now, STARTING_REDRAW);
+        *wake_at = (*wake_at).min(next);
+        if due {
+            changed = true;
+        }
+    } else {
+        app.workflows.last_starting_paint = None;
     }
     if app.workflows.runs.iter().any(|r| matches!(r, Run::Review(rr) if rr.waiting_range.is_some())) {
         *wake_at = (*wake_at).min(now + Duration::from_millis(250));
@@ -549,9 +670,10 @@ fn flush_pending(app: &mut App, now: Instant, changed: &mut bool) {
         return;
     }
     let mut keep = Vec::new();
+    let mut dead_uids: HashSet<usize> = HashSet::new();
     for p in std::mem::take(&mut app.workflows.pending) {
-        if !app.pane_exists(p.uid) {
-            continue; // the pane is gone
+        if dead_uids.contains(&p.uid) || !app.workflows.is_pending_live(&p) || !app.pane_exists(p.uid) {
+            continue; // cancelled, aborted run, or pane gone
         }
         let (state, age) = match app.agents.session(p.uid) {
             Some(s) => (Some(s.state), now.saturating_duration_since(s.state_since)),
@@ -562,7 +684,12 @@ fn flush_pending(app: &mut App, now: Instant, changed: &mut bool) {
             Ready::GiveUp => {
                 app.win.blocks_ui.show_toast("A workflow prompt could not be delivered: the agent never became ready");
                 *changed = true;
+                dead_uids.insert(p.uid);
                 on_delivery_failed(app, &p);
+                // Cancellations triggered by `on_delivery_failed` -> `gone()` ran while
+                // `app.workflows.pending` was taken out; re-filter `keep` immediately.
+                let wf = &app.workflows;
+                keep.retain(|q| !dead_uids.contains(&q.uid) && wf.is_pending_live(q));
             }
             Ready::Send => {
                 crate::agents::console::send_text(app, &[p.uid], &p.text);
@@ -571,7 +698,10 @@ fn flush_pending(app: &mut App, now: Instant, changed: &mut bool) {
             }
         }
     }
-    keep.extend(std::mem::take(&mut app.workflows.pending));
+    let newly_added = std::mem::take(&mut app.workflows.pending);
+    keep.extend(newly_added);
+    let wf = &app.workflows;
+    keep.retain(|q| !dead_uids.contains(&q.uid) && wf.is_pending_live(q));
     app.workflows.pending = keep;
 }
 
@@ -615,18 +745,27 @@ fn poll_queues(app: &mut App, now: Instant, wake_at: &mut Instant) -> bool {
     let agents = &app.agents;
     app.workflows.armed.retain(|uid| queues.get(uid).is_some_and(|q| !q.is_empty() && !q.paused) && agents.session(*uid).is_some_and(|s| s.state.is_live()));
     // Drop queues of panes that no longer exist (never the persisted-but-unattached ones: those wait for their pane).
-    // A running countdown ticks once a second.
+    // A running countdown ticks at a throttled cadence.
+    let editing_uid = app.workflows.ui.queue.as_ref().map(|ed| ed.uid);
     if let Some(c) = app.workflows.countdown.clone() {
+        if editing_uid == Some(c.uid) {
+            // Pause the countdown while the user is editing this pane's queue.
+            app.workflows.countdown = None;
+            app.workflows.last_countdown_paint = None;
+            return true;
+        }
         let state = app.agents.session(c.uid).map(|s| s.state);
         let still = app.workflows.queues.get(&c.uid).is_some_and(|q| !q.is_empty() && !q.paused);
         if state != Some(AgentState::Idle) || !still {
             // The user got there first (typed, approval prompt, closed): stand down.
             app.workflows.countdown = None;
+            app.workflows.last_countdown_paint = None;
             app.workflows.armed.remove(&c.uid);
             return true;
         }
         if c.due(now) {
             app.workflows.countdown = None;
+            app.workflows.last_countdown_paint = None;
             let task = app.workflows.queues.get_mut(&c.uid).and_then(|q| q.pop_front());
             app.workflows.drop_empty_queue(c.uid);
             if let Some(task) = task {
@@ -636,23 +775,29 @@ fn poll_queues(app: &mut App, now: Instant, wake_at: &mut Instant) -> bool {
             }
             return true;
         }
-        *wake_at = (*wake_at).min(now + Duration::from_millis(200));
-        changed = true; // repaint the countdown
+        let (due, next) = Workflows::throttle_due(&mut app.workflows.last_countdown_paint, now, COUNTDOWN_REDRAW);
+        *wake_at = (*wake_at).min(next.min(c.fires_at));
+        if due {
+            changed = true; // repaint the countdown at throttled cadence
+        }
     } else {
+        app.workflows.last_countdown_paint = None;
         let candidate = app
             .workflows
             .armed
             .iter()
             .copied()
             .find(|uid| {
-                app.workflows.queues.get(uid).is_some_and(|q| !q.is_empty() && !q.paused)
+                editing_uid != Some(*uid)
+                    && app.workflows.queues.get(uid).is_some_and(|q| !q.is_empty() && !q.paused)
                     && !app.workflows.pending.iter().any(|p| p.uid == *uid)
                     && app.agents.session(*uid).is_some_and(|s| s.state == AgentState::Idle && now.saturating_duration_since(s.state_since) >= Duration::from_millis(400))
             });
         if let Some(uid) = candidate {
             let task = app.workflows.queues[&uid].tasks[0].clone();
             app.workflows.countdown = Some(Countdown::start(uid, &task, now));
-            *wake_at = (*wake_at).min(now + Duration::from_millis(200));
+            app.workflows.last_countdown_paint = Some(now);
+            *wake_at = (*wake_at).min(now + COUNTDOWN_REDRAW);
             changed = true;
         } else if !app.workflows.armed.is_empty() {
             *wake_at = (*wake_at).min(now + Duration::from_millis(300));
@@ -683,11 +828,22 @@ fn poll_ranges(app: &mut App, now: Instant) {
                 let _ = tx.send(JobMsg::ReviewDiff { run: id, result });
                 crate::wake::wake();
             });
-        } else if now.saturating_duration_since(since) > RANGE_WAIT {
+        } else if let Some(err) = app.review.last_turn_error(writer).map(str::to_string) {
             if let Some(Run::Review(r)) = app.workflows.run_mut(id) {
                 r.waiting_range = None;
-                let cmds = r.sm.on_event(review_loop::Ev::Fail("could not read the turn's changes (is the directory a git repository?)".into()));
+                let cmds = r.sm.on_event(review_loop::Ev::Fail(format!("could not read the turn's changes: {err}")));
                 start::run_review_cmds(app, id, cmds);
+            }
+        } else {
+            let elapsed = now.saturating_duration_since(since);
+            // Allow full SNAPSHOT_TIMEOUT, extending up to 2x while review worker is still active.
+            let timed_out = elapsed > RANGE_WAIT && (!app.review.busy() || elapsed > RANGE_WAIT * 2);
+            if timed_out {
+                if let Some(Run::Review(r)) = app.workflows.run_mut(id) {
+                    r.waiting_range = None;
+                    let cmds = r.sm.on_event(review_loop::Ev::Fail("could not read the turn's changes (is the directory a git repository?)".into()));
+                    start::run_review_cmds(app, id, cmds);
+                }
             }
         }
     }
@@ -710,6 +866,8 @@ fn check_gone(app: &mut App, now: Instant) {
     for uid in missing {
         gone(app, uid, now);
     }
+    let alive: HashSet<usize> = app.all_pane_ids().into_iter().collect();
+    app.workflows.prune_runs(|uid| alive.contains(&uid));
     // Queues of closed panes go away; queues loaded from a session wait for a pane with that id.
 }
 
@@ -718,6 +876,7 @@ fn check_gone(app: &mut App, now: Instant) {
 /// Esc during the countdown: send nothing and pause the queue.
 pub fn cancel_countdown(app: &mut App) -> bool {
     let Some(c) = app.workflows.countdown.take() else { return false };
+    app.workflows.last_countdown_paint = None;
     if let Some(q) = app.workflows.queues.get_mut(&c.uid) {
         q.paused = true;
     }
@@ -735,6 +894,10 @@ pub fn open_queue(app: &mut App, uid: usize) {
     };
     let title = format!("{} \u{b7} {}", s.title, s.place());
     app.workflows.ui.close_all();
+    if app.workflows.countdown.as_ref().is_some_and(|c| c.uid == uid) {
+        app.workflows.countdown = None;
+        app.workflows.last_countdown_paint = None;
+    }
     let mut ed = ui::QueueEditor::new(uid, title);
     if app.workflows.queues.get(&uid).is_none_or(|q| q.is_empty()) {
         ed.begin_add();
@@ -768,7 +931,10 @@ pub fn stop(app: &mut App, uid: Option<usize>) {
         .runs
         .iter()
         .filter(|r| !r.is_finished() && uid.is_none_or(|u| r.panes().contains(&u)))
-        .filter(|r| matches!(r, Run::Review(_) | Run::Fix(_)))
+        .filter(|r| match r {
+            Run::Review(_) | Run::Fix(_) => true,
+            Run::Best(b) => matches!(b.sm.phase, bestof::Phase::Creating | bestof::Phase::Running | bestof::Phase::Collecting),
+        })
         .map(|r| r.id())
         .collect();
     if ids.is_empty() {
@@ -777,16 +943,35 @@ pub fn stop(app: &mut App, uid: Option<usize>) {
     }
     for id in &ids {
         match app.workflows.run_mut(*id) {
+            Some(Run::Best(b)) => {
+                for c in &b.test_cancels {
+                    c.store(true, Ordering::Relaxed);
+                }
+                b.sm.stop();
+                if app.workflows.open_compare == Some(*id) {
+                    app.workflows.open_compare = None;
+                }
+            }
             Some(Run::Review(r)) => {
+                r.waiting_range = None;
                 r.sm.on_event(review_loop::Ev::Stop);
             }
             Some(Run::Fix(f)) => {
+                f.cancel.store(true, Ordering::Relaxed);
                 f.sm.on_event(fixtests::Ev::Stop);
             }
-            _ => {}
+            None => {}
         }
         let panes: Vec<usize> = app.workflows.runs.iter().find(|r| r.id() == *id).map(|r| r.panes()).unwrap_or_default();
-        app.workflows.pending.retain(|p| !panes.contains(&p.uid));
+        let stopped_id = *id;
+        app.workflows.pending.retain(|p| {
+            let same_run = matches!(
+                p.tag,
+                SendTag::Candidate { run } | SendTag::Writer { run } | SendTag::Reviewer { run } | SendTag::Fixer { run }
+                    if run == stopped_id
+            );
+            !same_run && !panes.contains(&p.uid)
+        });
     }
     app.win.blocks_ui.show_toast(format!("Stopped {} workflow{}", ids.len(), if ids.len() == 1 { "" } else { "s" }));
     app.request_redraw();
@@ -891,8 +1076,10 @@ fn apply_queue_act(app: &mut App, uid: usize, act: ui::QueueAct) {
                 app.workflows.armed.insert(uid);
             }
         }
-        A::Replace(i, text) => {
-            wf.queue_mut(uid).set(i, &text);
+        A::Replace(id, text) => {
+            if !wf.queue_mut(uid).set_by_id(id, &text) {
+                app.win.blocks_ui.show_toast("That task was already sent or removed");
+            }
         }
         A::Remove(i) => {
             wf.queue_mut(uid).remove(i);

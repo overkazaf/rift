@@ -32,7 +32,9 @@ pub(crate) use ui::draw_file_diff;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::app::App;
@@ -246,7 +248,7 @@ pub struct RevertPlan {
 
 enum Job {
     Snapshot { req: u64, dir: PathBuf },
-    Diff { req: u64, repo: PathBuf, base: String, target: Option<String> },
+    Diff { req: u64, repo: PathBuf, base: String, target: Option<String>, view_gen: Option<u64> },
     Revert { req: u64, repo: PathBuf, base: String, ops: Vec<RevertOp> },
 }
 
@@ -259,7 +261,7 @@ struct DiffDone {
 enum Msg {
     Snapshot { req: u64, result: Result<(PathBuf, String), String> },
     Diff { req: u64, result: Result<DiffDone, String> },
-    Reverted { req: u64, result: Result<(usize, Option<String>), String> },
+    Reverted { req: u64, result: Result<(usize, String), String> },
 }
 
 struct Worker {
@@ -268,14 +270,14 @@ struct Worker {
 }
 
 impl Worker {
-    fn spawn() -> Worker {
+    fn spawn(current_gen: Arc<AtomicU64>) -> Worker {
         let (tx, jobs) = channel::<Job>();
         let (out, rx) = channel::<Msg>();
         std::thread::Builder::new()
             .name("rift-review".into())
             .spawn(move || {
                 for job in jobs {
-                    let msg = run_job(job);
+                    let msg = run_job(job, &current_gen);
                     if out.send(msg).is_err() {
                         break;
                     }
@@ -287,13 +289,18 @@ impl Worker {
     }
 }
 
-fn run_job(job: Job) -> Msg {
+fn run_job(job: Job, current_gen: &AtomicU64) -> Msg {
     match job {
         Job::Snapshot { req, dir } => {
             let result = git::repo_root(&dir).and_then(|root| git::snapshot_tree(&root).map(|t| (root, t)));
             Msg::Snapshot { req, result }
         }
-        Job::Diff { req, repo, base, target } => {
+        Job::Diff { req, repo, base, target, view_gen } => {
+            if let Some(g) = view_gen {
+                if current_gen.load(Ordering::Acquire) != g {
+                    return Msg::Diff { req, result: Err("superseded".into()) };
+                }
+            }
             let result = (|| {
                 let target_tree = match target {
                     Some(t) => t,
@@ -305,9 +312,11 @@ fn run_job(job: Job) -> Msg {
             Msg::Diff { req, result }
         }
         Job::Revert { req, repo, base, ops } => {
-            // Safety net first: a checkpoint of what is about to be overwritten.
-            let safety = git::snapshot_tree(&repo).ok();
-            let result = git::revert(&repo, &base, &ops).map(|n| (n, safety));
+            // Safety net first: abort if a safety checkpoint cannot be saved so
+            // destructive revert never executes without undo capability.
+            let result = git::snapshot_tree(&repo)
+                .map_err(|e| format!("could not save safety checkpoint before revert (nothing was changed): {e}"))
+                .and_then(|safety| git::revert(&repo, &base, &ops).map(|n| (n, safety)));
             Msg::Reverted { req, result }
         }
     }
@@ -320,7 +329,7 @@ enum Pending {
     Mark { pane: usize },
     Accept { pane: usize },
     View { gen: u64 },
-    Revert { pane: usize },
+    Revert { pane: usize, repo: PathBuf, base: String, label: String },
 }
 
 // ───────────────────────── state ─────────────────────────
@@ -337,6 +346,7 @@ pub struct Review {
     pub chips: HashMap<usize, Chip>,
     pub ui: ReviewUi,
     worker: Option<Worker>,
+    current_gen: Arc<AtomicU64>,
     next_id: u64,
     pending: HashMap<u64, Pending>,
     toast: Option<Toast>,
@@ -351,9 +361,16 @@ impl Review {
         self.next_id
     }
 
+    fn bump_gen(&mut self) -> u64 {
+        self.ui.gen += 1;
+        self.current_gen.store(self.ui.gen, Ordering::Release);
+        self.ui.gen
+    }
+
     fn submit(&mut self, mk: impl FnOnce(u64) -> Job, p: Pending) {
         let req = self.fresh_id();
-        let w = self.worker.get_or_insert_with(Worker::spawn);
+        let gen = Arc::clone(&self.current_gen);
+        let w = self.worker.get_or_insert_with(|| Worker::spawn(gen));
         self.pending.insert(req, p);
         if w.tx.send(mk(req)).is_err() {
             self.pending.remove(&req);
@@ -479,6 +496,12 @@ impl Review {
         Some(TurnRange { repo: start.repo_root.clone(), base: start.tree.clone(), end: t.end_tree.clone()? })
     }
 
+    /// Snapshot error recorded on the pane's newest agent turn, if any.
+    pub fn last_turn_error(&self, pane: usize) -> Option<&str> {
+        let t = self.logs.get(&pane)?.turns.iter().rev().find(|t| t.kind == TurnKind::Agent)?;
+        t.error.as_deref()
+    }
+
     /// (files changed in the newest finished turn, files summed over all turns).
     /// A file edited in several turns counts once per turn.
     pub fn files_changed(&self, pane: usize) -> (Option<usize>, usize) {
@@ -490,7 +513,7 @@ impl Review {
 
     pub fn close(&mut self) {
         self.ui.visible = false;
-        self.ui.gen += 1; // drop any in-flight result
+        self.bump_gen(); // drop any in-flight or queued view diff
     }
 
     fn range_for(&self, pane: usize, pos: usize) -> Result<Range, (String, String)> {
@@ -512,7 +535,14 @@ impl Review {
         let t = log.turns.get(i).ok_or_else(none)?;
         let start = t.start.as_ref().ok_or_else(|| pending(t))?;
         let target = t.end_tree.clone().or_else(|| {
-            log.turns.get(i + 1).and_then(|n| n.start.as_ref()).filter(|c| c.repo_root == start.repo_root).map(|c| c.tree.clone())
+            // Skip safety "Before revert" checkpoints when finding the next real boundary so
+            // reverting inside a manual checkpoint doesn't diff against the pre-revert snapshot.
+            log.turns[i + 1..]
+                .iter()
+                .find(|n| n.label != "Before revert")
+                .and_then(|n| n.start.as_ref())
+                .filter(|c| c.repo_root == start.repo_root)
+                .map(|c| c.tree.clone())
         });
         let label = match (&target, t.kind) {
             (Some(_), _) => format!("changes in {}", t.label.to_lowercase()),
@@ -522,23 +552,28 @@ impl Review {
         Ok(Range { repo: start.repo_root.clone(), base: start.tree.clone(), target, label })
     }
 
-    /// (Re)compute the diff for the selected range on the worker.
-    pub fn load_view(&mut self) {
-        self.ui.gen += 1;
-        let gen = self.ui.gen;
+    fn load_range(&mut self, r: Range) {
+        let gen = self.bump_gen();
         self.ui.file = 0;
         self.ui.scroll = 0;
         self.ui.limit = ROW_LIMIT;
+        self.ui.range = Some(r.clone());
+        self.ui.view = ViewState::Loading;
+        self.submit(|req| Job::Diff { req, repo: r.repo, base: r.base, target: r.target, view_gen: Some(gen) }, Pending::View { gen });
+    }
+
+    /// (Re)compute the diff for the selected range on the worker.
+    pub fn load_view(&mut self) {
         match self.range_for(self.ui.pane, self.ui.sel_pos) {
             Err((m, h)) => {
+                self.bump_gen();
+                self.ui.file = 0;
+                self.ui.scroll = 0;
+                self.ui.limit = ROW_LIMIT;
                 self.ui.range = None;
                 self.ui.view = ViewState::Message(m, h);
             }
-            Ok(r) => {
-                self.ui.range = Some(r.clone());
-                self.ui.view = ViewState::Loading;
-                self.submit(|req| Job::Diff { req, repo: r.repo, base: r.base, target: r.target }, Pending::View { gen });
-            }
+            Ok(r) => self.load_range(r),
         }
     }
 
@@ -594,8 +629,14 @@ impl Review {
 
     pub fn start_revert(&mut self, plan: RevertPlan) {
         let pane = plan.pane;
+        let repo = plan.repo.clone();
+        let base = plan.base.clone();
+        let label = plan.label;
         self.toast(Tone::Neutral, "Reverting\u{2026}");
-        self.submit(|req| Job::Revert { req, repo: plan.repo, base: plan.base, ops: plan.ops }, Pending::Revert { pane });
+        self.submit(
+            |req| Job::Revert { req, repo: plan.repo, base: plan.base, ops: plan.ops },
+            Pending::Revert { pane, repo, base, label },
+        );
     }
 
     /// Accept: advance the checkpoint to "now" and dismiss the chip.
@@ -655,7 +696,7 @@ impl Review {
                         t.start.as_ref().map(|c| c.tree.clone())
                     };
                     if let Some(base) = base {
-                        self.submit(|req| Job::Diff { req, repo: root, base, target: Some(tree) }, Pending::TurnSummary { pane, turn });
+                        self.submit(|req| Job::Diff { req, repo: root, base, target: Some(tree), view_gen: None }, Pending::TurnSummary { pane, turn });
                     }
                     self.refresh_if_open(pane);
                 }
@@ -702,17 +743,18 @@ impl Review {
                 _ => {}
             },
             Msg::Reverted { req, result } => {
-                let Some(Pending::Revert { pane }) = self.pending.remove(&req) else { return };
+                let Some(Pending::Revert { pane, repo, base, label }) = self.pending.remove(&req) else { return };
                 match result {
                     Ok((n, safety)) => {
-                        let mut note = String::new();
-                        if let (Some(tree), Some(repo)) = (safety, self.ui.range.as_ref().map(|r| r.repo.clone())) {
-                            self.add_manual(pane, repo, tree, "Before revert");
-                            note = " (undo: 'Before revert' checkpoint)".into();
-                        }
-                        self.toast(Tone::Success, format!("Reverted {n} path{}{note}", if n == 1 { "" } else { "s" }));
+                        self.add_manual(pane, repo.clone(), safety, "Before revert");
+                        self.toast(
+                            Tone::Success,
+                            format!("Reverted {n} path{} (undo: 'Before revert' checkpoint)", if n == 1 { "" } else { "s" }),
+                        );
                         if self.ui.visible && self.ui.pane == pane {
-                            self.load_view();
+                            // Compare the reverted base against the live working tree so
+                            // finished turns and manual checkpoints don't reload a stale snapshot.
+                            self.load_range(Range { repo, base, target: None, label });
                         }
                     }
                     Err(e) => self.toast(Tone::Danger, format!("Revert failed \u{2014} {e}")),
@@ -1050,7 +1092,7 @@ mod tests {
         assert_eq!(names, vec!["a.txt", "b.txt", "c.txt"]);
         assert!(rv.ui.range.as_ref().unwrap().target.is_some(), "finished turn has a fixed end");
 
-        // Revert one file (a.txt) -> others untouched.
+        // Revert one file (a.txt) -> others untouched, and view immediately reflects live working tree.
         let plan = rv.revert_plan(false).unwrap();
         assert_eq!(plan.ops, vec![RevertOp::Restore("a.txt".into())]);
         rv.start_revert(plan);
@@ -1058,6 +1100,9 @@ mod tests {
         assert_eq!(r.read("a.txt"), "one\ntwo\nthree\n");
         assert!(r.exists("c.txt") && !r.exists("b.txt"));
         assert_eq!(rv.logs[&7].turns.last().unwrap().label, "Before revert");
+        assert!(rv.ui.range.as_ref().unwrap().target.is_none(), "post-revert view diffs against live working tree");
+        let after_single: Vec<String> = rv.ui.ready().unwrap().files.iter().map(|f| f.new_path.clone()).collect();
+        assert_eq!(after_single, vec!["b.txt", "c.txt"], "reverted file disappears from diff");
 
         // Revert all.
         rv.select_pos(1);
@@ -1175,5 +1220,94 @@ mod tests {
         assert_eq!(rv.ui.scroll, first);
         rv.select_file(99);
         assert_eq!(rv.ui.file, 0, "single file: clamped");
+    }
+
+    #[test]
+    fn revert_aborts_without_modifying_files_when_safety_snapshot_fails() {
+        let dir = std::env::temp_dir().join(format!("rift-review-no-snap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("precious.txt"), "keep me").unwrap();
+        // Not a git repo -> snapshot_tree fails; git::revert must NEVER run.
+        let gen = AtomicU64::new(0);
+        let msg = run_job(
+            Job::Revert {
+                req: 1,
+                repo: dir.clone(),
+                base: "deadbeef".into(),
+                ops: vec![RevertOp::Delete("precious.txt".into())],
+            },
+            &gen,
+        );
+        match msg {
+            Msg::Reverted { result: Err(e), .. } => assert!(e.contains("safety checkpoint"), "{e}"),
+            _ => panic!("expected revert abort error"),
+        }
+        assert_eq!(std::fs::read_to_string(dir.join("precious.txt")).unwrap(), "keep me");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revert_retains_repo_after_overlay_closes_and_updates_manual_checkpoint_view() {
+        let r = TempRepo::new("revert-closed");
+        r.write("a.txt", "orig-a\n");
+        r.write("b.txt", "orig-b\n");
+        r.commit_all("init");
+        let mut rv = Review::default();
+
+        rv.mark(12, r.dir.clone());
+        idle(&mut rv);
+        r.write("a.txt", "edited-a\n");
+        r.write("b.txt", "edited-b\n");
+
+        // Open on manual checkpoint, revert a.txt -> a.txt disappears immediately (not diffed against Before revert).
+        rv.open(12);
+        wait(&mut rv, "manual view", |r| matches!(r.ui.view, ViewState::Ready(_)));
+        let plan_a = rv.revert_plan(false).unwrap();
+        rv.start_revert(plan_a);
+        idle(&mut rv);
+        let remaining: Vec<String> = rv.ui.ready().unwrap().files.iter().map(|f| f.new_path.clone()).collect();
+        assert_eq!(remaining, vec!["b.txt"]);
+        // Navigating away and back to Checkpoint 1 still skips the "Before revert" safety checkpoint.
+        rv.select_pos(0);
+        idle(&mut rv);
+        rv.select_pos(1);
+        idle(&mut rv);
+        let remaining2: Vec<String> = rv.ui.ready().unwrap().files.iter().map(|f| f.new_path.clone()).collect();
+        assert_eq!(remaining2, vec!["b.txt"]);
+
+        // Now start a revert of b.txt and immediately close the overlay (clearing ui.range)
+        // before the worker completes: "Before revert" must STILL be recorded with the right repo.
+        let plan_b = rv.revert_plan(false).unwrap();
+        let before_count = rv.logs[&12].turns.len();
+        rv.start_revert(plan_b);
+        rv.close();
+        rv.ui.range = None;
+        idle(&mut rv);
+        assert_eq!(r.read("b.txt"), "orig-b\n");
+        assert_eq!(rv.logs[&12].turns.len(), before_count + 1);
+        let saved = rv.logs[&12].turns.last().unwrap();
+        assert_eq!(saved.label, "Before revert");
+        assert_eq!(saved.start.as_ref().unwrap().repo_root, r.dir);
+    }
+
+    #[test]
+    fn superseded_view_diff_job_is_skipped_immediately() {
+        let gen = AtomicU64::new(5);
+        // Point at a nonexistent path: if git ran, it would fail with a git/dir error instead of "superseded".
+        let msg = run_job(
+            Job::Diff {
+                req: 7,
+                repo: PathBuf::from("/nonexistent-rift-review-superseded"),
+                base: "deadbeef".into(),
+                target: None,
+                view_gen: Some(4),
+            },
+            &gen,
+        );
+        match msg {
+            Msg::Diff { req: 7, result: Err(e) } => assert_eq!(e, "superseded"),
+            _ => panic!("expected superseded error"),
+        }
     }
 }

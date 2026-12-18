@@ -11,12 +11,23 @@ pub const MAX_TASKS: usize = 50;
 /// Characters kept per task (a guard against pasting a whole file).
 pub const MAX_TASK_CHARS: usize = 8000;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct TaskQueue {
     pub tasks: Vec<String>,
     /// Auto-send is off (cancelled countdown or the user paused it).
     pub paused: bool,
+    /// Stable monotonic task IDs parallel to `tasks`, so edits survive `pop_front`.
+    ids: Vec<u64>,
+    next_id: u64,
 }
+
+impl PartialEq for TaskQueue {
+    fn eq(&self, other: &Self) -> bool {
+        self.tasks == other.tasks && self.paused == other.paused
+    }
+}
+
+impl Eq for TaskQueue {}
 
 impl TaskQueue {
     pub fn is_empty(&self) -> bool {
@@ -27,13 +38,26 @@ impl TaskQueue {
         self.tasks.len()
     }
 
+    /// Stable ID of task at index `i`.
+    pub fn id_at(&self, i: usize) -> Option<u64> {
+        self.ids.get(i).copied()
+    }
+
+    /// Current index of the task with stable `id`, if it is still queued.
+    pub fn index_of_id(&self, id: u64) -> Option<usize> {
+        self.ids.iter().position(|&x| x == id)
+    }
+
     /// Add a task (trimmed). Returns false for blank text or a full queue.
     pub fn push(&mut self, text: &str) -> bool {
         let t: String = text.trim().chars().take(MAX_TASK_CHARS).collect();
         if t.is_empty() || self.tasks.len() >= MAX_TASKS {
             return false;
         }
+        self.next_id += 1;
+        let id = self.next_id;
         self.tasks.push(t);
+        self.ids.push(id);
         true
     }
 
@@ -49,14 +73,33 @@ impl TaskQueue {
         }
     }
 
+    /// Replace the task identified by stable `id`. Returns `false` if the task
+    /// was already popped/removed or `text` is blank.
+    pub fn set_by_id(&mut self, id: u64, text: &str) -> bool {
+        let Some(i) = self.index_of_id(id) else {
+            return false;
+        };
+        self.set(i, text)
+    }
+
     pub fn remove(&mut self, i: usize) -> Option<String> {
-        (i < self.tasks.len()).then(|| self.tasks.remove(i))
+        if i < self.tasks.len() {
+            if i < self.ids.len() {
+                self.ids.remove(i);
+            }
+            Some(self.tasks.remove(i))
+        } else {
+            None
+        }
     }
 
     /// Move task `i` one place earlier; returns its new index.
     pub fn move_up(&mut self, i: usize) -> usize {
         if i > 0 && i < self.tasks.len() {
             self.tasks.swap(i, i - 1);
+            if i < self.ids.len() {
+                self.ids.swap(i, i - 1);
+            }
             i - 1
         } else {
             i
@@ -66,6 +109,9 @@ impl TaskQueue {
     pub fn move_down(&mut self, i: usize) -> usize {
         if i + 1 < self.tasks.len() {
             self.tasks.swap(i, i + 1);
+            if i + 1 < self.ids.len() {
+                self.ids.swap(i, i + 1);
+            }
             i + 1
         } else {
             i
@@ -73,11 +119,19 @@ impl TaskQueue {
     }
 
     pub fn pop_front(&mut self) -> Option<String> {
-        (!self.tasks.is_empty()).then(|| self.tasks.remove(0))
+        if !self.tasks.is_empty() {
+            if !self.ids.is_empty() {
+                self.ids.remove(0);
+            }
+            Some(self.tasks.remove(0))
+        } else {
+            None
+        }
     }
 
     pub fn clear(&mut self) {
         self.tasks.clear();
+        self.ids.clear();
     }
 }
 
@@ -170,6 +224,33 @@ mod tests {
         let p = preview(&"w".repeat(100), 20);
         assert!(p.chars().count() <= 20, "{p}");
         assert_eq!(preview("", 10), "");
+    }
+
+    #[test]
+    fn stable_task_ids_survive_pop_front_and_reorders() {
+        let mut q = TaskQueue::default();
+        q.push("first");
+        q.push("second");
+        q.push("third");
+        let id0 = q.id_at(0).unwrap();
+        let id1 = q.id_at(1).unwrap();
+        let id2 = q.id_at(2).unwrap();
+        assert_ne!(id0, id1);
+        assert_ne!(id1, id2);
+
+        // Countdown pops item 0 mid-edit: id1 now lives at index 0, id0 is gone.
+        assert_eq!(q.pop_front().as_deref(), Some("first"));
+        assert!(!q.set_by_id(id0, "stale edit"), "popped task cannot overwrite item 1");
+        assert_eq!(q.tasks, ["second", "third"]);
+        assert!(q.set_by_id(id1, "second edited"));
+        assert_eq!(q.tasks, ["second edited", "third"]);
+
+        // Reordering keeps IDs attached to their tasks.
+        q.move_down(0);
+        assert!(q.set_by_id(id1, "second moved"));
+        assert_eq!(q.tasks, ["third", "second moved"]);
+        assert!(q.set_by_id(id2, "third edited"));
+        assert_eq!(q.tasks, ["third edited", "second moved"]);
     }
 
     #[test]

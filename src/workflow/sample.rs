@@ -3,6 +3,8 @@
 //! (parsed by the same engine Change Review uses).
 
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::bestof::{BestOfN, CandState, DiffStat, Phase, TestStatus};
@@ -190,6 +192,8 @@ pub fn best_run(n: usize) -> BestRun {
     BestRun {
         sm,
         parsed,
+        test_cancels: (0..n).map(|_| Arc::new(AtomicBool::new(false))).collect(),
+        test_running: (0..n).map(|_| Arc::new(AtomicBool::new(false))).collect(),
         busy: None,
         message: None,
     }

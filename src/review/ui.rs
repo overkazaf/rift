@@ -392,7 +392,7 @@ pub(crate) fn draw_file_diff(cx: &mut Ctx, area: Rect, f: &FileDiff, scroll: usi
                 cx.text(area.x + tk.cw / 2 + (nd + 1) * tk.cw, ty, &num(l.new_no), tk.text_faint);
                 cx.text(area.x + (2 * nd + 2) * tk.cw, ty, &mark.to_string(), fg_mark);
                 let tx = area.x + gut_w + tk.cw / 2;
-                let text = if l.kind == LineKind::NoNewline { clean(&l.text) } else { clean(&l.text) };
+                let text = clean(&l.text);
                 let fg = if l.kind == LineKind::NoNewline { tk.text_faint } else { tk.text };
                 if tx < area.x + row_w {
                     cx.text_fit(tx, ty, area.x + row_w - tx, &text, fg);

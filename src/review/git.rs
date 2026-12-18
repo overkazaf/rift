@@ -293,7 +293,7 @@ pub fn safe_target(repo_root: &Path, rel: &str) -> Result<PathBuf, PathError> {
         match c {
             Component::Normal(n) => {
                 depth += 1;
-                if n == ".git" {
+                if n.to_string_lossy().eq_ignore_ascii_case(".git") {
                     return Err(PathError::Escapes);
                 }
             }
@@ -363,24 +363,15 @@ pub fn ops_for(f: &FileDiff) -> Vec<RevertOp> {
 /// Never touches the real index or HEAD.
 pub fn revert(repo_root: &Path, base_tree: &str, ops: &[RevertOp]) -> Result<usize, String> {
     check_sha(base_tree)?;
+    let canonical_root = repo_root.canonicalize().map_err(|e| format!("{}: {e}", repo_root.display()))?;
     let mut targets = Vec::with_capacity(ops.len());
     for op in ops {
         let t = safe_target(repo_root, op.path()).map_err(|e| format!("{}: {e}", op.path()))?;
         targets.push(t);
     }
-    // Restores first (a rename's old path), then deletions.
-    let restores: Vec<&str> = ops.iter().filter_map(|o| if let RevertOp::Restore(p) = o { Some(p.as_str()) } else { None }).collect();
+    // Deletions first so files inside a conflicting directory (or case-only
+    // renames on case-insensitive filesystems) are removed before restoring.
     let mut n = 0;
-    if !restores.is_empty() {
-        let idx = TempIndex::from_tree(repo_root, base_tree)?;
-        let mut input = Vec::new();
-        for p in &restores {
-            input.extend_from_slice(p.as_bytes());
-            input.push(0);
-        }
-        idx.git_in(repo_root, &["checkout-index", "-f", "-q", "-z", "--stdin"], Some(input), QUICK_TIMEOUT)?;
-        n += restores.len();
-    }
     for (op, t) in ops.iter().zip(&targets) {
         if let RevertOp::Delete(_) = op {
             match std::fs::symlink_metadata(t) {
@@ -393,6 +384,44 @@ pub fn revert(repo_root: &Path, base_tree: &str, ops: &[RevertOp]) -> Result<usi
                 Err(e) => return Err(format!("{}: {e}", op.path())),
             }
         }
+    }
+    let mut restores: Vec<&str> = Vec::new();
+    for (op, t) in ops.iter().zip(&targets) {
+        if let RevertOp::Restore(p) = op {
+            // If a file in `base_tree` was replaced by a directory on disk, remove
+            // the conflicting directory before `checkout-index` restores the file.
+            if let Ok(m) = std::fs::symlink_metadata(t) {
+                if m.is_dir() {
+                    std::fs::remove_dir_all(t).map_err(|e| format!("{p}: {e}"))?;
+                }
+            }
+            // Conversely, if a parent path is currently a regular file/symlink,
+            // remove it so `checkout-index` can create parent directories.
+            let mut anc = t.parent();
+            while let Some(dir) = anc {
+                if dir == canonical_root || !dir.starts_with(&canonical_root) {
+                    break;
+                }
+                if let Ok(m) = std::fs::symlink_metadata(dir) {
+                    if !m.is_dir() {
+                        std::fs::remove_file(dir).map_err(|e| format!("{p}: {e}"))?;
+                    }
+                    break;
+                }
+                anc = dir.parent();
+            }
+            restores.push(p.as_str());
+        }
+    }
+    if !restores.is_empty() {
+        let idx = TempIndex::from_tree(repo_root, base_tree)?;
+        let mut input = Vec::new();
+        for p in &restores {
+            input.extend_from_slice(p.as_bytes());
+            input.push(0);
+        }
+        idx.git_in(repo_root, &["checkout-index", "-f", "-q", "-z", "--stdin"], Some(input), QUICK_TIMEOUT)?;
+        n += restores.len();
     }
     Ok(n)
 }
@@ -595,7 +624,7 @@ mod tests {
         let outside = r.dir.parent().unwrap().join(format!("rift-outside-{}.txt", std::process::id()));
         std::fs::write(&outside, "precious").unwrap();
 
-        for bad in ["../x", "a/../../x", "/etc/passwd", "", ".git/config", "./../x"] {
+        for bad in ["../x", "a/../../x", "/etc/passwd", "", ".git/config", ".GIT/config", "sub/.Git/hooks/pre-commit", "./../x"] {
             assert!(safe_target(&r.dir, bad).is_err(), "{bad:?} must be refused");
             assert!(revert(&r.dir, &base, &[RevertOp::Delete(bad.into())]).is_err());
             assert!(revert(&r.dir, &base, &[RevertOp::Restore(bad.into())]).is_err());
@@ -623,6 +652,32 @@ mod tests {
             let _ = std::fs::remove_dir_all(&outdir);
         }
         let _ = std::fs::remove_file(&outside);
+    }
+
+    #[test]
+    fn revert_handles_file_replaced_by_directory_conflict() {
+        let r = TempRepo::new("dir-conflict");
+        r.write("foo", "original file content\n");
+        r.commit_all("init");
+        let base = snapshot_tree(&r.dir).unwrap();
+
+        // Agent removes file `foo` and replaces it with a directory `foo/bar.txt`.
+        std::fs::remove_file(r.dir.join("foo")).unwrap();
+        r.write("foo/bar.txt", "nested\n");
+        r.write("foo/sub/baz.txt", "deeper\n");
+        let after = snapshot_tree(&r.dir).unwrap();
+        let d = diff(&r.dir, &base, &after);
+        let ops: Vec<RevertOp> = d.files.iter().flat_map(ops_for).collect();
+        revert(&r.dir, &base, &ops).unwrap();
+        assert!(r.dir.join("foo").is_file());
+        assert_eq!(r.read("foo"), "original file content\n");
+
+        // Also works when reverting only the Restore("foo") path while directory still contains files.
+        std::fs::remove_file(r.dir.join("foo")).unwrap();
+        r.write("foo/untracked.txt", "extra\n");
+        revert(&r.dir, &base, &[RevertOp::Restore("foo".into())]).unwrap();
+        assert!(r.dir.join("foo").is_file());
+        assert_eq!(r.read("foo"), "original file content\n");
     }
 
     #[test]

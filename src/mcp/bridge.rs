@@ -68,9 +68,44 @@ pub fn answer_offline(input: impl BufRead, mut out: impl Write, message: &str) {
     }
 }
 
+fn pipe_down<R: BufRead, W: Write>(
+    from_rift: &mut R,
+    stdout: &mut W,
+    stdin_eof: &std::sync::atomic::AtomicBool,
+) -> i32 {
+    let mut line = Vec::new();
+    let mut code = 0;
+    loop {
+        line.clear();
+        match from_rift.read_until(b'\n', &mut line) {
+            Ok(0) => {
+                // Rift closed first (quit/crash), or our stdin hit EOF and it finished replying.
+                if !stdin_eof.load(std::sync::atomic::Ordering::SeqCst) {
+                    eprintln!("rift mcp: Rift closed the connection");
+                    code = 1;
+                }
+                break;
+            }
+            Ok(_) => {
+                if let Err(e) = stdout.write_all(&line).and_then(|_| stdout.flush()) {
+                    eprintln!("rift mcp: stdout error: {e}");
+                    code = 1;
+                    break;
+                }
+            }
+            Err(e) => {
+                eprintln!("rift mcp: socket error: {e}");
+                code = 1;
+                break;
+            }
+        }
+    }
+    code
+}
+
 #[cfg(unix)]
 fn pipe(sock: std::os::unix::net::UnixStream) -> i32 {
-    use std::io::{BufReader, Read};
+    use std::io::BufReader;
     let Ok(mut to_rift) = sock.try_clone() else {
         eprintln!("rift mcp: cannot duplicate the socket");
         return 1;
@@ -103,33 +138,13 @@ fn pipe(sock: std::os::unix::net::UnixStream) -> i32 {
     let mut from_rift = BufReader::new(sock);
     let stdout = io::stdout();
     let mut stdout = stdout.lock();
-    let mut line = Vec::new();
-    let mut code = 0;
-    loop {
-        line.clear();
-        match from_rift.by_ref().read_until(b'\n', &mut line) {
-            Ok(0) => {
-                // Rift closed first (quit/crash), or our stdin hit EOF and it finished replying.
-                if !stdin_eof.load(std::sync::atomic::Ordering::SeqCst) {
-                    eprintln!("rift mcp: Rift closed the connection");
-                    code = 1;
-                }
-                break;
-            }
-            Ok(_) => {
-                if stdout.write_all(&line).and_then(|_| stdout.flush()).is_err() {
-                    break;
-                }
-            }
-            Err(e) => {
-                eprintln!("rift mcp: socket error: {e}");
-                code = 1;
-                break;
-            }
-        }
-    }
+    let code = pipe_down(&mut from_rift, &mut stdout, &stdin_eof);
     if code == 0 {
         let _ = up.join();
+    } else {
+        // Signal disconnect immediately and do not block forever in `up.join()`
+        // while stdin is still open.
+        let _ = from_rift.into_inner().shutdown(std::net::Shutdown::Both);
     }
     code
 }
@@ -164,5 +179,28 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains(r#""id":1"#) && lines[1].contains(r#""id":2"#));
+    }
+
+    #[test]
+    fn broken_stdout_returns_nonzero_without_hanging() {
+        struct BrokenPipeWriter;
+        impl Write for BrokenPipeWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut from_rift = io::Cursor::new(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n".to_vec());
+        let mut out = BrokenPipeWriter;
+        let stdin_eof = std::sync::atomic::AtomicBool::new(false);
+        assert_eq!(pipe_down(&mut from_rift, &mut out, &stdin_eof), 1, "broken stdout must return non-zero so bridge exits instead of joining stdin forever");
+
+        let mut empty = io::Cursor::new(Vec::<u8>::new());
+        let mut ok_out = Vec::new();
+        assert_eq!(pipe_down(&mut empty, &mut ok_out, &stdin_eof), 1, "unexpected socket EOF before stdin EOF");
+        stdin_eof.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(pipe_down(&mut empty, &mut ok_out, &stdin_eof), 0, "clean EOF after stdin EOF");
     }
 }

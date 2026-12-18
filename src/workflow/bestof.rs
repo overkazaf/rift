@@ -237,6 +237,16 @@ impl BestOfN {
         !matches!(self.phase, Phase::Aborted(_))
     }
 
+    /// Abort an in-progress run (creating, running, or collecting).
+    pub fn stop(&mut self) -> Vec<Cmd> {
+        if !matches!(self.phase, Phase::Creating | Phase::Running | Phase::Collecting) {
+            return Vec::new();
+        }
+        let msg = "stopped".to_string();
+        self.phase = Phase::Aborted(msg.clone());
+        vec![Cmd::Abort(msg)]
+    }
+
     pub fn on_event(&mut self, ev: Ev) -> Vec<Cmd> {
         match ev {
             Ev::Created(Err(e)) => {
@@ -251,9 +261,23 @@ impl BestOfN {
                 Vec::new()
             }
             Ev::Opened(uids) => {
-                for (c, uid) in self.cands.iter_mut().zip(uids) {
-                    c.pane = Some(uid);
-                    c.state = CandState::Launched;
+                if matches!(self.phase, Phase::Aborted(_)) {
+                    return Vec::new();
+                }
+                for (i, c) in self.cands.iter_mut().enumerate() {
+                    if let Some(&uid) = uids.get(i) {
+                        c.pane = Some(uid);
+                        c.state = CandState::Launched;
+                    } else {
+                        c.pane = None;
+                        c.state = CandState::Exited;
+                        c.removed = true;
+                    }
+                }
+                if uids.is_empty() {
+                    let msg = "could not open any candidate panes".to_string();
+                    self.phase = Phase::Aborted(msg.clone());
+                    return vec![Cmd::Abort(msg)];
                 }
                 self.phase = Phase::Running;
                 Vec::new()
@@ -556,6 +580,53 @@ mod tests {
         assert!(r.cands[0].diff.is_none());
         let cmds = r.on_event(fin(10, t0 + Duration::from_secs(9)));
         assert_eq!(cmds, vec![Cmd::Diff(0), Cmd::Diff(1)]);
+    }
+
+    #[test]
+    fn open_shortfall_marks_unopened_candidates_exited_and_does_not_stall() {
+        let t0 = Instant::now();
+        let mut r = run(3, "");
+        let list = (0..3).map(|i| (PathBuf::from(format!("/w/{i}")), r.cands[i].branch.clone())).collect();
+        r.on_event(Ev::Created(Ok(list)));
+        // Only 2 of 3 panes opened: candidate 2 must be Exited + removed so it never stalls collection.
+        assert!(r.on_event(Ev::Opened(vec![10, 11])).is_empty());
+        assert_eq!(r.phase, Phase::Running);
+        assert_eq!(r.cands[2].pane, None);
+        assert_eq!(r.cands[2].state, CandState::Exited);
+        assert!(r.cands[2].removed);
+
+        r.on_event(Ev::Delivered(10));
+        r.on_event(Ev::Delivered(11));
+        r.on_event(Ev::TurnStarted(10, t0));
+        r.on_event(Ev::TurnStarted(11, t0));
+        assert!(r.on_event(fin(10, t0)).is_empty());
+        let cmds = r.on_event(fin(11, t0));
+        assert_eq!(cmds, vec![Cmd::Diff(0), Cmd::Diff(1)], "unopened candidate 2 is skipped");
+        assert_eq!(r.phase, Phase::Collecting);
+        r.on_event(Ev::DiffDone(0, Ok(DiffStat::default())));
+        assert_eq!(r.on_event(Ev::DiffDone(1, Ok(DiffStat { files: 1, added: 1, removed: 0 }))), vec![Cmd::CompareReady]);
+        assert_eq!(r.phase, Phase::Ready);
+
+        // Zero panes opened aborts immediately.
+        let mut r2 = run(2, "");
+        let cmds = r2.on_event(Ev::Opened(vec![]));
+        assert!(matches!(cmds.as_slice(), [Cmd::Abort(_)]));
+        assert!(!r2.is_active());
+    }
+
+    #[test]
+    fn stop_aborts_running_or_collecting_but_not_ready() {
+        let mut r = run(2, "cargo test");
+        open(&mut r);
+        assert_eq!(r.stop(), vec![Cmd::Abort("stopped".into())]);
+        assert!(!r.is_active());
+        assert!(r.stop().is_empty());
+
+        let mut r2 = run(2, "");
+        open(&mut r2);
+        r2.phase = Phase::Ready;
+        assert!(r2.stop().is_empty());
+        assert_eq!(r2.phase, Phase::Ready);
     }
 
     #[test]

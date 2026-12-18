@@ -89,7 +89,7 @@ fn best_of_cards_show_progress() {
 #[test]
 fn fix_loop_card_shows_the_failure_tail() {
     let mut wf = Workflows::new();
-    let mut f = FixRun { sm: FixTests::new(9, 20, "", "cargo test", 3), dir: "/w".into() };
+    let mut f = FixRun { sm: FixTests::new(9, 20, "", "cargo test", 3), dir: "/w".into(), cancel: Arc::new(AtomicBool::new(false)) };
     f.sm.on_event(fixtests::Ev::TestsDone(Err("a\nb\nthe real error".into())));
     wf.runs.push(Run::Fix(f));
     let ci = wf.card_info(20, Instant::now());
@@ -130,4 +130,78 @@ fn queue_persistence_for_the_session_is_per_leaf() {
     let per_tab = wf.queues_for_session(&wm);
     assert_eq!(per_tab.len(), wm.tabs.len());
     assert!(per_tab[0].iter().all(|(leaf, q)| *leaf == 0 && !q.is_empty()) || per_tab[0].is_empty());
+}
+
+#[test]
+fn flush_pending_retains_cancellations_after_give_up() {
+    let mut wf = Workflows::new();
+    let now = Instant::now();
+    // Active Write & Review run owning writer=10 and reviewer=11.
+    wf.runs.push(Run::Review(review_run(42)));
+    // Writer (10) is queued first (Wait), reviewer (11) is queued second (GiveUp),
+    // plus another writer send (10) after reviewer, and an unrelated queue send on pane 99 (Wait).
+    wf.pending.push(PendingSend { uid: 10, text: "writer prompt 1".into(), since: now, tag: SendTag::Writer { run: 42 } });
+    wf.pending.push(PendingSend { uid: 11, text: "reviewer prompt".into(), since: now, tag: SendTag::Reviewer { run: 42 } });
+    wf.pending.push(PendingSend { uid: 10, text: "writer prompt 2".into(), since: now, tag: SendTag::Writer { run: 42 } });
+    wf.pending.push(PendingSend { uid: 99, text: "unrelated queued task".into(), since: now, tag: SendTag::Queue });
+
+    let mut sent = Vec::new();
+    let changed = wf.flush_pending_with(
+        now,
+        |_| true,
+        |p, _| if p.uid == 11 { Ready::GiveUp } else { Ready::Wait },
+        |_, p| sent.push(p.uid),
+        |w, p| {
+            // Simulate on_delivery_failed -> gone() finishing run 42 while w.pending is taken out.
+            if let Some(Run::Review(r)) = w.run_mut(42) {
+                r.sm.on_event(review_loop::Ev::PaneGone(p.uid));
+            }
+            w.pending.retain(|q| q.uid != 10 && q.uid != 11);
+        },
+    );
+    assert!(changed);
+    assert!(sent.is_empty());
+    // Both writer sends (one already in `keep`, one remaining in loop) must be purged!
+    assert_eq!(wf.pending.len(), 1);
+    assert_eq!(wf.pending[0].uid, 99);
+    assert_eq!(wf.pending[0].tag, SendTag::Queue);
+}
+
+#[test]
+fn finished_runs_are_excluded_from_active_events_and_pruned_when_panes_close() {
+    let mut wf = Workflows::new();
+    wf.runs.push(Run::Review(review_run(7)));
+    assert_eq!(wf.active_run_ids_for(10), vec![7]);
+    assert!(wf.managed(10));
+
+    // Once the run finishes, active_run_ids_for must return empty so Task Queues can arm on pane 10.
+    if let Some(Run::Review(rr)) = wf.run_mut(7) {
+        rr.sm.on_event(review_loop::Ev::Stop);
+    }
+    assert!(wf.active_run_ids_for(10).is_empty(), "finished runs must not block task queues");
+    assert!(!wf.managed(10));
+
+    // While pane 10 still exists, the finished run stays for its card label.
+    wf.prune_runs(|uid| uid == 10);
+    assert_eq!(wf.runs.len(), 1);
+    // Once all panes of the finished run are closed, it is pruned.
+    wf.prune_runs(|_| false);
+    assert!(wf.runs.is_empty());
+}
+
+#[test]
+fn redraw_throttle_paces_starting_and_countdown_paints() {
+    let t0 = Instant::now();
+    let mut last = None;
+    let (due1, next1) = Workflows::throttle_due(&mut last, t0, STARTING_REDRAW);
+    assert!(due1, "first frame always paints");
+    assert_eq!(next1, t0 + STARTING_REDRAW);
+    // Immediate follow-up frame must NOT repaint (prevents 100% GPU redraw storm).
+    let (due2, next2) = Workflows::throttle_due(&mut last, t0 + Duration::from_millis(10), STARTING_REDRAW);
+    assert!(!due2);
+    assert_eq!(next2, t0 + STARTING_REDRAW);
+    // Once interval passes, paints again.
+    let (due3, _) = Workflows::throttle_due(&mut last, t0 + STARTING_REDRAW, STARTING_REDRAW);
+    assert!(due3);
+    assert!(RANGE_WAIT >= crate::review::git::SNAPSHOT_TIMEOUT);
 }

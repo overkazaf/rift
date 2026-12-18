@@ -43,6 +43,17 @@ impl ApprovalCell {
         *self.phase.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// True while no decision or abandonment has occurred yet.
+    pub fn is_pending(&self) -> bool {
+        *self.phase.lock().unwrap_or_else(|e| e.into_inner()) == Phase::Pending
+    }
+
+    /// True when the requester stopped waiting before any user decision.
+    #[allow(dead_code)]
+    pub fn is_abandoned(&self) -> bool {
+        *self.phase.lock().unwrap_or_else(|e| e.into_inner()) == Phase::Abandoned
+    }
+
     fn transition(&self, to: Phase) -> bool {
         let mut p = self.phase.lock().unwrap_or_else(|e| e.into_inner());
         if *p == Phase::Pending {
@@ -93,7 +104,7 @@ pub fn vet(command: &str, pane: Option<PaneState>, pending: usize) -> Result<(),
     if cmd.chars().count() > MAX_REVIEWABLE_COMMAND {
         return Err(format!("command is longer than {MAX_REVIEWABLE_COMMAND} characters; split it up so the user can review it"));
     }
-    if command.chars().any(|c| (c.is_control() && c != '\t') || is_deceptive(c)) {
+    if command.chars().any(|c| c.is_control() || is_deceptive(c)) {
         return Err("command must be a single line without control or invisible characters".into());
     }
     let Some(p) = pane else { return Err("no such pane".into()) };
@@ -203,7 +214,8 @@ mod tests {
         assert!(vet("ls", st(|p| p.busy = true), 0).is_err());
         assert!(vet("ls", st(|p| p.typing = true), 0).is_err());
         assert!(vet("ls", ok_pane(), MAX_PENDING).is_err());
-        assert!(vet("echo\ttab", ok_pane(), 0).is_ok());
+        assert!(vet("echo\ttab", ok_pane(), 0).is_err(), "tab triggers shell completion in interactive PTY");
+        assert!(vet("\tls", ok_pane(), 0).is_err(), "leading tab is also rejected");
     }
 
     #[test]
