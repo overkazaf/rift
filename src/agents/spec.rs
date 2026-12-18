@@ -50,11 +50,29 @@ impl DeliveryHint {
         let trimmed = s.trim();
         let flag = trimmed.strip_prefix("flag:").unwrap_or(trimmed).trim();
         if flag.starts_with('-') && flag.len() >= 2 && !flag.chars().any(char::is_whitespace) {
-            let leaked: &'static str = Box::leak(flag.to_string().into_boxed_str());
-            return Some(Self::Flag(leaked));
+            return intern_dynamic_flag(flag).map(Self::Flag);
         }
         None
     }
+}
+
+/// Cap on distinct dynamic delivery flags interned across config reloads.
+const MAX_INTERNED_FLAGS: usize = 64;
+
+fn intern_dynamic_flag(flag: &str) -> Option<&'static str> {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static POOL: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let mut set = POOL.get_or_init(|| Mutex::new(HashSet::new())).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&existing) = set.get(flag) {
+        return Some(existing);
+    }
+    if set.len() >= MAX_INTERNED_FLAGS {
+        return None;
+    }
+    let leaked: &'static str = Box::leak(flag.to_string().into_boxed_str());
+    set.insert(leaked);
+    Some(leaked)
 }
 
 /// Keystroke sequence sent to quit an agent cleanly on "Restart".
@@ -592,5 +610,18 @@ mod tests {
         let s = supported_agents_summary(6);
         assert!(s.contains("claude") && s.contains("agy") && s.contains("pi"));
         assert!(s.contains("more"));
+    }
+
+    #[test]
+    fn parse_dynamic_interns_repeated_flags_without_leaking() {
+        let a = DeliveryHint::parse_dynamic("flag:--custom-intern-test").unwrap();
+        let b = DeliveryHint::parse_dynamic("flag:--custom-intern-test").unwrap();
+        match (a, b) {
+            (DeliveryHint::Flag(sa), DeliveryHint::Flag(sb)) => {
+                assert_eq!(sa, "--custom-intern-test");
+                assert!(std::ptr::eq(sa, sb), "repeated dynamic flag should return the same interned ptr");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 }

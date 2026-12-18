@@ -150,6 +150,13 @@ pub fn build_request(a: &Args, state: HookKind, pane_from_env: Option<usize>) ->
     format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{METHOD}","params":{p}}}"#)
 }
 
+/// Read up to `max_bytes` from `r` without failing when the cap splits a multi-byte UTF-8 sequence.
+pub(crate) fn read_limited_utf8(r: impl Read, max_bytes: usize) -> String {
+    let mut bytes = Vec::new();
+    let _ = r.take(max_bytes as u64).read_to_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 /// stdin payload of a hook, read with a short timeout so a terminal or an
 /// unclosed pipe can never hang the hook.
 #[cfg(unix)]
@@ -160,8 +167,7 @@ fn read_stdin_payload() -> Option<String> {
     }
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut buf = String::new();
-        let _ = std::io::stdin().lock().take(64 * 1024).read_to_string(&mut buf);
+        let buf = read_limited_utf8(std::io::stdin().lock(), 64 * 1024);
         let _ = tx.send(buf);
     });
     rx.recv_timeout(Duration::from_millis(300)).ok().filter(|s| !s.trim().is_empty())
@@ -357,5 +363,13 @@ mod tests {
         assert!(h.join().unwrap().contains(METHOD));
         assert!(send(&dir.join("missing.sock"), &req).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_limited_utf8_survives_split_multibyte_char() {
+        // 3-byte CJK char split right across the 10-byte cap.
+        let payload = format!("123456789{}", "中".repeat(5));
+        let out = read_limited_utf8(payload.as_bytes(), 10);
+        assert!(out.starts_with("123456789"), "got {out:?}");
     }
 }

@@ -4,9 +4,15 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
-use std::time::Instant;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use super::AgentKind;
+
+/// Timeout for quick git metadata/cleanup commands (`show-ref`, `worktree remove`, `branch -D`).
+const GIT_QUICK_TIMEOUT: Duration = Duration::from_secs(15);
+/// Timeout for `git worktree add` (may run checkout filters on large repos).
+const GIT_WORKTREE_TIMEOUT: Duration = Duration::from_secs(60);
 
 // ───────────────────────────── installed CLIs ─────────────────────────────
 
@@ -82,6 +88,16 @@ pub fn find_in_dirs(bin: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     dirs.iter().map(|d| d.join(bin)).find(|p| is_executable(p))
 }
 
+fn search_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    for d in extra_dirs() {
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    dirs
+}
+
 /// Search `$PATH`, then the usual install locations (or check directly if `bin` contains `/`).
 pub fn find_binary(bin: &str) -> Option<PathBuf> {
     if bin.contains('/') {
@@ -92,14 +108,24 @@ pub fn find_binary(bin: &str) -> Option<PathBuf> {
         };
         return is_executable(&p).then_some(p);
     }
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
-    dirs.extend(extra_dirs());
+    let dirs = search_dirs();
     find_in_dirs(bin, &dirs)
 }
 
 /// Agent CLIs found on this machine, in `AgentKind::all()` order.
 pub fn installed_agents() -> Vec<AgentKind> {
-    AgentKind::all().into_iter().filter(|k| find_binary(k.binary()).is_some()).collect()
+    let dirs = search_dirs();
+    AgentKind::all()
+        .into_iter()
+        .filter(|k| {
+            let bin = k.binary();
+            if bin.contains('/') {
+                find_binary(bin).is_some()
+            } else {
+                find_in_dirs(bin, &dirs).is_some()
+            }
+        })
+        .collect()
 }
 
 /// Quote a single shell word only when it contains characters that need quoting.
@@ -196,21 +222,119 @@ pub fn plan_free(repo_root: &Path, repo_name: &str, kind: AgentKind, count: usiz
     out
 }
 
+/// Kill child process if dropped before exit (prevents orphaned `git` processes).
+struct ChildGuard(Option<std::process::Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Run `git` with `GIT_TERMINAL_PROMPT=0` and a bounded wall-clock timeout.
+fn run_git_timeout(args: &[String], timeout: Duration) -> Result<std::process::Output, String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("git")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("could not run git: {e}"))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_t = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_t = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let mut guard = ChildGuard(Some(child));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        let c = guard.0.as_mut().expect("child present");
+        match c.try_wait() {
+            Ok(Some(st)) => {
+                guard.0.take();
+                break st;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    drop(guard);
+                    let _ = out_t.join();
+                    let _ = err_t.join();
+                    return Err(format!("git timed out after {}s", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                drop(guard);
+                let _ = out_t.join();
+                let _ = err_t.join();
+                return Err(format!("git wait failed: {e}"));
+            }
+        }
+    };
+    let stdout = out_t.join().unwrap_or_default();
+    let stderr = err_t.join().unwrap_or_default();
+    Ok(std::process::Output { status, stdout, stderr })
+}
+
 pub(crate) fn branch_exists(repo_root: &Path, branch: &str) -> bool {
-    std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    let args = vec![
+        "-C".into(),
+        repo_root.to_string_lossy().into_owned(),
+        "show-ref".into(),
+        "--verify".into(),
+        "--quiet".into(),
+        format!("refs/heads/{branch}"),
+    ];
+    run_git_timeout(&args, GIT_QUICK_TIMEOUT).map(|o| o.status.success()).unwrap_or(false)
+}
+
+fn worktree_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn is_already_exists_err(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("already exists") || low.contains("already checked out") || low.contains("already used by worktree")
 }
 
 /// Create `count` worktrees (blocking; run on a worker thread).
+/// Serializes intra-process launches and retries on `"already exists"` races.
 pub fn create_worktrees(repo_root: &Path, repo_name: &str, kind: AgentKind, count: usize) -> Result<Vec<WorktreePlan>, String> {
+    let _guard = worktree_lock().lock().unwrap_or_else(|e| e.into_inner());
     let root = repo_root.to_path_buf();
-    let plans = plan_free(repo_root, repo_name, kind, count, &|p, b| p.exists() || branch_exists(&root, b));
-    run_plans(plans)
+    let mut last_err = String::new();
+    for attempt in 0..5 {
+        let plans = plan_free(repo_root, repo_name, kind, count, &|p, b| p.exists() || branch_exists(&root, b));
+        match run_plans(plans) {
+            Ok(done) => return Ok(done),
+            Err(err) if attempt < 4 && is_already_exists_err(&err) => {
+                last_err = err;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err)
 }
 
 /// Run `git worktree add` for every plan. When one fails, the worktrees made
@@ -218,22 +342,35 @@ pub fn create_worktrees(repo_root: &Path, repo_name: &str, kind: AgentKind, coun
 pub fn run_plans(plans: Vec<WorktreePlan>) -> Result<Vec<WorktreePlan>, String> {
     let mut done: Vec<WorktreePlan> = Vec::new();
     for plan in plans {
-        let out = std::process::Command::new("git")
-            .args(plan.git_args())
-            .output()
-            .map_err(|e| format!("could not run git: {e}"))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            let first = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("git worktree add failed");
-            let msg = format!("{}: {}", plan.shell_command(), first.trim());
+        let out = run_git_timeout(&plan.git_args(), GIT_WORKTREE_TIMEOUT);
+        let failed = match out {
+            Ok(o) if o.status.success() => None,
+            Ok(o) => {
+                let err = String::from_utf8_lossy(&o.stderr);
+                let first = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("git worktree add failed");
+                Some(format!("{}: {}", plan.shell_command(), first.trim()))
+            }
+            Err(e) => Some(format!("{}: {e}", plan.shell_command())),
+        };
+        if let Some(msg) = failed {
             for d in done.iter().rev() {
-                let _ = std::process::Command::new("git")
-                    .arg("-C")
-                    .arg(&d.repo_root)
-                    .args(["worktree", "remove", "--force"])
-                    .arg(&d.path)
-                    .output();
-                let _ = std::process::Command::new("git").arg("-C").arg(&d.repo_root).args(["branch", "-D", &d.branch]).output();
+                let rm_args = vec![
+                    "-C".into(),
+                    d.repo_root.to_string_lossy().into_owned(),
+                    "worktree".into(),
+                    "remove".into(),
+                    "--force".into(),
+                    d.path.to_string_lossy().into_owned(),
+                ];
+                let _ = run_git_timeout(&rm_args, GIT_QUICK_TIMEOUT);
+                let br_args = vec![
+                    "-C".into(),
+                    d.repo_root.to_string_lossy().into_owned(),
+                    "branch".into(),
+                    "-D".into(),
+                    d.branch.clone(),
+                ];
+                let _ = run_git_timeout(&br_args, GIT_QUICK_TIMEOUT);
             }
             return Err(msg);
         }

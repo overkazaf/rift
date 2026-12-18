@@ -783,7 +783,7 @@ fn draw_density_icon(cx: &mut Ctx, fr: &mut Frame, r: Rect, compact: bool) {
     let y0 = r.y + r.h.saturating_sub(bars * bh + gap * (bars - 1)) / 2;
     for i in 0..bars {
         // Expanded: the first bar of each pair is long; compact: all short.
-        let bw = if compact { w } else if i % 2 == 0 { w } else { w * 2 / 3 };
+        let bw = if !compact && i % 2 == 0 { w } else { w * 2 / 3 };
         cx.fill(Rect::new(x, y0 + i * (bh + gap), bw, bh), colour);
     }
     fr.add(r, hit);

@@ -127,6 +127,7 @@ pub struct Runtime {
     jobs: Vec<launch::Job>,
     pending: Vec<PendingCmd>,
     installed: Option<(Instant, u64, Vec<AgentKind>)>,
+    installed_rx: Option<(u64, std::sync::mpsc::Receiver<Vec<AgentKind>>)>,
     proc_cache: ProcCache,
     last_pane_bytes: HashMap<usize, u64>,
     /// Control-console bookkeeping (command risk checks, launch commands).
@@ -150,6 +151,40 @@ impl Runtime {
     /// Drop the cached list of installed agent CLIs (called on config reload).
     pub fn invalidate_installed(&mut self) {
         self.installed = None;
+        self.installed_rx = None;
+    }
+
+    fn poll_installed(&mut self, now: Instant) {
+        let Some((gen, rx)) = &self.installed_rx else { return };
+        match rx.try_recv() {
+            Ok(v) => {
+                let gen = *gen;
+                self.installed = Some((now, gen, v));
+                self.installed_rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.installed_rx = None;
+            }
+        }
+    }
+
+    fn start_installed_scan(&mut self, gen: u64) {
+        if self.installed_rx.as_ref().is_some_and(|(g, _)| *g == gen) {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        if std::thread::Builder::new()
+            .name("rift-agent-scan".into())
+            .spawn(move || {
+                let v = launch::installed_agents();
+                let _ = tx.send(v);
+                crate::wake::wake();
+            })
+            .is_ok()
+        {
+            self.installed_rx = Some((gen, rx));
+        }
     }
 }
 
@@ -253,6 +288,15 @@ pub fn poll(app: &mut App, wake_at: &mut Instant) {
         return;
     }
     let now = Instant::now();
+    app.agents_rt.poll_installed(now);
+    let custom_gen = super::custom::generation();
+    if app.agents_rt.installed.as_ref().is_none_or(|(_, g, _)| *g != custom_gen) {
+        app.agents_rt.start_installed_scan(custom_gen);
+    }
+    console::tick_followups(app, now);
+    if let Some(d) = app.agents_rt.console.next_followup_deadline() {
+        *wake_at = (*wake_at).min(d);
+    }
     flush_pending(app, now);
     finish_jobs(app);
     let hooks = inbox::drain();
@@ -284,9 +328,9 @@ pub fn poll(app: &mut App, wake_at: &mut Instant) {
                 let obs = pane_obs(ti, pane);
                 let proc_cache = &mut app.agents_rt.proc_cache;
                 app.agents.observe_pane(&obs, &mut || probe_pane(pane, proc_cache, now), now);
-                // Remember how the agent was started: "restart" re-runs it.
-                if let Some(c) = obs.running_cmd.as_deref().filter(|c| detect::detect_from_command(c).is_some()) {
-                    app.agents_rt.console.note_launch(pane.id, c);
+                // Remember only the agent command segment so "restart" never replays `cd x && setup && ...`.
+                if let Some((_, seg)) = obs.running_cmd.as_deref().and_then(detect::agent_command_segment) {
+                    app.agents_rt.console.note_launch(pane.id, &seg);
                 }
                 if app.agents.wants_scan(pane.id, pane.act.bytes, now) {
                     let lines = screen_lines(&pane.terminal);
@@ -332,6 +376,9 @@ pub fn poll(app: &mut App, wake_at: &mut Instant) {
     console::refresh(app, now);
     super::autopilot::tick(app, now);
     if let Some(d) = app.win.agents_ui.auto.next_deadline() {
+        *wake_at = (*wake_at).min(d);
+    }
+    if let Some(d) = app.agents_rt.console.next_followup_deadline() {
         *wake_at = (*wake_at).min(d);
     }
     if app.agents_rt.console.checking() {
@@ -533,18 +580,38 @@ pub fn on_wheel(app: &mut App, delta: MouseScrollDelta) -> bool {
 
 // ───────────────────────────── New Agent ─────────────────────────────
 
-/// Agent CLIs on this machine (cached briefly; auto-invalidates when custom agents change).
+/// Agent CLIs on this machine (populated asynchronously off the UI thread;
+/// auto-invalidates when custom agents change).
 pub fn installed(app: &mut App) -> Vec<AgentKind> {
     let now = Instant::now();
     let gen = super::custom::generation();
-    if let Some((at, cached_gen, v)) = &app.agents_rt.installed {
-        if *cached_gen == gen && now.duration_since(*at) < INSTALLED_TTL {
-            return v.clone();
+    app.agents_rt.poll_installed(now);
+    if let Some((stale, v)) = app.agents_rt.installed.as_ref().and_then(|(at, cached_gen, v)| {
+        (*cached_gen == gen).then(|| (now.saturating_duration_since(*at) >= INSTALLED_TTL, v.clone()))
+    }) {
+        if stale {
+            app.agents_rt.start_installed_scan(gen);
+        }
+        return v;
+    }
+    // Cold cache (e.g. first open before startup scan completed): kick off a background scan
+    // and wait at most 50ms so local PATH returns immediately without stalling on slow mounts.
+    app.agents_rt.start_installed_scan(gen);
+    if let Some((rx_gen, rx)) = app.agents_rt.installed_rx.take() {
+        if rx_gen == gen {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(v) => {
+                    app.agents_rt.installed = Some((now, gen, v.clone()));
+                    return v;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    app.agents_rt.installed_rx = Some((rx_gen, rx));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+            }
         }
     }
-    let v = launch::installed_agents();
-    app.agents_rt.installed = Some((now, gen, v.clone()));
-    v
+    app.agents_rt.installed.as_ref().map(|(_, _, v)| v.clone()).unwrap_or_default()
 }
 
 /// Agent used by layouts: `[agents] default_agent`, else the first installed.

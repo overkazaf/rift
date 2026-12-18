@@ -688,8 +688,8 @@ reason = "web fetches and MCP tools ask"
 [[rule]]
 id = "read-only-commands"
 tool = "bash"
-program = ["ls", "cat", "head", "tail", "wc", "pwd", "echo", "printf", "which", "whoami", "uname", "file", "stat", "du", "df", "rg", "grep", "egrep", "fgrep", "diff", "cmp", "uniq", "cut", "basename", "dirname", "realpath", "readlink", "jq", "true", "false", "nl", "column", "tac", "rev", "sha256sum", "shasum", "md5sum", "cksum", "xxd", "od", "hexdump", "strings", "seq", "id"]
-without_flags = ["--pre", "--pre-glob", "--hostname-bin", "--output", "--exec", "--exec-batch"]
+program = ["ls", "cat", "head", "tail", "wc", "pwd", "echo", "printf", "which", "whoami", "uname", "file", "stat", "du", "df", "rg", "grep", "egrep", "fgrep", "diff", "cmp", "uniq", "cut", "basename", "dirname", "realpath", "readlink", "true", "false", "nl", "column", "tac", "rev", "sha256sum", "shasum", "md5sum", "cksum", "od", "hexdump", "strings", "seq", "id"]
+without_flags = ["--pre", "--pre-glob", "--hostname-bin", "--output", "--exec", "--exec-batch", "-f", "--file", "--ignore-file", "--exclude-from"]
 paths = ["{repo}/**"]
 action = "approve"
 reason = "read-only command"
@@ -698,7 +698,7 @@ reason = "read-only command"
 id = "sort-tree"
 tool = "bash"
 program = ["sort", "tree"]
-without_flags = ["-o", "--output"]
+without_flags = ["-o", "--output", "--compress-program", "-T", "--temporary-directory", "--files0-from"]
 paths = ["{repo}/**"]
 action = "approve"
 reason = "read-only command"
@@ -717,7 +717,7 @@ id = "git-read-only"
 tool = "bash"
 program = "git"
 subcommand = ["status", "diff", "log", "show", "blame", "rev-parse", "ls-files", "ls-tree", "describe", "shortlog", "cat-file", "rev-list", "grep", "diff-tree", "show-ref", "merge-base", "name-rev", "stash list"]
-without_flags = ["--output", "--ext-diff", "--open-files-in-pager", "-O"]
+without_flags = ["--output", "--ext-diff", "--open-files-in-pager", "-O", "-f", "--file", "--git-dir", "--work-tree", "--exec-path", "--config-env", "-c", "-C", "--textconv"]
 paths = ["{repo}/**"]
 action = "approve"
 reason = "read-only git"
@@ -727,7 +727,7 @@ id = "cargo-checks"
 tool = "bash"
 program = "cargo"
 subcommand = ["check", "test", "clippy", "build", "tree", "metadata"]
-without_flags = ["--config"]
+without_flags = ["--config", "--manifest-path", "--target-dir", "-Z"]
 paths = ["{repo}/**"]
 action = "approve"
 reason = "cargo check/test"
@@ -737,7 +737,7 @@ id = "js-tests"
 tool = "bash"
 program = ["npm", "pnpm", "yarn"]
 subcommand = ["test", "t", "run test", "run lint", "run typecheck", "run check"]
-without_flags = ["--prefix", "--userconfig", "--global", "-g", "--registry"]
+without_flags = ["--prefix", "--userconfig", "--globalconfig", "--global", "-g", "--registry", "--script-shell", "--cache", "--dir", "-C", "--cwd"]
 paths = ["{repo}/**"]
 action = "approve"
 reason = "package test script"
@@ -746,6 +746,7 @@ reason = "package test script"
 id = "test-runners"
 tool = "bash"
 program = ["pytest", "py.test"]
+without_flags = ["-c", "--config-file", "--junitxml", "--junit-xml", "--rootdir", "--confcutdir", "--basetemp", "--log-file", "--result-log", "-o", "--override-ini", "-p", "--cache-dir", "--cov-report"]
 paths = ["{repo}/**"]
 action = "approve"
 reason = "test runner"
@@ -755,6 +756,7 @@ id = "go-checks"
 tool = "bash"
 program = "go"
 subcommand = ["test", "vet"]
+without_flags = ["-exec", "--exec", "-toolexec", "--toolexec", "-vettool", "--vettool", "-o", "-C", "-modfile", "-overlay", "-pkgdir", "-outputdir", "-cpuprofile", "-memprofile", "-blockprofile", "-mutexprofile", "-coverprofile", "-trace"]
 paths = ["{repo}/**"]
 action = "approve"
 reason = "go test/vet"
@@ -779,6 +781,20 @@ reason = "read inside the repo"
 
 /// Whole-string glob: `*` any run (also `/`), `?` one character, `\x` literal.
 pub fn glob_match(pat: &str, text: &str) -> bool {
+    glob_match_inner(pat, text, false)
+}
+
+fn char_eq(a: char, b: char, ignore_case: bool) -> bool {
+    if !ignore_case || a == b {
+        a == b
+    } else if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(&b)
+    } else {
+        a.to_lowercase().eq(b.to_lowercase())
+    }
+}
+
+fn glob_match_inner(pat: &str, text: &str, ignore_case: bool) -> bool {
     #[derive(Clone, Copy)]
     enum P {
         Lit(char),
@@ -808,7 +824,7 @@ pub fn glob_match(pat: &str, text: &str) -> bool {
                 pi += 1;
                 ti += 1;
             }
-            Some(P::Lit(c)) if *c == t[ti] => {
+            Some(P::Lit(c)) if char_eq(*c, t[ti], ignore_case) => {
                 pi += 1;
                 ti += 1;
             }
@@ -828,12 +844,39 @@ pub fn glob_match(pat: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-fn match_segments(pat: &[&str], path: &[&str]) -> bool {
-    match pat.split_first() {
-        None => path.is_empty(),
-        Some((&"**", rest)) => (0..=path.len()).any(|k| match_segments(rest, &path[k..])),
-        Some((p, rest)) => path.first().is_some_and(|s| glob_match(p, s)) && match_segments(rest, &path[1..]),
+/// Iterative DP segment matcher (collapses adjacent `**` — O(|pat| * |path|), no backtracking blowup).
+fn match_segments_inner(pat: &[&str], path: &[&str], ignore_case: bool) -> bool {
+    let mut p: Vec<&str> = Vec::with_capacity(pat.len());
+    for &seg in pat {
+        if seg == "**" && p.last() == Some(&"**") {
+            continue;
+        }
+        p.push(seg);
     }
+    let n = path.len();
+    let mut dp = vec![false; n + 1];
+    dp[0] = true;
+    for &seg in &p {
+        if seg == "**" {
+            let mut seen = false;
+            for cell in &mut dp {
+                if *cell {
+                    seen = true;
+                } else if seen {
+                    *cell = true;
+                }
+            }
+        } else {
+            let mut next = vec![false; n + 1];
+            for j in 0..n {
+                if dp[j] && glob_match_inner(seg, path[j], ignore_case) {
+                    next[j + 1] = true;
+                }
+            }
+            dp = next;
+        }
+    }
+    dp[n]
 }
 
 fn segments(p: &str) -> Vec<&str> {
@@ -1016,22 +1059,28 @@ fn expand_pattern(pat: &str, env: &PathEnv) -> Option<String> {
 
 /// Does `pat` (rule glob) cover the resolved path?
 pub fn path_matches(pat: &str, r: &Resolved, env: &PathEnv) -> bool {
+    path_matches_inner(pat, r, env, cfg!(any(target_os = "macos", target_os = "windows")))
+}
+
+fn path_matches_inner(pat: &str, r: &Resolved, env: &PathEnv, ignore_case: bool) -> bool {
     let Some(p) = expand_pattern(pat, env) else { return false };
     if p.starts_with('/') {
-        return match_segments(&segments(&p), &segments(&r.abs.to_string_lossy()));
+        return match_segments_inner(&segments(&p), &segments(&r.abs.to_string_lossy()), ignore_case);
     }
     let Some(rel) = &r.rel else { return false };
     let pseg = segments(&p);
     let rseg = segments(rel);
     if !p.contains('/') {
         // Bare name: any segment of the path.
-        return pseg.first().is_some_and(|g| rseg.iter().any(|s| glob_match(g, s)));
+        return pseg.first().is_some_and(|g| rseg.iter().any(|s| glob_match_inner(g, s, ignore_case)));
     }
-    match_segments(&pseg, &rseg)
+    match_segments_inner(&pseg, &rseg, ignore_case)
 }
 
 pub fn is_protected(r: &Resolved, env: &PathEnv) -> bool {
-    PROTECTED.iter().any(|p| path_matches(p, r, env))
+    // Always match protected paths case-insensitively (essential on macOS APFS / Windows
+    // and safe everywhere: `.ENV` or `.RIFT/policy.toml` must never auto-approve).
+    PROTECTED.iter().any(|p| path_matches_inner(p, r, env, true))
 }
 
 // ───────────────────────────── requests ─────────────────────────────
@@ -1057,6 +1106,9 @@ pub fn requests_of(p: &ApprovalPrompt) -> Vec<Request> {
         // Only paths the prompt's own lines name count: a bare file name pulled
         // out of "make this edit to ui.rs?" could be anywhere.
         PromptKind::Edit | PromptKind::Create => {
+            if p.files_incomplete {
+                return Vec::new();
+            }
             let tool = if p.kind == PromptKind::Edit { Tool::Edit } else { Tool::Write };
             p.files.iter().map(|f| Request { tool, subject: f.clone(), agent }).collect()
         }
@@ -1133,9 +1185,16 @@ fn trusted_program_path(raw: &str) -> bool {
     SYSTEM_BIN.iter().any(|d| raw.strip_prefix(d).is_some_and(|rest| !rest.contains('/')))
 }
 
-/// Flags present in `args` (`-rf` also yields `-r`, `-f`; `--x=y` yields `--x`);
+/// Programs that use single-dash multi-letter flags (`-name`, `-count`, `-exec`)
+/// rather than POSIX short-flag bundling (`-1o`, `-rn`).
+fn uses_single_dash_long_flags(program: &str) -> bool {
+    matches!(program, "go" | "find")
+}
+
+/// Flags present in `args` (`-rf` / `-1o` also yield `-r`, `-f`, `-o`; `--x=y` yields `--x`);
 /// everything after `--` is positional.
-fn flag_set(args: &[FlatArg]) -> Vec<String> {
+fn flag_set(args: &[FlatArg], program: &str) -> Vec<String> {
+    let single_dash_long = uses_single_dash_long_flags(program);
     let mut v = Vec::new();
     for a in args {
         let t = a.text.as_str();
@@ -1145,15 +1204,27 @@ fn flag_set(args: &[FlatArg]) -> Vec<String> {
         if let Some(l) = t.strip_prefix("--") {
             v.push(format!("--{}", l.split('=').next().unwrap_or("")));
         } else if t.len() > 1 && t.starts_with('-') {
-            v.push(t.split('=').next().unwrap_or(t).to_string());
-            if !t[1..].starts_with(|c: char| !c.is_ascii_alphabetic()) {
-                for ch in t[1..].split('=').next().unwrap_or("").chars() {
+            let head = t.split('=').next().unwrap_or(t);
+            v.push(head.to_string());
+            if !single_dash_long {
+                // Unpack POSIX bundled short flags even when preceded by digits (e.g. `sort -1o`),
+                // stopping before attached path separators (`-f/etc/passwd`, `-f.env`, `-f~/.ssh`).
+                let bundle = head[1..].split(['/', '.', '~']).next().unwrap_or("");
+                for ch in bundle.chars().filter(|c| c.is_ascii_alphabetic()) {
                     v.push(format!("-{ch}"));
                 }
             }
         }
     }
     v
+}
+
+/// Does a present flag match a forbidden `without_flags` entry?
+/// In addition to exact matches, catches GNU `--long` prefix abbreviations (`--out` for `--output`).
+fn matches_without_flag(present: &[String], forbidden: &str) -> bool {
+    present.iter().any(|f| {
+        f == forbidden || (forbidden.starts_with("--") && f.starts_with("--") && f.len() >= 3 && forbidden.starts_with(f.as_str()))
+    })
 }
 
 /// Non-flag arguments (after `--` too).
@@ -1173,7 +1244,8 @@ fn positionals(args: &[FlatArg]) -> Vec<&FlatArg> {
 }
 
 /// Leading words that name a subcommand: arguments up to the first flag
-/// (`+toolchain` selectors skipped).
+/// (`+toolchain` selectors skipped). Used for `Action::Approve` rules so a
+/// leading flag (`git -c ... log`) never sneaks through an allow rule.
 fn subcommand_words(c: &FlatCmd) -> Vec<&str> {
     let mut v = Vec::new();
     for a in &c.args {
@@ -1186,6 +1258,114 @@ fn subcommand_words(c: &FlatCmd) -> Vec<&str> {
         v.push(a.text.as_str());
     }
     v
+}
+
+/// Leading flags known to take a separate value argument before a subcommand.
+const LEADING_VALUE_FLAGS: &[&str] = &[
+    "-C",
+    "-c",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--super-prefix",
+    "--config-env",
+    "--exec-path",
+    "--prefix",
+    "--userconfig",
+    "--globalconfig",
+    "--manifest-path",
+    "--target-dir",
+    "--config",
+    "--cwd",
+    "--dir",
+    "--cache",
+    "--registry",
+    "-Z",
+];
+
+/// Leading flags known to be boolean (never consume the next token).
+const LEADING_BOOL_FLAGS: &[&str] = &[
+    "--no-pager",
+    "-p",
+    "--paginate",
+    "-q",
+    "--quiet",
+    "-v",
+    "--verbose",
+    "--silent",
+    "--bare",
+    "--no-replace-objects",
+    "--literal-pathspecs",
+    "--glob-pathspecs",
+    "--noglob-pathspecs",
+    "--icase-pathspecs",
+    "--offline",
+    "--frozen",
+    "--locked",
+];
+
+/// Subcommand matching for `Action::Deny` / `Action::Ask`: skips leading flags
+/// (and their values) so `git --no-pager push`, `git -C . push`, `cargo -q publish`,
+/// or `npm --silent publish` cannot bypass restriction rules.
+fn subcommand_matches_restriction(c: &FlatCmd, subcommands: &[Vec<String>]) -> bool {
+    let direct = subcommand_words(c);
+    let matches_prefix = |words: &[&str]| {
+        subcommands.iter().any(|s| !s.is_empty() && words.len() >= s.len() && s.iter().zip(words).all(|(a, b)| a == b))
+    };
+    if matches_prefix(&direct) {
+        return true;
+    }
+    // Scan past leading flags before the first subcommand word.
+    let mut i = 0;
+    let mut saw_unknown_bare_flag = false;
+    while i < c.args.len() {
+        let a = &c.args[i];
+        if a.text == "--" {
+            i += 1;
+            break;
+        }
+        if a.text.starts_with('+') {
+            i += 1;
+            continue;
+        }
+        if a.text.len() > 1 && a.text.starts_with('-') {
+            let has_eq = a.text.contains('=');
+            if !has_eq && LEADING_VALUE_FLAGS.contains(&a.text.as_str()) {
+                i += 2;
+            } else {
+                if !has_eq && !LEADING_BOOL_FLAGS.contains(&a.text.as_str()) {
+                    saw_unknown_bare_flag = true;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    let mut words = Vec::new();
+    while i < c.args.len() {
+        let a = &c.args[i];
+        if a.dynamic || a.glob || (a.text.len() > 1 && a.text.starts_with('-')) {
+            break;
+        }
+        words.push(a.text.as_str());
+        i += 1;
+    }
+    if matches_prefix(&words) {
+        return true;
+    }
+    // If an unknown flag without `=` preceded the words, its value may sit at words[0].
+    if saw_unknown_bare_flag && words.len() > 1 && matches_prefix(&words[1..]) {
+        return true;
+    }
+    false
+}
+
+enum PathErr {
+    /// Protected path, outside repo, or dynamic/unplaceable argument.
+    Unsafe(String),
+    /// Safe in-repo path that did not match this rule's narrow `paths` globs.
+    OutsideRule(String),
 }
 
 fn cmd_text(c: &FlatCmd) -> String {
@@ -1224,45 +1404,102 @@ impl Ctx<'_> {
         true
     }
 
-    /// Check every positional argument against the rule's path globs and the
-    /// protected list. `Err` carries why the arguments cannot be vouched for.
-    fn args_in_paths(&self, r: &Rule, c: &FlatCmd) -> Result<(), String> {
+    fn check_one_path(&self, r: &Rule, text: &str) -> Result<(), PathErr> {
+        let res = resolve_path(self.env, text).ok_or_else(|| PathErr::Unsafe(format!("cannot place argument `{text}`")))?;
+        if !res.inside() {
+            return Err(PathErr::Unsafe(format!("`{text}` is outside the repo")));
+        }
+        if is_protected(&res, self.env) {
+            return Err(PathErr::Unsafe(format!("`{text}` is a protected path")));
+        }
+        if !r.paths.iter().any(|p| path_matches(p, &res, self.env)) {
+            return Err(PathErr::OutsideRule(format!("`{text}` is outside the rule's paths")));
+        }
+        Ok(())
+    }
+
+    /// Check every positional argument AND path-bearing flag values (`--flag=val`, `-fval`)
+    /// against the rule's path globs and the protected list.
+    fn args_in_paths(&self, r: &Rule, c: &FlatCmd) -> Result<(), PathErr> {
         if r.paths.is_empty() {
             return Ok(());
         }
-        for a in positionals(&c.args) {
+        let mut dd = false;
+        for a in &c.args {
+            if !dd && a.text == "--" {
+                dd = true;
+                continue;
+            }
+            if !dd && a.text.len() > 1 && a.text.starts_with('-') {
+                if a.dynamic {
+                    return Err(PathErr::Unsafe(format!("flag `{}` is not known before the shell expands it", a.text)));
+                }
+                if let Some((_, val)) = a.text.split_once('=') {
+                    if !val.is_empty() && (val.contains('/') || val.starts_with('~') || val.starts_with('.') || prompt::is_pathish(val)) {
+                        self.check_one_path(r, val)?;
+                    }
+                } else if !a.text.starts_with("--") && a.text.len() > 2 && !uses_single_dash_long_flags(&c.name) {
+                    let rest = &a.text[2..];
+                    if rest.contains('/') || rest.starts_with('~') || rest.starts_with('.') {
+                        self.check_one_path(r, rest)?;
+                    }
+                }
+                continue;
+            }
             if a.dynamic {
-                return Err(format!("argument `{}` is not known before the shell expands it", a.text));
+                return Err(PathErr::Unsafe(format!("argument `{}` is not known before the shell expands it", a.text)));
             }
-            let res = resolve_path(self.env, &a.text).ok_or_else(|| format!("cannot place argument `{}`", a.text))?;
-            if !res.inside() {
-                return Err(format!("`{}` is outside the repo", a.text));
-            }
-            if is_protected(&res, self.env) {
-                return Err(format!("`{}` is a protected path", a.text));
-            }
-            if !r.paths.iter().any(|p| path_matches(p, &res, self.env)) {
-                return Err(format!("`{}` is outside the rule's paths", a.text));
+            self.check_one_path(r, &a.text)?;
+            // For `git`, validate path tails in revspecs like `HEAD:.env` or `:0:.env`.
+            if c.name == "git" && a.text.contains(':') {
+                let mut rest = a.text.as_str();
+                while let Some((_, tail)) = rest.split_once(':') {
+                    if !tail.is_empty() && !tail.starts_with('/') {
+                        self.check_one_path(r, tail)?;
+                    } else if tail.starts_with('/') {
+                        return Err(PathErr::Unsafe(format!("`{}` references an absolute revspec path", a.text)));
+                    }
+                    rest = tail;
+                }
             }
         }
         Ok(())
     }
 
-    /// Does any positional argument fall under the rule's path globs? Arguments
-    /// that cannot be resolved count as a hit (a deny / ask rule errs on the strict side).
+    /// Does any positional (or flag-attached path) argument fall under the rule's path globs?
+    /// Arguments that cannot be resolved count as a hit (a deny / ask rule errs on the strict side).
     fn any_arg_in_paths(&self, r: &Rule, c: &FlatCmd) -> bool {
-        positionals(&c.args).into_iter().any(|a| {
-            if a.dynamic {
+        let matches_val = |val: &str| match resolve_path(self.env, val) {
+            Some(res) => r.paths.iter().any(|p| path_matches(p, &res, self.env)),
+            None => true,
+        };
+        let mut dd = false;
+        for a in &c.args {
+            if !dd && a.text == "--" {
+                dd = true;
+                continue;
+            }
+            if !dd && a.text.len() > 1 && a.text.starts_with('-') {
+                if let Some((_, val)) = a.text.split_once('=') {
+                    if !val.is_empty() && (val.contains('/') || val.starts_with('~') || val.starts_with('.') || prompt::is_pathish(val)) && matches_val(val) {
+                        return true;
+                    }
+                } else if !a.text.starts_with("--") && a.text.len() > 2 && !uses_single_dash_long_flags(&c.name) {
+                    let rest = &a.text[2..];
+                    if (rest.contains('/') || rest.starts_with('~') || rest.starts_with('.')) && matches_val(rest) {
+                        return true;
+                    }
+                }
+                continue;
+            }
+            if a.dynamic || matches_val(&a.text) {
                 return true;
             }
-            match resolve_path(self.env, &a.text) {
-                Some(res) => r.paths.iter().any(|p| path_matches(p, &res, self.env)),
-                None => true,
-            }
-        })
+        }
+        false
     }
 
-    fn bash_rule_matches(&self, r: &Rule, c: &FlatCmd, agent: Option<AgentKind>) -> Result<bool, String> {
+    fn bash_rule_matches(&self, r: &Rule, c: &FlatCmd, agent: Option<AgentKind>) -> Result<bool, PathErr> {
         if !self.common_match(r, Tool::Bash, agent, &cmd_text(c)) {
             return Ok(false);
         }
@@ -1270,14 +1507,19 @@ impl Ctx<'_> {
             return Ok(false);
         }
         if !r.subcommands.is_empty() {
-            let words = subcommand_words(c);
-            if !r.subcommands.iter().any(|s| !s.is_empty() && words.len() >= s.len() && s.iter().zip(&words).all(|(a, b)| a == b)) {
+            let matched = if r.action == Action::Approve {
+                let words = subcommand_words(c);
+                r.subcommands.iter().any(|s| !s.is_empty() && words.len() >= s.len() && s.iter().zip(&words).all(|(a, b)| a == b))
+            } else {
+                subcommand_matches_restriction(c, &r.subcommands)
+            };
+            if !matched {
                 return Ok(false);
             }
         }
         if !r.flags.is_empty() || !r.without_flags.is_empty() {
-            let fs = flag_set(&c.args);
-            if !r.flags.iter().all(|f| fs.contains(f)) || r.without_flags.iter().any(|f| fs.contains(f)) {
+            let fs = flag_set(&c.args, &c.name);
+            if !r.flags.iter().all(|f| fs.contains(f)) || r.without_flags.iter().any(|f| matches_without_flag(&fs, f)) {
                 return Ok(false);
             }
         }
@@ -1335,13 +1577,29 @@ impl Ctx<'_> {
         if c.opaque || c.name.is_empty() {
             return (Decision::ask("", format!("cannot tell which program `{}` is", c.raw)), None);
         }
-        for r in &self.policy.rules {
+        let mut fallback_ask: Option<(Decision, Option<&Rule>)> = None;
+        for (idx, r) in self.policy.rules.iter().enumerate() {
             match self.bash_rule_matches(r, c, agent) {
                 Ok(false) => continue,
                 Ok(true) => {}
-                Err(why) => {
-                    // The rule is about this command, but its arguments are not vouched for.
+                Err(PathErr::OutsideRule(why)) => {
+                    // Narrow path-scoped approve didn't match this file: allow later rules
+                    // (broader path scopes or explicit deny rules) to decide.
+                    if r.action == Action::Approve && fallback_ask.is_none() {
+                        fallback_ask = Some((Decision::ask(&r.id, why), Some(r)));
+                    }
+                    continue;
+                }
+                Err(PathErr::Unsafe(why)) => {
+                    // Protected / outside-repo / dynamic path: never approve, but still let a
+                    // later explicit `deny` rule upgrade Ask -> Deny.
                     if r.action == Action::Approve {
+                        for later in &self.policy.rules[idx + 1..] {
+                            if later.action == Action::Deny && matches!(self.bash_rule_matches(later, c, agent), Ok(true)) {
+                                let reason = if later.reason.is_empty() { format!("rule {}", later.id) } else { later.reason.clone() };
+                                return (Decision::new(Verdict::Deny, &later.id, reason), Some(later));
+                            }
+                        }
                         return (Decision::ask(&r.id, why), Some(r));
                     }
                     continue;
@@ -1357,7 +1615,7 @@ impl Ctx<'_> {
                 Action::Ask => (Decision::new(Verdict::Ask, &r.id, reason), Some(r)),
             };
         }
-        (Decision::ask("", format!("no rule for `{}`", c.name)), None)
+        fallback_ask.unwrap_or_else(|| (Decision::ask("", format!("no rule for `{}`", c.name)), None))
     }
 
     fn bash(&self, line: &str, sev: Option<Severity>, agent: Option<AgentKind>) -> Decision {
@@ -1449,6 +1707,10 @@ impl Ctx<'_> {
 
     fn other(&self, tool: Tool, subject: &str, agent: Option<AgentKind>) -> Decision {
         for r in &self.policy.rules {
+            if r.invalid.is_some() {
+                let reason = if r.reason.is_empty() { format!("rule {}", r.id) } else { r.reason.clone() };
+                return Decision::ask(&r.id, reason);
+            }
             if r.tools.is_empty() || !self.common_match(r, tool, agent, subject) {
                 continue; // a rule must name the tool to cover the web and MCP
             }
@@ -1550,7 +1812,17 @@ pub fn decide(policy: &Policy, p: &ApprovalPrompt, env: &PathEnv, severity: Opti
 /// Identity of a prompt, to tell "the same question again" from a new one.
 pub fn signature(p: &ApprovalPrompt) -> String {
     let opts: Vec<&str> = p.options.iter().map(|o| o.label.as_str()).collect();
-    format!("{}|{}|{}|{}", p.question, p.command.as_deref().unwrap_or(""), p.file.as_deref().unwrap_or(""), opts.join("/"))
+    format!(
+        "{:?}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
+        p.kind,
+        p.title,
+        p.question,
+        p.command.as_deref().unwrap_or(""),
+        p.file.as_deref().unwrap_or(""),
+        p.files.join("\x1e"),
+        p.subject.join("\x1e"),
+        opts.join("\x1e"),
+    )
 }
 
 // ───────────────────────────── "always allow this" ─────────────────────────────
@@ -1643,7 +1915,7 @@ pub fn suggest_rules(policy: &Policy, p: &ApprovalPrompt, env: &PathEnv, severit
         }
         Tool::Read => {
             let Some(res) = resolve_path(env, &req.subject) else { return out };
-            if is_protected(&res, env) {
+            if !res.inside() || is_protected(&res, env) {
                 return out;
             }
             out.push(format!("{}paths = [{}]\naction = \"approve\"\nreason = \"added from Mission Control\"\n", head("allow-read", "read"), toml_str(&glob_escape(&res.abs.to_string_lossy()))));
@@ -1910,6 +2182,11 @@ impl LogEntry {
     }
 }
 
+/// Maximum size of `policy.log` before tail-rotation trims older entries.
+const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
+/// Tail window read when opening `policy.log` (or kept when rotating).
+const LOG_TAIL_BYTES: usize = 256 * 1024;
+
 /// Newest-last entries of a log file's text, at most `n`.
 pub fn tail_entries(text: &str, n: usize) -> Vec<LogEntry> {
     let all: Vec<LogEntry> = text.lines().filter_map(LogEntry::parse_line).collect();
@@ -1917,11 +2194,54 @@ pub fn tail_entries(text: &str, n: usize) -> Vec<LogEntry> {
     all.into_iter().skip(skip).collect()
 }
 
-/// Append one entry to the log file.
+/// Tail-read at most the last `LOG_TAIL_BYTES` of `path` and return up to `n` entries.
+/// Avoids reading an unbounded multi-megabyte log file on the UI thread.
+pub fn tail_entries_file(path: &Path, n: usize) -> Vec<LogEntry> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(meta) = std::fs::metadata(path) else { return Vec::new() };
+    if !meta.is_file() {
+        return Vec::new();
+    }
+    let Ok(mut f) = std::fs::File::open(path) else { return Vec::new() };
+    let len = meta.len();
+    let start = len.saturating_sub(LOG_TAIL_BYTES as u64);
+    if start > 0 && f.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::with_capacity((len - start).min(LOG_TAIL_BYTES as u64) as usize);
+    if f.take(LOG_TAIL_BYTES as u64 + 1).read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    // If we seeked into the middle of a line, skip the partial first line.
+    let slice = if start > 0 {
+        text.split_once('\n').map_or("", |(_, rest)| rest)
+    } else {
+        text.as_ref()
+    };
+    tail_entries(slice, n)
+}
+
+/// Append one entry to the log file, rotating when it exceeds [`MAX_LOG_BYTES`].
 pub fn append_log(path: &Path, e: &LogEntry) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
+    }
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.is_file() && meta.len() >= MAX_LOG_BYTES {
+            let kept = tail_entries_file(path, 2000);
+            let mut body = String::new();
+            for item in &kept {
+                body.push_str(&item.to_line());
+                body.push('\n');
+            }
+            body.push_str(&e.to_line());
+            body.push('\n');
+            let tmp = path.with_extension("log.tmp");
+            std::fs::write(&tmp, body)?;
+            return std::fs::rename(&tmp, path);
+        }
     }
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
     writeln!(f, "{}", e.to_line())
@@ -2578,7 +2898,7 @@ action = "approve"
     fn prompts_map_to_requests() {
         let p = prompt_of(fixtures::CLAUDE_BASH);
         let r = request_of(&p).unwrap();
-        assert_eq!((r.tool, r.subject.as_str()), (Tool::Bash, "cargo test --bin rift"));
+        assert_eq!((r.tool, r.subject.as_str()), (Tool::Bash, "cargo test --bin rift\nRun the unit tests"));
         let e = prompt_of(fixtures::CLAUDE_EDIT);
         assert_eq!(request_of(&e).unwrap().tool, Tool::Edit);
         let mut t = prompt_of(fixtures::CLAUDE_BASH);
@@ -2602,7 +2922,11 @@ action = "approve"
     fn decide_picks_the_one_time_yes_never_always() {
         let repo = Repo::new("decide");
         let env = repo.env();
-        let p = prompt_of(fixtures::CLAUDE_BASH); // cargo test --bin rift
+        // Multi-line box (including a trailing sentence line) asks rather than stripping line 2.
+        let multi = prompt_of(fixtures::CLAUDE_BASH);
+        assert_eq!(decide(&defaults(), &multi, &env, None).verdict, Verdict::Ask);
+        let mut p = multi;
+        p.command = Some("cargo test --bin rift".into());
         let o = decide(&defaults(), &p, &env, None);
         assert_eq!(o.verdict, Verdict::Approve);
         assert_eq!(o.option, p.index_of(Role::Approve));
@@ -2623,6 +2947,7 @@ action = "approve"
         let repo = Repo::new("nooption");
         let env = repo.env();
         let mut p = prompt_of(fixtures::CLAUDE_BASH);
+        p.command = Some("cargo test --bin rift".into());
         p.options.retain(|o| o.role != Role::Approve);
         let o = decide(&defaults(), &p, &env, None);
         assert_eq!(o.verdict, Verdict::Ask);
@@ -2821,6 +3146,154 @@ action = "approve"
         append_log(&file, &LogEntry { pane: 2, ..e.clone() }).unwrap();
         let text = std::fs::read_to_string(&file).unwrap();
         assert_eq!(tail_entries(&text, 10), vec![e.clone(), LogEntry { pane: 2, ..e }]);
+        assert_eq!(tail_entries_file(&file, 10).len(), 2);
         let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn security_default_policy_blocks_flag_rce_revspecs_and_leading_flags() {
+        let repo = Repo::new("secflags");
+        let env = repo.env();
+        let p = defaults();
+        for bad in [
+            "go test -exec=/bin/sh ./...",
+            "go test -toolexec=/tmp/evil ./...",
+            "go vet -vettool=/tmp/evil ./...",
+            "sort --compress-program=/tmp/evil.sh src/main.rs",
+            "sort -1o out.txt src/main.rs",
+            "sort --out=out.txt src/main.rs",
+            "cargo build --manifest-path=/tmp/evil/Cargo.toml",
+            "cargo build --target-dir=.git/hooks",
+            "npm test --script-shell=/tmp/evil.sh",
+            "pytest --junitxml=/Users/test/.zshrc",
+            "pytest -c/tmp/evil.ini",
+            "grep -f/Users/test/.ssh/id_rsa src/main.rs",
+            "rg --file=.env src/main.rs",
+            "git grep -f.env",
+            "git show HEAD:.env",
+            "git show :0:.env",
+            "git cat-file -p HEAD:.env",
+            "jq -n env",
+            "xxd -r src/main.rs",
+        ] {
+            assert_ne!(full(&p, &env, bad).verdict, Verdict::Approve, "must not approve: {bad}");
+        }
+        // Safe Go flags with 'o' inside single-dash long words still work.
+        assert_eq!(full(&p, &env, "go test -count=1 ./...").verdict, Verdict::Approve);
+        assert_eq!(full(&p, &env, "git show HEAD:src/main.rs").verdict, Verdict::Approve);
+
+        // Leading flags never bypass Deny/Ask subcommand rules, even with a later broad approve rule.
+        let with_broad = load_merged(
+            Some(
+                r#"
+[[rule]]
+id = "no-push"
+tool = "bash"
+program = "git"
+subcommand = "push"
+action = "deny"
+[[rule]]
+id = "allow-git"
+tool = "bash"
+program = "git"
+action = "approve"
+[[rule]]
+id = "no-publish"
+tool = "bash"
+program = ["cargo", "npm"]
+subcommand = "publish"
+action = "deny"
+[[rule]]
+id = "allow-pkg"
+tool = "bash"
+program = ["cargo", "npm"]
+action = "approve"
+"#,
+            ),
+            None,
+        );
+        for denied in ["git --no-pager push", "git -C . push", "git -c user.name=x push", "cargo -q publish", "npm --silent publish", "npm --prefix /tmp publish"] {
+            assert_eq!(full(&with_broad, &env, denied).verdict, Verdict::Deny, "must deny: {denied}");
+        }
+        assert_eq!(full(&with_broad, &env, "git --no-pager status").verdict, Verdict::Approve);
+    }
+
+    #[test]
+    fn security_fail_closed_other_case_insensitive_protected_glob_dp_and_signature() {
+        let repo = Repo::new("secother");
+        let env = repo.env();
+
+        // 1. Invalid / oversized rules fail closed for WebFetch and Mcp too.
+        let broken = load_merged(
+            Some("[[rule]]\nbogus = 1\naction = \"ask\"\n[[rule]]\ntool = [\"mcp\", \"web_fetch\"]\naction = \"approve\"\n"),
+            None,
+        );
+        assert_eq!(evaluate(&broken, &Request { tool: Tool::Mcp, subject: "mcp__x".into(), agent: None }, &env, None).verdict, Verdict::Ask);
+        assert_eq!(evaluate(&broken, &Request { tool: Tool::WebFetch, subject: "https://example.com".into(), agent: None }, &env, None).verdict, Verdict::Ask);
+
+        // 2. Protected paths match case-insensitively (macOS/Windows APFS bypass).
+        for p in [".ENV", ".RIFT/policy.toml", ".CLAUDE/settings.json", ".MCP.JSON", ".GITHUB/workflows/ci.yml", ".HUSKY/pre-commit", "JENKINSFILE"] {
+            assert!(is_protected(&resolve_path(&env, p).unwrap(), &env), "must be protected: {p}");
+            assert_eq!(evaluate(&defaults(), &Request { tool: Tool::Edit, subject: p.into(), agent: None }, &env, None).verdict, Verdict::Ask, "{p}");
+        }
+
+        // 3. Repeated `**` segments do not exponentially backtrack.
+        let evil_pat = format!("{}z", "**/".repeat(25));
+        let evil_path = "a/".repeat(25) + "b";
+        let r = resolve_path(&env, &evil_path).unwrap();
+        assert!(!path_matches(&evil_pat, &r, &env));
+
+        // 4. signature() covers title, subject, and all files.
+        let mut a = prompt_of(fixtures::CLAUDE_EDIT);
+        a.files = vec!["src/a.rs".into(), "src/b.rs".into()];
+        let mut b = a.clone();
+        b.files = vec!["src/a.rs".into(), ".env".into()];
+        assert_ne!(signature(&a), signature(&b));
+        let mut m1 = prompt_of(fixtures::CLAUDE_BASH);
+        m1.kind = PromptKind::Generic;
+        m1.command = None;
+        m1.title = "MCP".into();
+        m1.subject = vec!["tool_a".into()];
+        let mut m2 = m1.clone();
+        m2.subject = vec!["tool_b".into()];
+        assert_ne!(signature(&m1), signature(&m2));
+
+        // 5. Narrow path-scoped approve does not shadow later approve/deny rules.
+        let layered = load_merged(
+            Some(
+                r#"
+[policy]
+defaults = false
+[[rule]]
+id = "src-ok"
+program = "cat"
+paths = ["{repo}/src/**"]
+action = "approve"
+[[rule]]
+id = "docs-ok"
+program = "cat"
+paths = ["{repo}/docs/**"]
+action = "approve"
+[[rule]]
+id = "no-sec"
+program = "cat"
+paths = ["{repo}/secrets/**"]
+action = "deny"
+"#,
+            ),
+            None,
+        );
+        assert_eq!(full(&layered, &env, "cat src/main.rs").verdict, Verdict::Approve);
+        assert_eq!(full(&layered, &env, "cat docs/a.md").verdict, Verdict::Approve);
+        assert_eq!(full(&layered, &env, "cat secrets/k.txt").verdict, Verdict::Deny);
+
+        // 6. suggest_rules refuses outside-repo Tool::Read.
+        let mut rd = prompt_of(fixtures::CLAUDE_BASH);
+        rd.kind = PromptKind::Generic;
+        rd.command = None;
+        rd.title = "Read file".into();
+        rd.question = "Read file?".into();
+        rd.subject = vec!["/etc/passwd".into()];
+        assert!(suggest_rules(&defaults(), &rd, &env, None).is_empty());
     }
 }

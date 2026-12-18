@@ -115,6 +115,9 @@ pub fn parse_count(w: &str) -> Option<u64> {
         return None;
     }
     let v: f64 = num.parse().ok()?;
+    if !v.is_finite() || v < 0.0 {
+        return None;
+    }
     Some((v * mult).round() as u64)
 }
 
@@ -148,7 +151,7 @@ fn rule_tokens(line: &str, m: &mut Metrics) {
 
 /// "Token usage: total=1,234 input=1,000 (+ 5,000 cached) output=234".
 fn rule_codex_usage(line: &str, m: &mut Metrics) {
-    let low = line.to_lowercase();
+    let low = line.to_ascii_lowercase();
     if let Some(at) = low.find("total=") {
         let rest = &line[at + 6..];
         if let Some(n) = rest.split_whitespace().next().and_then(parse_count) {
@@ -168,12 +171,12 @@ fn rule_codex_usage(line: &str, m: &mut Metrics) {
 
 /// "Tokens: 1.2k sent, 340 received. Cost: $0.02 message, $0.15 session."
 fn rule_aider(line: &str, m: &mut Metrics) {
-    let low = line.to_lowercase();
+    let low = line.to_ascii_lowercase();
     if let Some(at) = low.find("tokens:") {
         let w = words(&line[at + 7..]);
         let (mut sent, mut recv) = (None, None);
         for i in 1..w.len() {
-            let t = w[i].trim_end_matches(|c: char| c == ',' || c == '.').to_lowercase();
+            let t = w[i].trim_end_matches(|c: char| c == ',' || c == '.').to_ascii_lowercase();
             if t == "sent" {
                 sent = parse_count(w[i - 1]);
             } else if t == "received" {
@@ -181,7 +184,7 @@ fn rule_aider(line: &str, m: &mut Metrics) {
             }
         }
         if sent.is_some() || recv.is_some() {
-            m.tokens = Some(sent.unwrap_or(0) + recv.unwrap_or(0));
+            m.tokens = Some(sent.unwrap_or(0).saturating_add(recv.unwrap_or(0)));
         }
     }
 }
@@ -205,7 +208,7 @@ fn rule_pi_footer(line: &str, m: &mut Metrics) {
             }
         } else if let Some((pct_part, win_part)) = tok.split_once("%/") {
             if let Ok(pct) = pct_part.parse::<f32>() {
-                if parse_count(win_part).is_some() {
+                if pct.is_finite() && parse_count(win_part).is_some() {
                     m.context_used = Some(pct.clamp(0.0, 100.0).round() as u8);
                     has_pi_marker = true;
                 }
@@ -213,7 +216,7 @@ fn rule_pi_footer(line: &str, m: &mut Metrics) {
         }
     }
     if input.is_some() || output.is_some() {
-        m.tokens = Some(input.unwrap_or(0) + output.unwrap_or(0));
+        m.tokens = Some(input.unwrap_or(0).saturating_add(output.unwrap_or(0)));
     }
     if has_pi_marker {
         if let Some(v) = w.iter().find_map(|x| parse_dollars(x)) {
@@ -245,10 +248,13 @@ fn rule_cost(line: &str, m: &mut Metrics) {
 
 /// "74% context left", "Context left until auto-compact: 12%", "6% used".
 fn rule_context(line: &str, m: &mut Metrics) {
-    let low = line.to_lowercase();
+    let low = line.to_ascii_lowercase();
     let Some(pct_at) = low.find('%') else { return };
     let digits: String = low[..pct_at].chars().rev().take_while(|c| c.is_ascii_digit() || *c == '.').collect::<Vec<_>>().into_iter().rev().collect();
     let Ok(v) = digits.parse::<f32>() else { return };
+    if !v.is_finite() {
+        return;
+    }
     let v = v.clamp(0.0, 100.0);
     let around = &low;
     let left = around.contains("left") || around.contains("remaining");
@@ -262,7 +268,7 @@ fn rule_context(line: &str, m: &mut Metrics) {
 
 /// "4h 37m until reset", "resets in 2h 10m".
 fn rule_reset(line: &str, m: &mut Metrics) {
-    let low = line.to_lowercase();
+    let low = line.to_ascii_lowercase();
     let dur = |s: &str| -> Option<String> {
         let parts: Vec<&str> = s.split_whitespace().rev().take_while(|w| is_duration_part(w)).collect();
         if parts.is_empty() { None } else { Some(parts.into_iter().rev().collect::<Vec<_>>().join(" ")) }
@@ -346,8 +352,6 @@ fn capitalize(s: &str) -> String {
 pub fn fmt_tokens(n: u64) -> String {
     if n >= 1_000_000 {
         format!("{:.1}M", n as f64 / 1_000_000.0)
-    } else if n >= 10_000 {
-        format!("{:.1}k", n as f64 / 1_000.0)
     } else if n >= 1_000 {
         format!("{:.1}k", n as f64 / 1_000.0)
     } else {
@@ -363,9 +367,11 @@ pub fn fmt_cost(c: f64) -> String {
     }
 }
 
-/// (tokens, cost, agents reporting cost) across agents.
+/// (tokens, cost) across agents.
 pub fn totals<'a>(all: impl Iterator<Item = &'a Metrics>) -> (u64, f64) {
-    all.fold((0, 0.0), |(t, c), m| (t + m.tokens.unwrap_or(0), c + m.cost.unwrap_or(0.0)))
+    all.fold((0, 0.0), |(t, c), m| {
+        (t.saturating_add(m.tokens.unwrap_or(0)), c + m.cost.filter(|x| x.is_finite()).unwrap_or(0.0))
+    })
 }
 
 // ───────────────────────────── collisions ─────────────────────────────
@@ -588,5 +594,31 @@ mod tests {
         }
         // No cwd -> no git root: nothing to compare.
         assert!(collisions(reg.sessions()).is_empty());
+    }
+
+    #[test]
+    fn utf8_case_folding_and_saturation_do_not_panic() {
+        // 'İ' (U+0130) expands 2->3 bytes in Unicode to_lowercase; must not panic slicing original line.
+        let screen = lines(
+            "İİİ Token usage: total=1,234\n\
+             İİİ Token usage: 500 total\n\
+             İİİ Tokens: 10 sent, 20 received\n\
+             İİİ 4h 37m until reset\n\
+             İİİ resets in 2h 10m",
+        );
+        let m_codex = parse_screen(Some(Codex), &screen);
+        assert_eq!(m_codex.tokens, Some(500));
+        assert_eq!(m_codex.reset_in.as_deref(), Some("2h 10m"));
+        let m_aider = parse_screen(Some(Aider), &screen);
+        assert_eq!(m_aider.tokens, Some(30));
+
+        // Huge saturated counts must saturate rather than overflow-panic.
+        let huge_aider = parse_screen(Some(Aider), &lines("Tokens: 99999999999999999999M sent, 99999999999999999999M received"));
+        assert_eq!(huge_aider.tokens, Some(u64::MAX));
+        let huge_pi = parse_screen(Some(Pi), &lines("\u{2191}99999999999999999999M \u{2193}99999999999999999999M NaN%/200k"));
+        assert_eq!(huge_pi.tokens, Some(u64::MAX));
+        assert_eq!(huge_pi.context_used, None);
+        let (tot, _) = totals([&huge_aider, &huge_pi].into_iter());
+        assert_eq!(tot, u64::MAX);
     }
 }

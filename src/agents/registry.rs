@@ -62,6 +62,10 @@ pub struct PaneObs {
 struct PaneTrack {
     next_probe: Instant,
     prev_running: bool,
+    /// True once `obs.block_running` has been observed while the current session is alive
+    /// (prevents a `DetectSource::Hook` session created before OSC 633 or inside tmux from
+    /// being exited immediately on `!obs.block_running`).
+    session_saw_block: bool,
     /// Latest probe outcome.
     probe: Probe,
     seen_bytes: u64,
@@ -76,6 +80,7 @@ impl PaneTrack {
         Self {
             next_probe: now,
             prev_running: false,
+            session_saw_block: false,
             probe: Probe::Unknown,
             seen_bytes: 0,
             seen_input: None,
@@ -291,6 +296,7 @@ impl AgentRegistry {
         t.seen_input = obs.last_input;
         t.seen_submit = obs.last_submit;
         t.scanned_bytes = u64::MAX;
+        t.session_saw_block = obs.block_running;
         idx
     }
 
@@ -355,6 +361,10 @@ impl AgentRegistry {
         let track = self.tracks.entry(obs.uid).or_insert_with(|| PaneTrack::new(now));
         let block_start = obs.block_running && !track.prev_running;
         track.prev_running = obs.block_running;
+        if obs.block_running && has_session {
+            track.session_saw_block = true;
+        }
+        let session_saw_block = track.session_saw_block;
         // Probe while something runs, when there is no shell integration to tell,
         // or to confirm a known session.
         let want_probe = obs.block_running || !obs.osc_seen || has_session;
@@ -388,7 +398,10 @@ impl AgentRegistry {
 
         match self.index_of(obs.uid) {
             Some(i) if self.sessions[i].state.is_live() => {
-                if obs.shell_exited || !running {
+                // Hook-created sessions may arrive before OSC 633 block_start (or inside tmux/subshells);
+                // keep them alive until shell exit, a hook exit, or a block that actually started and ended.
+                let hook_alive = self.sessions[i].source == DetectSource::Hook && obs.osc_seen && !obs.block_running && !session_saw_block;
+                if obs.shell_exited || (!running && !hook_alive) {
                     let fx = self.sessions[i].machine.on_exit(now, obs.last_exit.filter(|_| obs.osc_seen));
                     self.apply(i, fx);
                 } else {
@@ -1114,5 +1127,22 @@ mod tests {
         // Reload with empty custom list must clear previously registered custom agents.
         r.configure(&AgentsConfig::default());
         assert_eq!(AgentKind::parse("ephemeral"), None);
+    }
+
+    #[test]
+    fn hook_session_survives_osc_seen_without_block_running() {
+        let t0 = Instant::now();
+        let mut r = AgentRegistry::new();
+        let obs = PaneObs { uid: 7, osc_seen: true, block_running: false, ..Default::default() };
+        let ev = HookEvent { pane_id: Some(7), agent: Some(AgentKind::ClaudeCode), state: HookKind::Working, message: None, cwd: None };
+        r.observe_hook(&ev, &|id| id == 7, &|_| Some(obs.clone()), t0);
+        assert!(r.has_live(7));
+        // Subsequent observe_pane with osc_seen && !block_running must NOT kill the hook session.
+        r.observe_pane(&obs, &mut || Probe::Unknown, t0 + ms(100));
+        assert!(r.has_live(7));
+        // Once shell exits, it exits cleanly.
+        let exited = PaneObs { shell_exited: true, ..obs };
+        r.observe_pane(&exited, &mut || Probe::Unknown, t0 + ms(200));
+        assert!(!r.has_live(7));
     }
 }

@@ -412,7 +412,22 @@ const RELOAD_EVERY: Duration = Duration::from_secs(2);
 
 fn read_limited(path: &Path) -> Option<String> {
     use std::io::Read;
+    // Reject FIFOs, sockets, devices, and directories before opening so a hostile
+    // `.rift/policy.toml` FIFO in an untrusted repo can never hang the UI thread.
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    let f = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path).ok()?
+    };
+    #[cfg(not(unix))]
     let f = std::fs::File::open(path).ok()?;
+    if !f.metadata().ok()?.is_file() {
+        return None;
+    }
     let mut buf = Vec::new();
     f.take(policy::MAX_POLICY_BYTES as u64 + 1).read_to_end(&mut buf).ok()?;
     Some(String::from_utf8_lossy(&buf).into_owned())
@@ -485,6 +500,7 @@ impl Host {
         let user = self.user_text(now);
         let key = root.unwrap_or("").to_string();
         let mut repo_text: Option<String> = None;
+        let mut repo_hash: Option<String> = None;
         let mut need: Option<TrustNeed> = None;
         if let Some(r) = root {
             let stale = self.repos.get(r).map_or(true, |f| now.saturating_duration_since(f.checked) >= RELOAD_EVERY);
@@ -500,13 +516,13 @@ impl Host {
             if let Some(t) = text {
                 if self.trust().is_trusted(r, &hash) {
                     repo_text = Some(t.clone());
+                    repo_hash = Some(hash);
                 } else if self.asked.insert((r.to_string(), hash.clone())) {
                     let changed = self.trust().trusted_other(r, &hash);
                     need = Some(TrustNeed { root: r.to_string(), hash: hash.clone(), changed, summary: summarize(&t) });
                 }
             }
         }
-        let repo_hash = repo_text.as_deref().map(|t| policy::sha256_hex(t.as_bytes()));
         let fresh = self.merged.get(&key).is_some_and(|(g, h, _)| *g == self.user_gen && *h == repo_hash);
         if !fresh {
             let p = Arc::new(policy::load_merged(user.as_deref(), repo_text.as_deref()));
@@ -629,8 +645,7 @@ const LOG_VIEW_MAX: usize = 400;
 
 impl PolicyLog {
     pub fn open(&mut self, file: &Path) {
-        let text = std::fs::read_to_string(file).unwrap_or_default();
-        self.entries = policy::tail_entries(&text, LOG_VIEW_MAX);
+        self.entries = policy::tail_entries_file(file, LOG_VIEW_MAX);
         self.visible = true;
         self.scroll = 0;
     }
@@ -900,10 +915,21 @@ pub fn tick(app: &mut App, now: Instant) {
 fn fire(app: &mut App, uid: usize, pend: Pending, now: Instant) {
     let Some(s) = sessions(app).into_iter().find(|s| s.uid == uid) else { return };
     let typed_since = app.pane_ref(uid).and_then(|p| p.act.last_input).is_some_and(|t| t > pend.started);
-    let info = app.win.agents_ui.info.get(&uid).cloned().unwrap_or_default();
-    let prompt = info.prompt.clone().filter(|_| info.settled);
+    // Re-parse the live screen rather than relying on cached `info.prompt` (stale up to 250ms).
+    let lines = app.pane_ref(uid).map(|pane| super::runtime::screen_lines(&pane.terminal));
+    let mut live = lines.as_ref().and_then(|l| super::prompt::parse(Some(s.kind), l));
+    let settled = live.as_ref().zip(lines.as_ref()).is_some_and(|(p, l)| super::prompt::at_bottom(l, p));
+    if let Some(p) = &mut live {
+        p.agent = p.agent.or(Some(s.kind));
+    }
+    let prompt = live.filter(|_| settled);
     let current_sig = prompt.as_ref().map(policy::signature);
+    let info = app.win.agents_ui.info.get(&uid).cloned().unwrap_or_default();
     let fresh = prompt.as_ref().and_then(|p| {
+        // Only trust cached `info.risk` when it was computed for the exact same command.
+        if info.prompt.as_ref().and_then(|old| old.command.as_deref()) != p.command.as_deref() {
+            return None;
+        }
         let sev = severity_of(&info.risk)?;
         let root = s.root.clone().or_else(|| s.cwd.clone());
         let loaded = app.agents_rt.auto_host.policy_for(root.as_deref(), now);
@@ -1050,6 +1076,18 @@ pub const STARTER: &str = r##"# Rift auto-approval policy (Mission Control autop
 # action = "deny"
 "##;
 
+/// Build a shell-agnostic editor command line (resolves `$EDITOR`/`$VISUAL` in Rust
+/// rather than POSIX `${EDITOR:-vi}`, which is a syntax error in `fish` and `csh`).
+pub(crate) fn editor_command(path: &Path, editor_env: Option<&str>, visual_env: Option<&str>) -> String {
+    let editor = editor_env
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .or_else(|| visual_env.map(str::trim).filter(|e| !e.is_empty()))
+        .unwrap_or("vi");
+    let quoted = format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
+    format!("{editor} {quoted}")
+}
+
 /// Open the user's policy in `$EDITOR` in a new pane (creating a starter file first).
 pub fn edit_policy(app: &mut App) {
     let path = app.agents_rt.auto_host.paths.policy.clone();
@@ -1061,8 +1099,9 @@ pub fn edit_policy(app: &mut App) {
             return toast(app, format!("Could not create {}: {e}", path.display()));
         }
     }
-    let quoted = format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
-    let cmd = format!("${{EDITOR:-vi}} {quoted}");
+    let editor_env = std::env::var("EDITOR").ok();
+    let visual_env = std::env::var("VISUAL").ok();
+    let cmd = editor_command(&path, editor_env.as_deref(), visual_env.as_deref());
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
     super::runtime::open_command_tab(app, &dir, "policy.toml", cmd);
     app.agents_rt.auto_host.invalidate();
@@ -1079,7 +1118,11 @@ pub fn mcp_decision(app: &mut App, pane_id: usize, command: &str, cwd: Option<&s
     if !enabled {
         return McpAuto::Ask;
     }
-    let root = owner.as_ref().and_then(|o| o.2.clone()).or_else(|| cwd.map(str::to_string));
+    let root = owner
+        .as_ref()
+        .and_then(|o| o.2.clone())
+        .or_else(|| cwd.and_then(|c| super::git::repo_info(Path::new(c)).map(|g| g.root.to_string_lossy().into_owned())))
+        .or_else(|| cwd.map(str::to_string));
     let loaded = app.agents_rt.auto_host.policy_for(root.as_deref(), Instant::now());
     if let Some(msg) = app.agents_rt.auto_host.take_errors(&loaded.policy) {
         toast(app, msg);
@@ -1624,5 +1667,26 @@ mod tests {
         let un: String = STARTER.lines().map(|l| l.strip_prefix("# ").unwrap_or(l)).collect::<Vec<_>>().join("\n");
         let p = policy::parse_policy(&un.replace("0 = answer immediately", ""), policy::Source::User, "starter");
         assert!(p.rules.len() == 2 && p.rules.iter().all(|r| r.invalid.is_none()), "{:?} {:?}", p.errors, p.rules.iter().map(|r| &r.invalid).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn editor_command_is_fish_safe_and_resolves_env() {
+        let p = Path::new("/tmp/policy.toml");
+        assert_eq!(editor_command(p, Some("nvim"), None), "nvim '/tmp/policy.toml'");
+        assert_eq!(editor_command(p, Some(""), Some("code --wait")), "code --wait '/tmp/policy.toml'");
+        assert_eq!(editor_command(p, None, None), "vi '/tmp/policy.toml'");
+        assert!(!editor_command(p, None, None).contains("${"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_limited_rejects_fifo_without_blocking() {
+        let dir = scratch("fifo");
+        let fifo = dir.join("policy.toml");
+        let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: valid NUL-terminated path passed to mkfifo.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        assert!(read_limited(&fifo).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -600,11 +600,21 @@ impl Machine {
     pub fn next_deadline(&self) -> Option<Instant> {
         let base = match self.state {
             AgentState::Working => {
-                let limit = if self.hooked { self.timing.hooked_idle } else { self.timing.quiet_idle };
-                Some(self.last_activity + limit)
+                if self.screen_busy || self.title_hint == Some(true) {
+                    None
+                } else {
+                    let limit = if self.hooked { self.timing.hooked_idle } else { self.timing.quiet_idle };
+                    Some(self.last_activity + limit)
+                }
             }
-            AgentState::Starting => Some(self.last_activity + self.timing.startup_quiet),
-            AgentState::WaitingForUser => self.prompt_gone_at.map(|g| g + self.timing.waiting_clear),
+            AgentState::Starting => {
+                if self.activity_seen {
+                    Some((self.last_activity + self.timing.startup_quiet).min(self.since + self.timing.startup_max))
+                } else {
+                    Some(self.since + self.timing.startup_max)
+                }
+            }
+            AgentState::WaitingForUser => self.prompt_gone_at.map(|g| g.max(self.last_activity) + self.timing.waiting_clear),
             AgentState::Idle => None,
             AgentState::Done { .. } | AgentState::Error => return None,
         };
@@ -1059,6 +1069,24 @@ mod tests {
         m.on_hook(t0, HookKind::Working, None);
         assert!(m.next_deadline().unwrap() > t0 + Duration::from_secs(60));
         m.on_exit(t0, Some(0));
+        assert_eq!(m.next_deadline(), None);
+    }
+
+    #[test]
+    fn next_deadline_avoids_past_busy_wake_in_working_and_starting() {
+        let t0 = Instant::now();
+        let mut m = Machine::new(t0);
+        // Silent Starting waits for startup_max (not startup_quiet).
+        assert_eq!(m.next_deadline(), Some(t0 + m.timing.startup_max));
+        // Working with screen_busy or title_hint=Some(true) returns None (no expired busy wake).
+        m.on_user_input(t0, true);
+        m.on_activity(t0 + ms(10), 10);
+        assert_eq!(m.state, AgentState::Working);
+        m.on_screen_busy(t0 + ms(50), true);
+        assert_eq!(m.next_deadline(), None);
+        m.on_screen_busy(t0 + ms(60), false);
+        assert!(m.next_deadline().is_some());
+        m.on_title_hint(t0 + ms(70), Some(true));
         assert_eq!(m.next_deadline(), None);
     }
 }
