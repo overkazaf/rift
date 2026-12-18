@@ -108,8 +108,20 @@ pub struct AppMenuBar {
 
 impl AppMenuBar {
     pub fn new() -> Self {
+        Self::with_keymap(&crate::app::keymap::Keymap::default())
+    }
+
+    /// Build the native menu bar honoring platform conventions and user
+    /// `[keybindings]` overrides without stealing shell control keys (`Ctrl+D`,
+    /// `Ctrl+F`) on Linux/Windows or modal keys (`Cmd+D`, `Cmd+F`) on macOS.
+    pub fn with_keymap(keymap: &crate::app::keymap::Keymap) -> Self {
+        use crate::app::keymap::Action;
         let menu = Menu::new();
         let mut actions = HashMap::new();
+        let label_sc = |name: &str, act: Action| -> String {
+            let sc = keymap.label_for(act);
+            if sc.is_empty() { name.to_string() } else { format!("{name}  {sc}") }
+        };
 
         // ── App menu (macOS) ──
         let app_menu = Submenu::new("rift", true);
@@ -129,7 +141,13 @@ impl AppMenuBar {
                 icon: None,
             }),
         );
-        let prefs = MenuItem::new("Preferences...", true, accel("CmdOrCtrl+,"));
+        // Use Cmd+, on macOS and Ctrl+Shift+, on Linux/Windows (never steals Ctrl+,).
+        let prefs_accel = if cfg!(target_os = "macos") {
+            accel_for_action(keymap, Action::Preferences).or_else(|| accel("CmdOrCtrl+,"))
+        } else {
+            accel_for_action(keymap, Action::Preferences).or_else(|| accel("Ctrl+Shift+,"))
+        };
+        let prefs = MenuItem::new("Preferences\u{2026}", true, prefs_accel);
         actions.insert(prefs.id().clone(), MenuAction::Preferences);
 
         // Custom Quit item (never calls NSApp.terminate: directly) so Quit can
@@ -153,15 +171,29 @@ impl AppMenuBar {
         let new_tab = MenuItem::new(
             "New Tab",
             true,
-            if cfg!(target_os = "macos") { accel("CmdOrCtrl+T") } else { accel("CmdOrCtrl+Shift+T") },
+            accel_for_action(keymap, Action::NewTab).or_else(|| {
+                if cfg!(target_os = "macos") { accel("CmdOrCtrl+T") } else { accel("Ctrl+Shift+T") }
+            }),
         );
-        let close_tab = MenuItem::new("Close Tab", true, accel("CmdOrCtrl+Shift+W"));
+        let close_tab = MenuItem::new(
+            "Close Tab",
+            true,
+            accel_for_action(keymap, Action::CloseTab).or_else(|| accel("CmdOrCtrl+Shift+W")),
+        );
         // Shortcut shown in the label only: Cmd+N is also the chat composer's
         // "new chat" while it has focus, so the OS menu must not swallow it.
         let new_window = MenuItem::new(if cfg!(target_os = "macos") { "New Window  \u{2318}N" } else { "New Window" }, true, None::<Accelerator>);
         let close_window = MenuItem::new(if cfg!(target_os = "macos") { "Close Window  \u{2325}\u{2318}W" } else { "Close Window" }, true, None::<Accelerator>);
-        let ssh = MenuItem::new("SSH Connect...", true, accel("CmdOrCtrl+Shift+S"));
-        let rec = MenuItem::new("Toggle Recording", true, accel("CmdOrCtrl+Shift+R"));
+        let ssh = MenuItem::new(
+            "SSH Connect\u{2026}",
+            true,
+            accel_for_action(keymap, Action::Ssh).or_else(|| accel("CmdOrCtrl+Shift+S")),
+        );
+        let rec = MenuItem::new(
+            "Toggle Recording",
+            true,
+            accel_for_action(keymap, Action::Recording).or_else(|| accel("CmdOrCtrl+Shift+R")),
+        );
 
         actions.insert(new_tab.id().clone(), MenuAction::NewTab);
         actions.insert(close_tab.id().clone(), MenuAction::CloseTab);
@@ -184,7 +216,9 @@ impl AppMenuBar {
 
         // ── Edit menu ──
         let edit_menu = Submenu::new("Edit", true);
-        let find = MenuItem::new("Find...", true, accel("CmdOrCtrl+F"));
+        // Find shortcut shown in label only so native menus never steal Ctrl+F on
+        // Linux/Windows or hijack Cmd+F inside modals/chat on macOS.
+        let find = MenuItem::new(label_sc("Find\u{2026}", Action::Search), true, None::<Accelerator>);
         actions.insert(find.id().clone(), MenuAction::Find);
         let clear_buffer = MenuItem::new("Clear Buffer", true, accel_mac("CmdOrCtrl+Alt+K"));
         actions.insert(clear_buffer.id().clone(), MenuAction::ClearBuffer);
@@ -204,7 +238,10 @@ impl AppMenuBar {
 
         // ── View menu ──
         let view_menu = Submenu::new("View", true);
-        let fullscreen = MenuItem::new("Toggle Full Screen", true, accel("Ctrl+CmdOrCtrl+F"));
+        // Avoid duplicate Ctrl on Linux/Windows and duplicate full-screen shortcut on macOS
+        // (Window > Enter Full Screen already owns ^⌘F on macOS).
+        let fullscreen_accel = if cfg!(target_os = "macos") { None } else { accel("F11") };
+        let fullscreen = MenuItem::new("Toggle Full Screen", true, fullscreen_accel);
         let zoom_in = MenuItem::new("Zoom In", true, accel("CmdOrCtrl+="));
         let zoom_out = MenuItem::new("Zoom Out", true, accel("CmdOrCtrl+-"));
         let zoom_reset = MenuItem::new("Reset Zoom", true, accel("CmdOrCtrl+0"));
@@ -243,32 +280,33 @@ impl AppMenuBar {
         let _ = effects_menu.append(&PredefinedMenuItem::separator());
         let _ = effects_menu.append(&no_fx);
 
-        // Panes submenu. Shortcuts are shown in the label text only: menu
-        // accelerators would be swallowed by macOS before the key handler.
+        // Panes submenu. Shortcuts are shown in the label text only (no native
+        // accelerators so AppKit/GTK never swallow pane chords inside modals),
+        // and macOS glyphs are hidden on non-macOS platforms.
         let panes_menu = Submenu::new("Panes", true);
-        let pane_items: Vec<(&str, PaneCmd)> = vec![
-            ("Split Right  \u{2318}D", PaneCmd::SplitRight),
-            ("Split Down  \u{21e7}\u{2318}D", PaneCmd::SplitDown),
-            ("Close Pane  \u{2318}W", PaneCmd::ClosePane),
-            ("Zoom Pane  \u{21e7}\u{2318}\u{21a9}", PaneCmd::Zoom),
-            ("Equalize Panes  \u{2303}\u{2318}=", PaneCmd::Equalize),
-            ("Next Pane  \u{2318}]", PaneCmd::FocusNext),
-            ("Previous Pane  \u{2318}[", PaneCmd::FocusPrev),
-            ("Focus Left  \u{2325}\u{2318}\u{2190}", PaneCmd::Focus(Direction::Left)),
-            ("Focus Right  \u{2325}\u{2318}\u{2192}", PaneCmd::Focus(Direction::Right)),
-            ("Focus Up  \u{2325}\u{2318}\u{2191}", PaneCmd::Focus(Direction::Up)),
-            ("Focus Down  \u{2325}\u{2318}\u{2193}", PaneCmd::Focus(Direction::Down)),
-            ("Swap Left  \u{21e7}\u{2303}\u{2318}\u{2190}", PaneCmd::Swap(Direction::Left)),
-            ("Swap Right  \u{21e7}\u{2303}\u{2318}\u{2192}", PaneCmd::Swap(Direction::Right)),
-            ("Swap Up  \u{21e7}\u{2303}\u{2318}\u{2191}", PaneCmd::Swap(Direction::Up)),
-            ("Swap Down  \u{21e7}\u{2303}\u{2318}\u{2193}", PaneCmd::Swap(Direction::Down)),
+        let pane_items: Vec<(String, PaneCmd)> = vec![
+            (pane_menu_label("Split Right", "\u{2318}D", &keymap.label_for(Action::SplitRight)), PaneCmd::SplitRight),
+            (pane_menu_label("Split Down", "\u{21e7}\u{2318}D", &keymap.label_for(Action::SplitDown)), PaneCmd::SplitDown),
+            (pane_menu_label("Close Pane", "\u{2318}W", "Super+W"), PaneCmd::ClosePane),
+            (pane_menu_label("Zoom Pane", "\u{21e7}\u{2318}\u{21a9}", "Super+Shift+Enter"), PaneCmd::Zoom),
+            (pane_menu_label("Equalize Panes", "\u{2303}\u{2318}=", "Super+Ctrl+="), PaneCmd::Equalize),
+            (pane_menu_label("Next Pane", "\u{2318}]", "Super+]"), PaneCmd::FocusNext),
+            (pane_menu_label("Previous Pane", "\u{2318}[", "Super+["), PaneCmd::FocusPrev),
+            (pane_menu_label("Focus Left", "\u{2325}\u{2318}\u{2190}", "Alt+Left"), PaneCmd::Focus(Direction::Left)),
+            (pane_menu_label("Focus Right", "\u{2325}\u{2318}\u{2192}", "Alt+Right"), PaneCmd::Focus(Direction::Right)),
+            (pane_menu_label("Focus Up", "\u{2325}\u{2318}\u{2191}", "Alt+Up"), PaneCmd::Focus(Direction::Up)),
+            (pane_menu_label("Focus Down", "\u{2325}\u{2318}\u{2193}", "Alt+Down"), PaneCmd::Focus(Direction::Down)),
+            (pane_menu_label("Swap Left", "\u{21e7}\u{2303}\u{2318}\u{2190}", "Super+Ctrl+Shift+Left"), PaneCmd::Swap(Direction::Left)),
+            (pane_menu_label("Swap Right", "\u{21e7}\u{2303}\u{2318}\u{2192}", "Super+Ctrl+Shift+Right"), PaneCmd::Swap(Direction::Right)),
+            (pane_menu_label("Swap Up", "\u{21e7}\u{2303}\u{2318}\u{2191}", "Super+Ctrl+Shift+Up"), PaneCmd::Swap(Direction::Up)),
+            (pane_menu_label("Swap Down", "\u{21e7}\u{2303}\u{2318}\u{2193}", "Super+Ctrl+Shift+Down"), PaneCmd::Swap(Direction::Down)),
         ];
         for (i, (label, cmd)) in pane_items.iter().enumerate() {
             // Separators between: splits | zoom/equalize | cycle | focus | swap
             if matches!(i, 3 | 5 | 7 | 11) {
                 let _ = panes_menu.append(&PredefinedMenuItem::separator());
             }
-            let item = MenuItem::new(*label, true, None::<Accelerator>);
+            let item = MenuItem::new(label, true, None::<Accelerator>);
             actions.insert(item.id().clone(), MenuAction::Pane(*cmd));
             let _ = panes_menu.append(&item);
         }
@@ -316,13 +354,15 @@ impl AppMenuBar {
         ]);
 
         // ── Terminal menu ──
+        // Never bind `CmdOrCtrl+D` as a native accelerator (steals Ctrl+D EOF
+        // on Linux/Windows and hijacks Cmd+D inside modals on macOS).
         let term_menu = Submenu::new("Terminal", true);
-        let split_h = MenuItem::new("Split Right", true, accel("CmdOrCtrl+D"));
-        let split_v = MenuItem::new("Split Down", true, None);
-        let hud = MenuItem::new("Toggle HUD", true, accel("CmdOrCtrl+Shift+H"));
+        let split_h = MenuItem::new(label_sc("Split Right", Action::SplitRight), true, None::<Accelerator>);
+        let split_v = MenuItem::new(label_sc("Split Down", Action::SplitDown), true, None::<Accelerator>);
+        let hud = MenuItem::new("Toggle HUD", true, accel_for_action(keymap, Action::Hud).or_else(|| accel("CmdOrCtrl+Shift+H")));
         let timewarp = MenuItem::new("Time Warp", true, None::<Accelerator>);
-        let broadcast = MenuItem::new("Toggle Broadcast", true, accel("CmdOrCtrl+Alt+I"));
-        let compare = MenuItem::new("Compare Output", true, accel("CmdOrCtrl+Shift+K"));
+        let broadcast = MenuItem::new("Toggle Broadcast", true, accel_for_action(keymap, Action::Broadcast).or_else(|| accel("CmdOrCtrl+Alt+I")));
+        let compare = MenuItem::new("Compare Output", true, accel_for_action(keymap, Action::CompareOutput).or_else(|| accel("CmdOrCtrl+Shift+K")));
 
         actions.insert(split_h.id().clone(), MenuAction::SplitH);
         actions.insert(split_v.id().clone(), MenuAction::SplitV);
@@ -416,7 +456,7 @@ impl AppMenuBar {
         let agents_menu = Submenu::new("Agents", true);
         let mc = MenuItem::new("Mission Control", true, accel("CmdOrCtrl+Shift+;"));
         let next_att = MenuItem::new("Next Agent Needing Attention", true, accel("CmdOrCtrl+Shift+."));
-        let new_agent = MenuItem::new("New Agent...", true, None::<Accelerator>);
+        let new_agent = MenuItem::new("New Agent\u{2026}", true, None::<Accelerator>);
         let layout22 = MenuItem::new("Agent Layout: 2\u{d7}2", true, None::<Accelerator>);
         actions.insert(mc.id().clone(), MenuAction::AgentMissionControl);
         actions.insert(next_att.id().clone(), MenuAction::AgentNextAttention);
@@ -539,4 +579,59 @@ fn accel(s: &str) -> Option<Accelerator> {
 /// control keys (Ctrl+R history, Ctrl+W, Ctrl+L, Ctrl+[ = ESC).
 fn accel_mac(s: &str) -> Option<Accelerator> {
     if cfg!(target_os = "macos") { accel(s) } else { None }
+}
+
+/// Convert a keymap action's primary shortcut into a safe native OS menu
+/// accelerator, skipping bare `Ctrl+<key>` chords on non-macOS so the OS menu
+/// never steals shell control sequences (`Ctrl+D` EOF, `Ctrl+F`, `Ctrl+R`, ...).
+fn accel_for_action(keymap: &crate::app::keymap::Keymap, action: crate::app::keymap::Action) -> Option<Accelerator> {
+    let label = keymap.label_for(action);
+    accel_from_display_label(&label, cfg!(target_os = "macos"))
+}
+
+fn accel_from_display_label(label: &str, is_mac: bool) -> Option<Accelerator> {
+    if label.is_empty() {
+        return None;
+    }
+    let has_ctrl = label.contains("Ctrl+");
+    let has_shift = label.contains("Shift+");
+    let has_alt = label.contains("Alt+");
+    let has_super = label.contains("Cmd+") || label.contains("Super+");
+    // Never bind bare Ctrl+<key> without Shift/Alt/Super on Linux/Windows.
+    if !is_mac && has_ctrl && !has_shift && !has_alt && !has_super {
+        return None;
+    }
+    let mapped = label.replace("Cmd+", "Super+");
+    mapped.parse().ok()
+}
+
+fn pane_menu_label(name: &str, mac_glyphs: &str, other_label: &str) -> String {
+    pane_menu_label_for(name, mac_glyphs, other_label, cfg!(target_os = "macos"))
+}
+
+fn pane_menu_label_for(name: &str, mac_glyphs: &str, other_label: &str, is_mac: bool) -> String {
+    if is_mac {
+        format!("{name}  {mac_glyphs}")
+    } else if other_label.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name}  {other_label}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_macos_menubar_never_steals_bare_ctrl_and_hides_mac_glyphs() {
+        assert!(accel_from_display_label("Ctrl+D", false).is_none(), "must never steal Ctrl+D EOF");
+        assert!(accel_from_display_label("Ctrl+F", false).is_none(), "must never steal Ctrl+F");
+        assert!(accel_from_display_label("Ctrl+Shift+F", false).is_some());
+        let lbl = pane_menu_label_for("Split Right", "\u{2318}D", "Super+D", false);
+        assert!(!lbl.contains('\u{2318}') && !lbl.contains('\u{2325}'));
+        assert_eq!(lbl, "Split Right  Super+D");
+        let mac = pane_menu_label_for("Split Right", "\u{2318}D", "Super+D", true);
+        assert!(mac.contains('\u{2318}'));
+    }
 }

@@ -41,6 +41,17 @@ impl ToastSeverity {
             ToastSeverity::Danger => "\u{2717}",
         }
     }
+
+    /// Relative display priority so routine Info/Success toasts never silently
+    /// clobber an active Warning/Danger security notice.
+    pub fn priority(self) -> u8 {
+        match self {
+            ToastSeverity::Info => 0,
+            ToastSeverity::Success => 1,
+            ToastSeverity::Warning => 2,
+            ToastSeverity::Danger => 3,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -61,11 +72,13 @@ impl Toast {
     }
 }
 
-/// Per-window toast manager (latest toast replaces current; auto-dismisses on
-/// timer with exact wakeup deadline so idle CPU stays at 0).
+/// Per-window toast manager (auto-dismisses on timer with exact wakeup deadline
+/// so idle CPU stays at 0; lower-severity toasts queue behind unexpired
+/// Warning/Danger notices instead of clobbering them).
 #[derive(Default)]
 pub struct ToastManager {
     current: Option<Toast>,
+    pending: Option<Toast>,
 }
 
 impl ToastManager {
@@ -82,7 +95,23 @@ impl ToastManager {
         if message.trim().is_empty() {
             return;
         }
-        self.current = Some(Toast { message, severity, shown_at: now, ttl });
+        let next = Toast { message, severity, shown_at: now, ttl };
+        if let Some(cur) = &self.current {
+            if !cur.is_expired(now) && severity.priority() < cur.severity.priority() {
+                // Keep higher-priority warning/danger visible; queue the lower-priority
+                // toast to show once it expires.
+                if self.pending.as_ref().is_none_or(|p| severity.priority() >= p.severity.priority()) {
+                    self.pending = Some(next);
+                }
+                return;
+            }
+        }
+        self.current = Some(next);
+    }
+
+    /// Show a non-expiring (long-TTL) toast for deterministic headless renders.
+    pub fn show_pinned(&mut self, message: impl Into<String>, severity: ToastSeverity) {
+        self.show_with_ttl(message, severity, Duration::from_secs(3600), Instant::now());
     }
 
     pub fn info(&mut self, message: impl Into<String>) {
@@ -103,6 +132,7 @@ impl ToastManager {
 
     pub fn clear(&mut self) {
         self.current = None;
+        self.pending = None;
     }
 
     pub fn active(&self) -> Option<&Toast> {
@@ -117,13 +147,21 @@ impl ToastManager {
         self.active().is_some()
     }
 
-    /// Expire the toast if due. Returns `(changed, next_deadline)` so the event
-    /// loop only redraws on expiry and sleeps until `next_deadline`.
+    /// Expire the toast if due (promoting any queued lower-severity toast).
+    /// Returns `(changed, next_deadline)` so the event loop only redraws on
+    /// expiry and sleeps until `next_deadline`.
     pub fn tick(&mut self, now: Instant) -> (bool, Option<Instant>) {
         match &self.current {
             Some(t) if t.is_expired(now) => {
-                self.current = None;
-                (true, None)
+                if let Some(mut next) = self.pending.take() {
+                    next.shown_at = now;
+                    let deadline = next.expires_at();
+                    self.current = Some(next);
+                    (true, Some(deadline))
+                } else {
+                    self.current = None;
+                    (true, None)
+                }
             }
             Some(t) => (false, Some(t.expires_at())),
             None => (false, None),
@@ -171,13 +209,17 @@ pub fn wrap_toast_lines(msg: &str, max_cols: usize, max_lines: usize) -> Vec<Str
         }
         // Would overflow current line.
         if lines.len() + 1 == max_lines {
-            // Final allowed line: append as much as fits + ellipsis.
+            // Final allowed line: append as much as fits + mandatory ellipsis.
             if !cur.is_empty() && cur_cols + 2 <= max_cols {
                 cur.push(' ');
                 cur_cols += 1;
             }
             let budget = max_cols.saturating_sub(1);
-            let mut out = if cur_cols <= budget { cur } else { ellipsize_cells(&cur, max_cols) };
+            let mut out = if cur_cols <= budget {
+                cur
+            } else {
+                force_ellipsize_cells(&cur, max_cols)
+            };
             let mut cols: usize = out.chars().map(|c| c.width().unwrap_or(0)).sum();
             if cols <= budget && !out.ends_with('\u{2026}') {
                 for c in word.chars() {
@@ -223,7 +265,7 @@ pub fn wrap_toast_lines(msg: &str, max_cols: usize, max_lines: usize) -> Vec<Str
                     cur.push_str(head);
                     cur_cols = cols;
                 } else if lines.len() + 1 == max_lines {
-                    lines.push(ellipsize_cells(head, max_cols));
+                    lines.push(force_ellipsize_cells(head, max_cols));
                     return lines;
                 } else {
                     lines.push(head.to_string());
@@ -237,14 +279,10 @@ pub fn wrap_toast_lines(msg: &str, max_cols: usize, max_lines: usize) -> Vec<Str
     lines
 }
 
-fn ellipsize_cells(s: &str, max_cols: usize) -> String {
+fn force_ellipsize_cells(s: &str, max_cols: usize) -> String {
     use unicode_width::UnicodeWidthChar;
     if max_cols == 0 {
         return String::new();
-    }
-    let total: usize = s.chars().map(|c| c.width().unwrap_or(0)).sum();
-    if total <= max_cols {
-        return s.to_string();
     }
     let budget = max_cols.saturating_sub(1);
     let mut out = String::new();
@@ -277,14 +315,15 @@ pub fn render_toast(
     let tk = Tokens::new(theme, font.cell_width.max(1), font.cell_height.max(1));
     let mut cx = Ctx::new(buffer, width, height, font, &tk);
 
-    let margin = tk.sp.lg;
-    let max_box_w = width.saturating_sub(2 * margin).max(tk.cw * 8);
+    let margin = tk.sp.lg.min(width / 8);
+    let max_box_w = width.saturating_sub(2 * margin).min(width);
     let icon_gap = tk.cw * 2 + tk.sp.sm;
     let pad_x = tk.sp.md;
-    let pad_y = tk.sp.sm;
+    let pad_y = tk.sp.xs;
     let stripe_w = (3 * tk.scale).max(3);
-    let inner_max_w = max_box_w.saturating_sub(2 * pad_x + icon_gap + stripe_w);
-    let max_cols = (inner_max_w / tk.cw.max(1)).clamp(4, 72);
+    let chrome_w = 2 * pad_x + icon_gap + stripe_w;
+    let inner_max_w = max_box_w.saturating_sub(chrome_w);
+    let max_cols = (inner_max_w / tk.cw.max(1)).clamp(1, 72);
 
     let lines = wrap_toast_lines(message, max_cols, 2);
     let text_cols = lines
@@ -292,11 +331,15 @@ pub fn render_toast(
         .map(|l| l.chars().map(|c| c.width().unwrap_or(0)).sum::<usize>())
         .max()
         .unwrap_or(1);
-    let box_w = (text_cols * tk.cw + 2 * pad_x + icon_gap + stripe_w).min(max_box_w);
-    let box_h = (lines.len() * tk.row_h + 2 * pad_y).min(height.saturating_sub(margin));
+    let box_w = (text_cols * tk.cw + chrome_w).min(max_box_w);
+    let box_h = (lines.len() * tk.row_h + 2 * pad_y).min(height.saturating_sub(2 * tk.sp.xs));
+    if box_w < chrome_w / 2 || box_h < tk.ch {
+        return;
+    }
 
     let x = width.saturating_sub(box_w) / 2;
-    let y = height.saturating_sub(box_h + tk.sp.xl);
+    // Hug the bottom edge cleanly below modal footers and below `spinner_toast`.
+    let y = height.saturating_sub(box_h + tk.sp.xs);
     let r = Rect::new(x, y, box_w, box_h);
 
     let tone = severity.tone();
@@ -309,13 +352,17 @@ pub fn render_toast(
     cx.fill_rrect(bar, tk.radius_sm, accent);
 
     let icon_x = bar.right() + tk.sp.sm;
-    let icon_y = cx.text_y(r.y + pad_y, tk.row_h);
+    let icon_y = cx.text_y(r.y + pad_y, tk.row_h.min(r.h.saturating_sub(2 * pad_y)));
     cx.text(icon_x, icon_y, severity.icon(), accent);
 
     let tx = icon_x + tk.cw + tk.sp.sm;
+    let avail_w = r.right().saturating_sub(tx + pad_x);
     let mut ty = r.y + pad_y;
     for line in &lines {
-        cx.line(tx, ty, line, tk.text);
+        if ty + tk.row_h > r.bottom() {
+            break;
+        }
+        cx.line_fit(tx, ty, avail_w, line, tk.text);
         ty += tk.row_h;
     }
 }
@@ -353,6 +400,27 @@ mod tests {
         let cjk = wrap_toast_lines("已复制终端输出内容到系统剪贴板", 10, 2);
         assert!(!cjk.is_empty());
         assert!(cjk.len() <= 2);
+        // Exact-width overflow on final line MUST still append ellipsis.
+        let exact = wrap_toast_lines("1234567890 extra", 10, 1);
+        assert_eq!(exact.len(), 1);
+        assert!(exact[0].ends_with('\u{2026}'), "expected ellipsis on exact-width overflow, got {:?}", exact);
+    }
+
+    #[test]
+    fn info_toast_does_not_clobber_active_warning_or_danger() {
+        let mut mgr = ToastManager::new();
+        let t0 = Instant::now();
+        mgr.show_with_ttl("OSC 52 blocked", ToastSeverity::Warning, Duration::from_secs(3), t0);
+        mgr.show_with_ttl("Copied", ToastSeverity::Info, Duration::from_secs(2), t0 + Duration::from_millis(200));
+        assert_eq!(mgr.active_at(t0 + Duration::from_millis(500)).unwrap().message, "OSC 52 blocked");
+        // After warning expires, the queued info toast surfaces.
+        let (changed, next) = mgr.tick(t0 + Duration::from_secs(3));
+        assert!(changed);
+        assert!(next.is_some());
+        assert_eq!(mgr.active_at(t0 + Duration::from_secs(3)).unwrap().message, "Copied");
+        // Danger still overrides Warning immediately.
+        mgr.show_with_ttl("Danger!", ToastSeverity::Danger, Duration::from_secs(3), t0 + Duration::from_secs(3));
+        assert_eq!(mgr.active_at(t0 + Duration::from_secs(3)).unwrap().message, "Danger!");
     }
 
     #[test]

@@ -57,9 +57,15 @@ pub struct ConfirmRequest {
 pub enum ConfirmKey {
     Left,
     Right,
+    #[allow(dead_code)]
+    ShiftTab,
+    #[allow(dead_code)]
+    ScrollUp,
+    #[allow(dead_code)]
+    ScrollDown,
     Enter,
     Escape,
-    /// `1`..`9` selects (and confirms) that button.
+    /// `1`..`9` selects (and confirms) that button (subject to `ENTER_GUARD`).
     Digit(usize),
 }
 
@@ -70,6 +76,14 @@ pub struct ConfirmModal {
     shown_at: Option<Instant>,
     /// Button rectangles from the last render (for mouse hit-testing).
     rects: Vec<Rect>,
+    /// Panel rectangle from the last render (for backdrop hit-testing).
+    panel_rect: Rect,
+    /// Hovered button index (for hover visuals & pointer cursor).
+    hovered: Option<usize>,
+    /// Currently pressed button index (for active visuals).
+    pressed: Option<usize>,
+    /// Scroll offset (in wrapped lines) when body exceeds available height.
+    scroll: usize,
 }
 
 /// Enter within this window after a modal appears is ignored, so a keystroke
@@ -93,23 +107,104 @@ impl ConfirmModal {
         }
     }
 
+    /// Prune queued/active requests that fail `keep` (e.g. expired or abandoned
+    /// MCP approvals). Returns `true` if any request was removed.
+    #[allow(dead_code)]
+    pub fn retain(&mut self, mut keep: impl FnMut(&ConfirmRequest) -> bool) -> bool {
+        let before = self.queue.len();
+        if before == 0 {
+            return false;
+        }
+        let front_kept = self.queue.front().is_some_and(&mut keep);
+        let mut idx = 0usize;
+        self.queue.retain(|r| {
+            let k = if idx == 0 { front_kept } else { keep(r) };
+            idx += 1;
+            k
+        });
+        let removed = self.queue.len() != before;
+        if !front_kept {
+            if self.queue.is_empty() {
+                self.shown_at = None;
+                self.rects.clear();
+                self.hovered = None;
+                self.pressed = None;
+                self.scroll = 0;
+            } else {
+                self.begin();
+            }
+        }
+        removed
+    }
+
     fn begin(&mut self) {
         self.sel = self.queue.front().map_or(0, |r| r.default_sel.min(r.buttons.len().saturating_sub(1)));
         self.shown_at = Some(Instant::now());
         self.rects.clear();
+        self.hovered = None;
+        self.pressed = None;
+        self.scroll = 0;
+    }
+
+    /// Last rendered panel rectangle (for accurate backdrop hit-testing).
+    #[allow(dead_code)]
+    pub fn panel_rect(&self) -> Rect {
+        self.panel_rect
+    }
+
+    /// Update hovered button from mouse position. Returns `(changed, over_button)`.
+    #[allow(dead_code)]
+    pub fn handle_mouse_move(&mut self, x: usize, y: usize) -> (bool, bool) {
+        let next = self.rects.iter().position(|r| r.contains(x, y));
+        let changed = next != self.hovered;
+        self.hovered = next;
+        (changed, next.is_some())
+    }
+
+    /// Record mouse press on a button for active visual feedback.
+    #[allow(dead_code)]
+    pub fn handle_mouse_down(&mut self, x: usize, y: usize) -> bool {
+        let next = self.rects.iter().position(|r| r.contains(x, y));
+        let changed = next != self.pressed;
+        self.pressed = next;
+        changed
+    }
+
+    /// Scroll long modal body text with the mouse wheel (`delta_lines > 0` scrolls up).
+    #[allow(dead_code)]
+    pub fn handle_wheel(&mut self, delta_lines: i32) {
+        if !self.visible() || delta_lines == 0 {
+            return;
+        }
+        if delta_lines > 0 {
+            self.scroll = self.scroll.saturating_sub(delta_lines as usize);
+        } else {
+            self.scroll = self.scroll.saturating_add(delta_lines.unsigned_abs() as usize);
+        }
     }
 
     /// Feed a key. Returns `Some((request, choice))` when the front request
     /// was answered; `choice` is `None` for a dismissal.
     pub fn handle_key(&mut self, key: ConfirmKey) -> Option<(ConfirmRequest, Option<usize>)> {
         let n = self.queue.front()?.buttons.len();
+        if n == 0 {
+            return self.finish(None);
+        }
         let choice = match key {
-            ConfirmKey::Left => {
+            ConfirmKey::Left | ConfirmKey::ShiftTab => {
                 self.sel = if self.sel == 0 { n - 1 } else { self.sel - 1 };
                 return None;
             }
             ConfirmKey::Right => {
                 self.sel = (self.sel + 1) % n;
+                return None;
+            }
+            ConfirmKey::ScrollUp => {
+                self.scroll = self.scroll.saturating_sub(1);
+                return None;
+            }
+            ConfirmKey::ScrollDown => {
+                self.scroll = self.scroll.saturating_add(1);
                 return None;
             }
             ConfirmKey::Enter => {
@@ -119,7 +214,12 @@ impl ConfirmModal {
                 Some(self.sel)
             }
             ConfirmKey::Escape => self.queue.front()?.esc_choice,
-            ConfirmKey::Digit(d) if d >= 1 && d <= n => Some(d - 1),
+            ConfirmKey::Digit(d) if d >= 1 && d <= n => {
+                if self.shown_at.is_some_and(|t| t.elapsed() < ENTER_GUARD) {
+                    return None;
+                }
+                Some(d - 1)
+            }
             ConfirmKey::Digit(_) => return None,
         };
         self.finish(choice)
@@ -129,6 +229,7 @@ impl ConfirmModal {
     pub fn click(&mut self, x: usize, y: usize) -> Option<(ConfirmRequest, Option<usize>)> {
         let i = self.rects.iter().position(|r| r.contains(x, y))?;
         self.sel = i;
+        self.pressed = None;
         self.finish(Some(i))
     }
 
@@ -155,28 +256,75 @@ impl ConfirmModal {
 
         let cols = 76usize.min((width / tk.cw.max(1)).saturating_sub(8)).max(24);
         let wrapped: Vec<String> = req.lines.iter().flat_map(|l| wrap(l, cols.saturating_sub(2))).collect();
-        let hints: &[(&str, &str)] = &[("\u{2190}/\u{2192}", "select"), ("Enter", "confirm"), ("1-9", "choose"), ("Esc", "cancel")];
+        let single_btn = req.buttons.len() <= 1;
+        let hints: &[(&str, &str)] = if single_btn {
+            &[("Enter", "confirm"), ("Esc", "close")]
+        } else {
+            &[("\u{2190}/\u{2192}", "select"), ("Enter", "confirm"), ("1-9", "choose"), ("Esc", "cancel")]
+        };
         let want_h = cx.title_h() + cx.footer_h() + 2 * tk.sp.md + wrapped.len() * tk.row_h + tk.sp.lg + tk.button_h;
         let rect = cx.centered_cols(cols, want_h);
+        self.panel_rect = rect;
         let mut spec = PanelSpec::new(&req.title).edge(req.tone).hints(hints).no_close();
         if let Some((b, t)) = &req.badge {
             spec = spec.badge(b, *t);
         }
         let body = cx.panel(rect, &spec);
 
+        // Reserve space for the bottom button row so body text can NEVER paint over buttons.
+        let by = body.bottom().saturating_sub(tk.button_h);
+        let text_bottom = by.saturating_sub(tk.sp.sm);
+        let text_h = text_bottom.saturating_sub(body.y);
+        let vis_lines = text_h / tk.row_h.max(1);
+        let overflowing = wrapped.len() > vis_lines;
+        let max_scroll = wrapped.len().saturating_sub(vis_lines);
+        if self.scroll > max_scroll {
+            self.scroll = max_scroll;
+        }
+        let sb_pad = if overflowing { tk.sp.sm } else { 0 };
+        let text_w = body.w.saturating_sub(sb_pad);
         let mut y = body.y;
-        for l in &wrapped {
-            cx.line_fit(body.x, y, body.w, l, tk.text);
+        let shown: Vec<&String> = wrapped.iter().skip(self.scroll).take(vis_lines).collect();
+        let more_below = self.scroll + shown.len() < wrapped.len();
+        for (i, l) in shown.iter().enumerate() {
+            if y + tk.row_h > text_bottom {
+                break;
+            }
+            if more_below && i + 1 == shown.len() {
+                let cols_avail = cx.cols(text_w);
+                let mut truncated = crate::ui::kit::ellipsize(l, cols_avail.saturating_sub(1));
+                if !truncated.ends_with('\u{2026}') {
+                    truncated.push('\u{2026}');
+                }
+                cx.line_fit(body.x, y, text_w, &truncated, tk.text);
+            } else {
+                cx.line_fit(body.x, y, text_w, l, tk.text);
+            }
             y += tk.row_h;
         }
+        if overflowing && vis_lines > 0 {
+            let text_rect = Rect::new(body.x, body.y, body.w, text_h);
+            cx.scrollbar(text_rect, wrapped.len(), vis_lines, self.scroll);
+        }
 
-        // Buttons, right-aligned along the bottom of the body.
-        let total: usize = req.buttons.iter().map(|b| cx.button_w(b)).sum::<usize>() + tk.sp.md * req.buttons.len().saturating_sub(1);
+        // Buttons, right-aligned along the bottom of the body, clamped to fit `body.w`.
+        let n_btns = req.buttons.len();
+        let gaps = tk.sp.md * n_btns.saturating_sub(1);
+        let natural: Vec<usize> = req.buttons.iter().map(|b| cx.button_w(b)).collect();
+        let natural_sum: usize = natural.iter().sum();
+        let widths: Vec<usize> = if natural_sum + gaps <= body.w || n_btns == 0 {
+            natural
+        } else {
+            let avail = body.w.saturating_sub(gaps);
+            let each = (avail / n_btns).max(1);
+            natural.into_iter().map(|w| w.min(each)).collect()
+        };
+        let total: usize = widths.iter().sum::<usize>() + gaps;
         let mut x = body.right().saturating_sub(total).max(body.x);
-        let by = body.bottom().saturating_sub(tk.button_h);
-        let mut rects = Vec::with_capacity(req.buttons.len());
-        for (i, label) in req.buttons.iter().enumerate() {
-            let w = cx.button_w(label);
+        let mut rects = Vec::with_capacity(n_btns);
+        for (i, (label, w)) in req.buttons.iter().zip(widths).enumerate() {
+            let max_w = body.right().saturating_sub(x);
+            let w = w.min(max_w);
             let r = Rect::new(x, by, w, tk.button_h);
             let focused = i == self.sel;
             let kind = match (focused, req.tone) {
@@ -184,37 +332,67 @@ impl ConfirmModal {
                 (true, _) => ButtonKind::Primary,
                 _ => ButtonKind::Secondary,
             };
-            cx.button(r, label, kind, if focused { ButtonState::Focused } else { ButtonState::Normal });
+            let state = if self.pressed == Some(i) {
+                ButtonState::Active
+            } else if focused {
+                ButtonState::Focused
+            } else if self.hovered == Some(i) {
+                ButtonState::Hover
+            } else {
+                ButtonState::Normal
+            };
+            cx.button(r, label, kind, state);
             rects.push(r);
-            x += w + tk.sp.md;
+            x = x.saturating_add(w + tk.sp.md);
         }
         self.rects = rects;
     }
 }
 
-/// Greedy word wrap to `max` columns (long words are split).
+/// Greedy word wrap to `max` terminal cell columns (CJK/emoji width-aware;
+/// overlong tokens are split on character boundaries).
 pub fn wrap(s: &str, max: usize) -> Vec<String> {
+    use unicode_width::UnicodeWidthChar;
     let max = max.max(1);
     let mut out = Vec::new();
     let mut cur = String::new();
+    let mut cur_cols = 0usize;
     for word in s.split_whitespace() {
-        let mut word = word.to_string();
-        while word.chars().count() > max {
+        let mut rem = word;
+        let mut rem_cols: usize = rem.chars().map(|c| c.width().unwrap_or(0)).sum();
+        while rem_cols > max {
             if !cur.is_empty() {
                 out.push(std::mem::take(&mut cur));
+                cur_cols = 0;
             }
-            let head: String = word.chars().take(max).collect();
-            word = word.chars().skip(max).collect();
-            out.push(head);
+            let mut take_bytes = 0usize;
+            let mut cols = 0usize;
+            for (bi, c) in rem.char_indices() {
+                let w = c.width().unwrap_or(0);
+                if cols + w > max && take_bytes > 0 {
+                    break;
+                }
+                cols += w;
+                take_bytes = bi + c.len_utf8();
+            }
+            if take_bytes == 0 {
+                break;
+            }
+            out.push(rem[..take_bytes].to_string());
+            rem = &rem[take_bytes..];
+            rem_cols = rem.chars().map(|c| c.width().unwrap_or(0)).sum();
         }
-        let need = if cur.is_empty() { word.chars().count() } else { cur.chars().count() + 1 + word.chars().count() };
-        if need > max {
+        let need = if cur.is_empty() { rem_cols } else { cur_cols + 1 + rem_cols };
+        if need > max && !cur.is_empty() {
             out.push(std::mem::take(&mut cur));
+            cur_cols = 0;
         }
         if !cur.is_empty() {
             cur.push(' ');
+            cur_cols += 1;
         }
-        cur.push_str(&word);
+        cur.push_str(rem);
+        cur_cols += rem_cols;
     }
     if !cur.is_empty() || out.is_empty() {
         out.push(cur);
@@ -562,14 +740,41 @@ mod tests {
     }
 
     #[test]
-    fn digits_choose_and_requests_queue() {
+    fn digits_respect_enter_guard_and_requests_queue() {
         let mut m = ConfirmModal::new();
         m.push(req(3, 0, None));
         m.push(req(2, 1, None));
+        // Digit right after appearing is blocked by ENTER_GUARD (prevents instant
+        // accidental approval of risky/security modals).
+        assert!(m.handle_key(ConfirmKey::Digit(1)).is_none());
+        assert!(m.handle_key(ConfirmKey::Digit(2)).is_none());
+        assert!(m.visible());
+        settled(&mut m);
         assert!(m.handle_key(ConfirmKey::Digit(7)).is_none());
         assert_eq!(m.handle_key(ConfirmKey::Digit(2)).unwrap().1, Some(1));
         assert!(m.visible(), "second request now showing");
         assert_eq!(m.sel, 1);
+        // Second queued modal starts with a fresh ENTER_GUARD window.
+        assert!(m.handle_key(ConfirmKey::Digit(1)).is_none());
+        settled(&mut m);
+        assert_eq!(m.handle_key(ConfirmKey::Digit(1)).unwrap().1, Some(0));
+    }
+
+    #[test]
+    fn shift_tab_moves_selection_backward() {
+        let mut m = ConfirmModal::new();
+        m.push(req(3, 0, None));
+        assert!(m.handle_key(ConfirmKey::ShiftTab).is_none());
+        assert_eq!(m.sel, 2);
+        assert!(m.handle_key(ConfirmKey::ShiftTab).is_none());
+        assert_eq!(m.sel, 1);
+    }
+
+    #[test]
+    fn wrap_is_cjk_cell_width_aware() {
+        // Each CJK char takes 2 cells -> max=4 fits 2 CJK chars per line.
+        let lines = wrap("中文终端测试", 4);
+        assert_eq!(lines, vec!["中文", "终端", "测试"]);
     }
 
     #[test]
@@ -586,5 +791,22 @@ mod tests {
         assert_eq!(wrap("aa bb cc", 5), vec!["aa bb", "cc"]);
         assert_eq!(wrap("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
         assert_eq!(wrap("", 5), vec![""]);
+    }
+
+    #[test]
+    fn retain_prunes_stale_front_and_reinitializes_next() {
+        let mut m = ConfirmModal::new();
+        let mut r1 = req(2, 0, None);
+        r1.title = "stale".into();
+        let mut r2 = req(2, 1, None);
+        r2.title = "live".into();
+        m.push(r1);
+        m.push(r2);
+        assert!(m.retain(|r| r.title != "stale"));
+        assert!(m.visible());
+        assert_eq!(m.sel, 1);
+        assert_eq!(m.queue.front().unwrap().title, "live");
+        assert!(m.retain(|_| false));
+        assert!(!m.visible());
     }
 }

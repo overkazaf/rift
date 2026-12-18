@@ -331,12 +331,8 @@ pub struct Renderer {
     ui_dirty: bool,
     /// Per pane (index within the active tab) -> per visible row hash.
     pane_rows: HashMap<usize, Vec<u64>>,
-    /// Per pane -> pure row hashes (excluding scrollback-indicator overlay)
-    /// used for vertical scroll-shift reuse.
+    /// Per pane -> pure row hashes used for vertical scroll-shift reuse.
     pane_base_rows: HashMap<usize, Vec<u64>>,
-    /// Per pane -> whether the scrollback indicator was painted on `0..ind_rows`
-    /// in the previous frame.
-    pane_had_indicator: HashMap<usize, bool>,
     cur_pane: usize,
     /// View row holding the live cursor in the pane being rendered (differs
     /// from `cursor_row` when collapsed blocks shift rows).
@@ -346,6 +342,16 @@ pub struct Renderer {
     tiles: TileCache,
     /// Draw bold text with the bright palette variant (config `bold_is_bright`).
     bold_is_bright: bool,
+    /// Whether Bar/Underline cursors blink at ~2Hz (when `false`, they stay visible).
+    cursor_blink: bool,
+    /// Seconds offset into `start_time` where the blink cycle last reset (on typing).
+    blink_phase_offset: f32,
+    /// Whether the host window currently has OS focus (unfocused renders a hollow block outline).
+    window_focused: bool,
+    /// Explicit display DPI scale factor (falls back to `tab_bar_pad / 16.0` when unset).
+    scale_factor: Option<f32>,
+    /// Extended tab-bar hover including overflow scroll chevrons.
+    pub tab_bar_hover: Option<crate::ui::tabbar::TabBarHit>,
     /// DECSCNM state of the pane being rendered (swaps default fg/bg).
     scr_reverse: bool,
     /// Link id hovered in the pane being rendered (0 = none).
@@ -401,8 +407,13 @@ const UNFOCUSED_DIM: f32 = 0.28;
 /// How far the selection background fades toward the theme background while
 /// the window is unfocused (still visible, clearly inactive).
 const UNFOCUSED_SELECTION_FADE: f32 = 0.5;
-/// Divider base color: theme.bg lightened by this much.
-const DIVIDER_LIGHTEN: u8 = 18;
+
+/// Luminance-aware SGR dim: blends foreground toward background so dim text
+/// looks muted in BOTH dark and light themes.
+#[inline]
+pub(super) fn dim_rgb(fg: Rgb, bg: Rgb) -> Rgb {
+    crate::config::mix_rgb(fg, bg, 0.45)
+}
 
 /// Mouse / zoom state the split chrome needs, passed in from the app.
 #[derive(Clone, Copy, Debug, Default)]
@@ -431,12 +442,16 @@ impl Renderer {
             ui_dirty: true,
             pane_rows: HashMap::new(),
             pane_base_rows: HashMap::new(),
-            pane_had_indicator: HashMap::new(),
             cur_pane: NO_CACHE,
             view_cursor_row: 0,
             dirty_rows: Vec::new(),
             tiles: TileCache::default(),
             bold_is_bright: false,
+            cursor_blink: true,
+            blink_phase_offset: 0.0,
+            window_focused: true,
+            scale_factor: None,
+            tab_bar_hover: None,
             scr_reverse: false,
             cur_hover_link: 0,
             pal_over: Vec::new(),
@@ -444,7 +459,7 @@ impl Renderer {
             chrome: Default::default(),
             tab_scroll: 0,
             tab_bar_pad: 16,
-            prof: if std::env::var("RIFT_PROFILE").map_or(false, |v| v == "1") {
+            prof: if std::env::var("RIFT_PROFILE").is_ok_and(|v| v == "1") {
                 Some(Profiler::default())
             } else {
                 None
@@ -484,7 +499,6 @@ impl Renderer {
 
     /// Re-initialize the font only when the resolved path or pixel size
     /// actually changed (eliminates redundant font reloads during startup).
-    #[allow(dead_code)] // Called by Wave 2 `app-integrator`
     pub fn reinit_font_if_needed(&mut self, font_path: &str, font_size: f32) -> bool {
         if self.font.primary_path() == std::path::Path::new(font_path)
             && (self.font.font_size() - font_size).abs() < 0.01
@@ -497,15 +511,73 @@ impl Renderer {
 
     /// Whether the CPU UI layer (tab bar, overlays, split chrome, scrollbar,
     /// Kitty images) needs repainting & upload on the GPU path.
-    #[allow(dead_code)] // Called by Wave 2 `app-integrator`
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub fn ui_dirty(&self) -> bool {
         self.ui_dirty
     }
 
     /// Force the next GPU frame to repaint & upload the CPU UI layer.
-    #[allow(dead_code)] // Called by Wave 2 `app-integrator`
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub fn mark_ui_dirty(&mut self) {
         self.ui_dirty = true;
+    }
+
+    /// Enable / disable cursor blinking (when `false`, Bar and Underline cursors
+    /// stay continuously visible instead of getting stuck off on an odd phase).
+    #[allow(dead_code)]
+    pub fn set_cursor_blink(&mut self, blink: bool) {
+        self.cursor_blink = blink;
+    }
+
+    #[allow(dead_code)]
+    pub fn cursor_blink(&self) -> bool {
+        self.cursor_blink
+    }
+
+    /// Reset the cursor blink phase to "on" (call on keystrokes so the cursor
+    /// never blinks off mid-typing).
+    #[allow(dead_code)]
+    pub fn reset_cursor_blink(&mut self) {
+        self.blink_phase_offset = self.start_time.elapsed().as_secs_f32();
+    }
+
+    /// Inform the renderer whether the window currently has OS focus (unfocused
+    /// windows render a hollow block outline instead of a solid cursor).
+    #[allow(dead_code)]
+    pub fn set_window_focused(&mut self, focused: bool) {
+        self.window_focused = focused;
+    }
+
+    #[allow(dead_code)]
+    pub fn window_focused(&self) -> bool {
+        self.window_focused
+    }
+
+    /// Set the display DPI scale factor (scales cursor thickness, split border
+    /// width, tab corner radius, scrollbar & badge geometry).
+    #[allow(dead_code)]
+    pub fn set_scale_factor(&mut self, scale: f32) {
+        let clamped = scale.clamp(1.0, 4.0);
+        if self.scale_factor.is_none_or(|prev| (prev - clamped).abs() > 0.01) {
+            self.scale_factor = Some(clamped);
+            self.ui_dirty = true;
+        }
+    }
+
+    /// Active DPI scale factor (explicit `set_scale_factor`, else inferred from `tab_bar_pad`).
+    #[inline]
+    pub fn effective_scale(&self) -> f32 {
+        self.scale_factor
+            .unwrap_or_else(|| (self.tab_bar_pad as f32 / 16.0).clamp(1.0, 4.0))
+    }
+
+    /// Set extended tab-bar hover state including overflow scroll chevrons.
+    #[allow(dead_code)]
+    pub fn set_tab_bar_hover(&mut self, hover: Option<crate::ui::tabbar::TabBarHit>) {
+        if self.tab_bar_hover != hover {
+            self.tab_bar_hover = hover;
+            self.ui_dirty = true;
+        }
     }
 
     /// Enable / disable ligature shaping (config `font_ligatures`).
@@ -526,6 +598,7 @@ impl Renderer {
     pub fn set_selection(&mut self, pane: usize, sel: Option<&crate::window::Selection>, focused: bool) {
         self.sel = sel.filter(|s| s.active).copied();
         self.sel_pane = pane;
+        self.window_focused = focused;
         let bg = self.theme.selection_bg();
         self.sel_bg = if focused { bg } else { crate::config::mix_rgb(bg, self.theme.bg, UNFOCUSED_SELECTION_FADE) };
     }
@@ -553,7 +626,6 @@ impl Renderer {
         self.back.clear();
         self.pane_rows.clear();
         self.pane_base_rows.clear();
-        self.pane_had_indicator.clear();
         self.frame_sig = u64::MAX;
         self.tab_sig = u64::MAX;
         self.chrome_sig = u64::MAX;
@@ -606,6 +678,7 @@ impl Renderer {
         sig = mix(sig, cw as u64);
         sig = mix(sig, ch as u64);
         sig = mix(sig, cmd_held as u64);
+        sig = mix(sig, self.effective_scale().to_bits() as u64);
         sig = mix(sig, rgb_bits(self.theme.fg));
         sig = mix(sig, rgb_bits(self.theme.bg));
         sig = mix(sig, rgb_bits(self.theme.cursor));
@@ -624,6 +697,15 @@ impl Renderer {
             tsig = mix(tsig, *active as u64 + 0x100);
         }
         tsig = mix(tsig, self.chrome.tab_sig());
+        let hover_ext = match self.tab_bar_hover {
+            None => 0u64,
+            Some(crate::ui::tabbar::TabBarHit::Tab(i)) => 10 + i as u64 * 4,
+            Some(crate::ui::tabbar::TabBarHit::Close(i)) => 11 + i as u64 * 4,
+            Some(crate::ui::tabbar::TabBarHit::Plus) => 1,
+            Some(crate::ui::tabbar::TabBarHit::ScrollLeft) => 2,
+            Some(crate::ui::tabbar::TabBarHit::ScrollRight) => 3,
+        };
+        tsig = mix(tsig, hover_ext);
         tsig = mix(tsig, self.tab_scroll as u64);
         tsig = mix(tsig, self.tab_bar_pad as u64);
 
@@ -631,11 +713,25 @@ impl Renderer {
         csig = mix(csig, split_ui.hover_pane.map_or(u64::MAX, |v| v as u64));
         csig = mix(csig, split_ui.hover_border.map_or(u64::MAX, |v| v as u64));
         csig = mix(csig, split_ui.dragging_border.map_or(u64::MAX, |v| v as u64));
+        // Include scrollback indicator state of every visible pane so scrolling
+        // (`0 -> 7 -> 0`), digit narrowing (`[100/200] -> [9/200]`), or switching
+        // tabs always refreshes the transient overlay pill without touching `self.back`.
+        let active_tab = wm.active_tab();
+        for (idx, _, _) in layouts {
+            if let Some(pane) = active_tab.pane(*idx) {
+                let t = &pane.terminal;
+                if t.is_scrolled_back() {
+                    csig = mix(csig, 0x5c01_0000 | (*idx as u64));
+                    csig = mix(csig, t.scroll_offset as u64);
+                    csig = mix(csig, t.scrollback_len() as u64);
+                }
+            }
+        }
         if let Some(bar) = self.chrome.scrollbar {
             csig = mix(csig, bar.pane as u64);
             csig = mix(csig, bar.alpha as u64);
             csig = mix(csig, bar.emphasized as u64);
-            if let Some(pane) = wm.active_tab().pane(bar.pane) {
+            if let Some(pane) = active_tab.pane(bar.pane) {
                 csig = mix(csig, pane.terminal.scroll_offset as u64);
                 csig = mix(csig, pane.terminal.scrollback_len() as u64);
             }
@@ -652,7 +748,6 @@ impl Renderer {
     /// Returns `true` when the CPU UI layer must be rendered and uploaded via
     /// [`Self::render_tabbed_with_cmd`].
     #[cfg(feature = "gpu")]
-    #[allow(dead_code)] // Called by Wave 2 `app-integrator`
     pub fn render_terminal_only(
         &mut self,
         wm: &WindowManager,
@@ -673,16 +768,14 @@ impl Renderer {
         let active_tab = wm.active_tab();
         let (sig, tsig, csig) = self.compute_frame_sigs(wm, content_area, &layouts, w, h, n, cmd_held, split_ui);
 
-        let any_images_or_scroll_ind = layouts.iter().any(|(idx, _, _)| {
-            active_tab.pane(*idx).is_some_and(|p| {
-                let t = &p.terminal;
-                t.image_store.has_placements()
-                    || t.is_scrolled_back()
-                    || self.pane_had_indicator.get(idx).copied().unwrap_or(false)
-            })
+        // Include `g.pane_had_images(*idx)` so deleting Kitty placements forces a UI
+        // clear pass instead of leaving deleted images ghosted in `self.back`/`ui_tex`.
+        let any_images = layouts.iter().any(|(idx, _, _)| {
+            self.gpu.as_ref().is_some_and(|g| g.pane_had_images(*idx))
+                || active_tab.pane(*idx).is_some_and(|p| p.terminal.image_store.has_placements())
         });
         let full = self.force_full || self.back.len() != n || sig != self.frame_sig;
-        if full || self.ui_dirty || tsig != self.tab_sig || csig != self.chrome_sig || any_images_or_scroll_ind {
+        if full || self.ui_dirty || tsig != self.tab_sig || csig != self.chrome_sig || any_images {
             self.ui_dirty = true;
             return true;
         }
@@ -701,10 +794,14 @@ impl Renderer {
         }
         self.cur_pane = NO_CACHE;
         self.gpu_frame_tail(&layouts, &slots, wm, split_ui.hover_pane);
-        if self.gpu.as_mut().map_or(false, |g| g.take_stale()) {
+        if self.gpu.as_mut().is_some_and(|g| g.take_stale()) {
+            // Atlas evicted / starved or slot capacity grew mid-frame: immediately
+            // fall through to `render_tabbed_with_cmd` on THIS frame so we never
+            // present a corrupted/truncated 1-frame flash.
             self.force_full = true;
             self.ui_dirty = true;
-            self.redraw_requested = true;
+            self.prof_add(Phase::Render, t_start.elapsed());
+            return true;
         }
         self.prof_add(Phase::Render, t_start.elapsed());
         false
@@ -756,7 +853,7 @@ impl Renderer {
         #[cfg(feature = "gpu")]
         let gpu_on = self.gpu_text_active();
         #[cfg(not(feature = "gpu"))]
-        let gpu_on = false;
+        let _gpu_on = false;
 
         let mut back = std::mem::take(&mut self.back);
         if full {
@@ -764,7 +861,6 @@ impl Renderer {
             back.resize(n, bg);
             self.pane_rows.clear();
             self.pane_base_rows.clear();
-            self.pane_had_indicator.clear();
             #[cfg(feature = "gpu")]
             if let (true, Some(g)) = (gpu_on, &mut self.gpu) {
                 // GPU text: pane areas are transparent in the UI layer and
@@ -796,6 +892,42 @@ impl Renderer {
         }
         self.cur_pane = NO_CACHE;
 
+        // If GPU atlas evicted/starved or row slot capacity grew mid-frame,
+        // perform ONE synchronous full rebuild right now before presenting
+        // (eliminates 1-frame corrupted/missing/truncated glyph flashes).
+        #[cfg(feature = "gpu")]
+        if gpu_on && self.gpu.as_mut().is_some_and(|g| g.take_stale()) {
+            self.pane_rows.clear();
+            self.pane_base_rows.clear();
+            self.full_frame = true;
+            if let Some(g) = &mut self.gpu {
+                let key = gpu_text::KEY | bg;
+                for (_, rect, _) in layouts.iter() {
+                    let x1 = rect.right().min(w);
+                    for y in rect.y..rect.bottom().min(h) {
+                        if x1 > rect.x { back[y * w + rect.x..y * w + x1].fill(key); }
+                    }
+                }
+                let panes: Vec<(usize, PaneRect)> = layouts.iter().map(|(i, r, _)| (*i, *r)).collect();
+                g.begin_rebuild();
+                g.layout(&panes, cw, ch);
+                g.atlas.begin_frame();
+                g.color_atlas.begin_frame();
+            }
+            for (idx, rect, is_active) in layouts.iter() {
+                if let Some(pane) = active_tab.pane(*idx) {
+                    self.cur_pane = *idx;
+                    self.render_pane_core(&pane.terminal, Some(&mut back), w, h, *rect, *is_active, cmd_held);
+                }
+            }
+            self.cur_pane = NO_CACHE;
+            if self.gpu.as_mut().is_some_and(|g| g.take_stale()) {
+                // Retry cap reached (e.g. genuinely unplaceable frame): defer to next frame.
+                self.force_full = true;
+                self.redraw_requested = true;
+            }
+        }
+
         // Tab bar rendered LAST so it's always on top of pane content
         if full || tsig != self.tab_sig {
             self.render_tab_bar(wm, &mut back, w, tab_bar_h);
@@ -811,26 +943,32 @@ impl Renderer {
         #[cfg(feature = "gpu")]
         if gpu_on {
             self.gpu_frame_tail(&layouts, &slots, wm, split_ui.hover_pane);
-            if self.gpu.as_mut().map_or(false, |g| g.take_stale()) {
-                // Atlas pages were recycled (or full) mid-frame: rows cached
-                // earlier may point at replaced glyphs. Rebuild everything on
-                // the very next frame.
-                self.force_full = true;
-                self.redraw_requested = true;
+        }
+
+        // Transient scrollback `[offset/total]` indicator pills: painted strictly
+        // on the transient output `buffer` (NEVER into persistent `self.back`),
+        // eliminating GPU ghosting on `7 -> 0` or tab switches.
+        for (idx, rect, _) in layouts.iter() {
+            if let Some(pane) = active_tab.pane(*idx) {
+                let t = &pane.terminal;
+                if t.is_scrolled_back() {
+                    let label = format!("[{}/{}]", t.scroll_offset, t.scrollback_len());
+                    self.draw_scrollback_indicator(buffer, w, h, *rect, &label);
+                }
             }
         }
 
         // Split chrome is composited onto the output buffer (never the
         // persistent back buffer) so dimming cannot compound across frames.
+        // Works on BOTH CPU and GPU (dims Kitty images & chrome consistently).
         if layouts.len() > 1 {
             let borders = active_tab.split_borders(content_area);
-            if !gpu_on {
-                self.dim_unfocused_panes(&slots, buffer, w, h, split_ui.hover_pane);
-            }
+            self.dim_unfocused_panes(&slots, buffer, w, h, split_ui.hover_pane);
             self.render_pane_borders(&slots, &borders, buffer, w, h, &split_ui);
         } else if split_ui.zoomed {
-            if let Some((_, rect, _)) = layouts.first() {
-                self.draw_zoom_badge(buffer, w, h, *rect);
+            if let Some((idx, rect, _)) = layouts.first() {
+                let scrolled = active_tab.pane(*idx).is_some_and(|p| p.terminal.is_scrolled_back());
+                self.draw_zoom_badge(buffer, w, h, *rect, scrolled);
             }
         }
 
@@ -842,8 +980,9 @@ impl Renderer {
             {
                 let t = &pane.terminal;
                 if !t.is_alt_screen() {
-                    if let Some(th) = crate::ui::scrollbar::thumb(rect.height, t.rows, t.scrollback_len(), t.scroll_offset) {
-                        crate::ui::scrollbar::draw(buffer, w, *rect, cw, th, bar.alpha, bar.emphasized, self.theme.fg);
+                    let scale = self.effective_scale();
+                    if let Some(th) = crate::ui::scrollbar::thumb_scaled(rect.height, t.rows, t.scrollback_len(), t.scroll_offset, scale) {
+                        crate::ui::scrollbar::draw_scaled(buffer, w, *rect, cw, th, bar.alpha, bar.emphasized, self.theme.fg, scale);
                     }
                 }
             }
@@ -872,12 +1011,22 @@ impl Renderer {
         buf_width: usize,
         bar_height: usize,
     ) {
-        use crate::ui::tabbar::{self, TabHit};
+        use crate::ui::tabbar::{self, TabBarHit, TabHit};
         if bar_height == 0 { return; }
 
-        // Ghostty: dark titlebar bg, noticeably darker than terminal content
-        let bar_bg = darken(self.theme.bg, 30);
-        let bar_bg_px = pack(bar_bg.0, bar_bg.1, bar_bg.2);
+        let cw = self.font.cell_width;
+        let ch = self.font.cell_height;
+        let scale = self.effective_scale();
+        let tk = crate::ui::kit::Tokens::with_scale(&self.theme, cw.max(1), ch.max(1), scale);
+        let dark = crate::ui::kit::luminance(self.theme.bg) < 0.4;
+
+        // Luminance-aware titlebar surface (noticeably distinct from terminal bg in both dark & light themes).
+        let bar_bg = if dark {
+            darken(self.theme.bg, 26)
+        } else {
+            crate::config::mix_rgb(self.theme.bg, (0, 0, 0), 0.08)
+        };
+        let bar_bg_px = pack_rgb(bar_bg);
 
         for y in 0..bar_height {
             let off = y * buf_width;
@@ -886,50 +1035,75 @@ impl Renderer {
         }
 
         let tabs = wm.tab_bar_info();
-        let cw = self.font.cell_width;
-        let ch = self.font.cell_height;
         let text_y = (bar_height.saturating_sub(ch)) / 2;
         let buf_height = buffer.len() / buf_width.max(1);
 
         let active_text = self.theme.fg;
-        let inactive_text = dim(self.theme.fg, 0.45);
+        let inactive_text = crate::config::mix_rgb(self.theme.fg, bar_bg, 0.48);
 
         // Active tab = terminal bg (content flows into the tab)
-        let active_bg_px = pack_rgb(self.theme.bg);
-        let hover_px = pack_rgb(lighten(bar_bg, 12));
-        let drag_px = pack_rgb(lighten(bar_bg, 22));
+        let active_bg = self.theme.bg;
+        let hover_bg = crate::config::mix_rgb(bar_bg, self.theme.fg, 0.09);
+        let drag_bg = crate::config::mix_rgb(bar_bg, self.theme.fg, 0.16);
+        let close_hot_bg = crate::config::mix_rgb(bar_bg, self.theme.fg, 0.22);
+        let hover_px = pack_rgb(hover_bg);
 
         let tab_count = tabs.len().max(1);
-        let vp = tabbar::layout_scrolled(buf_width, tab_count, bar_height, cw, self.tab_scroll);
+        let mcp_reserve = tabbar::mcp_reserve_width(self.chrome.mcp_clients, cw);
+        let vp = tabbar::layout_scrolled_with_reserve(
+            buf_width, tab_count, bar_height, mcp_reserve, cw, self.tab_scroll,
+        );
         let show_close = tab_count > 1;
         let close_w = cw * 2;
         let hover = self.chrome.tab_hover;
+        let ext_hover = self.tab_bar_hover;
 
         // Find active tab index for separator logic
         let active_idx = tabs.iter().position(|(_, a)| *a);
 
-        // Overflow scroll chevrons when tabs exceed MIN_TAB_COLS
+        // Overflow scroll chevrons when tabs exceed MIN_TAB_COLS (with hover pill)
         if let Some((a0, a1)) = vp.left_arrow {
+            let hot = ext_hover == Some(TabBarHit::ScrollLeft);
+            if hot {
+                let s = (ch + 2).min(a1.saturating_sub(a0)).min(bar_height);
+                let bx = a0 + (a1 - a0).saturating_sub(s) / 2;
+                let by = bar_height.saturating_sub(s) / 2;
+                crate::ui::fill_rect(buffer, buf_width, bx, by, s, s, hover_px);
+            }
             let gx = a0 + (a1 - a0).saturating_sub(cw) / 2;
-            tabbar::draw_text(buffer, buf_width, buf_height, &mut self.font, "\u{2039}", gx, text_y, a1, active_text);
+            tabbar::draw_text(
+                buffer, buf_width, buf_height, &mut self.font, "\u{2039}", gx, text_y, a1,
+                if hot { tk.accent } else { active_text },
+            );
         }
         if let Some((a0, a1)) = vp.right_arrow {
+            let hot = ext_hover == Some(TabBarHit::ScrollRight);
+            if hot {
+                let s = (ch + 2).min(a1.saturating_sub(a0)).min(bar_height);
+                let bx = a0 + (a1 - a0).saturating_sub(s) / 2;
+                let by = bar_height.saturating_sub(s) / 2;
+                crate::ui::fill_rect(buffer, buf_width, bx, by, s, s, hover_px);
+            }
             let gx = a0 + (a1 - a0).saturating_sub(cw) / 2;
-            tabbar::draw_text(buffer, buf_width, buf_height, &mut self.font, "\u{203a}", gx, text_y, a1, active_text);
+            tabbar::draw_text(
+                buffer, buf_width, buf_height, &mut self.font, "\u{203a}", gx, text_y, a1,
+                if hot { tk.accent } else { active_text },
+            );
         }
 
         for &(i, (x0, x1)) in &vp.tabs {
             let Some((title, is_active)) = tabs.get(i) else { continue };
             if x0 >= buf_width { break; }
-            let hovered = hover.and_then(|h| h.tab()) == Some(i);
+            let hovered = hover.and_then(|h| h.tab()) == Some(i)
+                || matches!(ext_hover, Some(TabBarHit::Tab(j) | TabBarHit::Close(j)) if j == i);
             let dragging = self.chrome.dragging_tab == Some(i);
 
             if *is_active {
-                fill_tab_shape(buffer, buf_width, x0, x1, bar_height, active_bg_px);
+                fill_tab_shape(buffer, buf_width, x0, x1, bar_height, active_bg, scale);
             } else if dragging {
-                fill_tab_shape(buffer, buf_width, x0, x1, bar_height, drag_px);
+                fill_tab_shape(buffer, buf_width, x0, x1, bar_height, drag_bg, scale);
             } else if hovered {
-                fill_tab_shape(buffer, buf_width, x0, x1, bar_height, hover_px);
+                fill_tab_shape(buffer, buf_width, x0, x1, bar_height, hover_bg, scale);
             }
 
             // Title centered, measured in terminal cells (CJK = 2 cells), ellipsized on overflow.
@@ -943,15 +1117,15 @@ impl Renderer {
             // Close button, only while the tab is hovered.
             if show_close && hovered {
                 let (c0, c1) = tabbar::close_zone((x0, x1), close_w);
-                let close_hot = hover == Some(TabHit::Close(i));
+                let close_hot = hover == Some(TabHit::Close(i)) || ext_hover == Some(TabBarHit::Close(i));
                 if close_hot {
                     let s = (ch + 2).min(c1 - c0).min(bar_height);
                     let bx = c0 + (c1 - c0).saturating_sub(s) / 2;
                     let by = bar_height.saturating_sub(s) / 2;
-                    crate::ui::fill_rect(buffer, buf_width, bx, by, s, s, pack_rgb(lighten(bar_bg, 40)));
+                    crate::ui::fill_rect(buffer, buf_width, bx, by, s, s, pack_rgb(close_hot_bg));
                 }
                 let gx = c0 + (c1 - c0).saturating_sub(cw) / 2;
-                let color = if close_hot { active_text } else { dim(self.theme.fg, 0.6) };
+                let color = if close_hot { active_text } else { crate::config::mix_rgb(self.theme.fg, bar_bg, 0.35) };
                 tabbar::draw_text(buffer, buf_width, buf_height, &mut self.font, "\u{00d7}", gx, text_y, c1, color);
             }
         }
@@ -959,8 +1133,8 @@ impl Renderer {
         // "+" new-tab button
         {
             let (p0, p1) = vp.plus;
-            let hot = hover == Some(TabHit::Plus);
-            let s = (ch + 2).min(p1 - p0).min(bar_height);
+            let hot = hover == Some(TabHit::Plus) || ext_hover == Some(TabBarHit::Plus);
+            let s = (ch + 2).min(p1.saturating_sub(p0)).min(bar_height);
             let bx = p0 + (p1 - p0).saturating_sub(s) / 2;
             let by = bar_height.saturating_sub(s) / 2;
             if hot {
@@ -971,29 +1145,26 @@ impl Renderer {
             tabbar::draw_text(buffer, buf_width, buf_height, &mut self.font, "+", gx, text_y, p1, color);
         }
 
-        // MCP indicator: only while an agent is connected, and only if it fits
-        // to the right of the "+" button (never covers a tab).
-        if self.chrome.mcp_clients > 0 {
+        // MCP indicator: space is reserved to the right of "+" via `layout_scrolled_with_reserve`.
+        if self.chrome.mcp_clients > 0 && mcp_reserve > 0 {
             let label = crate::mcp::overlay::indicator(self.chrome.mcp_clients as usize);
-            let w = (tabbar::text_cols(&label) + 2) * cw;
-            let x0 = buf_width.saturating_sub(w + cw / 2);
-            if x0 > vp.plus.1 + cw {
+            let pill_w = (tabbar::text_cols(&label) + 2) * cw;
+            let x0 = buf_width.saturating_sub(pill_w + cw / 2);
+            if x0 >= vp.plus.1 + (cw / 4) && x0 + pill_w <= buf_width {
                 let h = (ch + 2).min(bar_height);
                 let y0 = bar_height.saturating_sub(h) / 2;
-                crate::ui::fill_rect(buffer, buf_width, x0, y0, w, h, pack_rgb(lighten(bar_bg, 14)));
-                tabbar::draw_text(buffer, buf_width, buf_height, &mut self.font, &label, x0 + cw, text_y, x0 + w, self.theme.accent());
+                crate::ui::fill_rect(buffer, buf_width, x0, y0, pill_w, h, pack_rgb(tk.elevated));
+                tabbar::draw_text(buffer, buf_width, buf_height, &mut self.font, &label, x0 + cw, text_y, x0 + pill_w, tk.accent);
             }
         }
 
         // Bottom border: 1px line under inactive regions only
-        let sep_px = pack_rgb(darken(self.theme.bg, 10));
+        let sep_px = pack_rgb(tk.border);
         let sep_y = bar_height.saturating_sub(1);
+        let margin = (4.0 * scale).round() as usize;
         let (ax0, ax1) = active_idx
             .and_then(|ai| vp.tabs.iter().find(|&&(idx, _)| idx == ai).map(|&(_, slot)| slot))
-            .map_or((0, 0), |(x0, x1)| {
-                let m = 4;
-                (x0 + m, x1.saturating_sub(m))
-            });
+            .map_or((0, 0), |(x0, x1)| (x0 + margin, x1.saturating_sub(margin)));
         if ax0 > 0 {
             let off = sep_y * buf_width;
             let end = (off + ax0).min(buffer.len());
@@ -1003,35 +1174,6 @@ impl Renderer {
             let off = sep_y * buf_width + ax1;
             let end = (sep_y * buf_width + buf_width).min(buffer.len());
             if off < end { buffer[off..end].fill(sep_px); }
-        }
-    }
-
-    fn draw_char(
-        &mut self,
-        buffer: &mut [u32],
-        buf_width: usize,
-        buf_height: usize,
-        c: char,
-        x: usize,
-        y: usize,
-        color: Rgb,
-    ) {
-        let cw = self.font.cell_width;
-        let ch = self.font.cell_height;
-        let bitmap = self.font.rasterize(c);
-        for cy in 0..ch {
-            let py = y + cy;
-            if py >= buf_height { break; }
-            for cx in 0..cw {
-                let px = x + cx;
-                if px >= buf_width { break; }
-                let coverage = bitmap[cy * cw + cx] as u32;
-                if coverage == 0 { continue; }
-                let idx = py * buf_width + px;
-                if idx < buffer.len() {
-                    buffer[idx] = blend(color, buffer[idx], coverage);
-                }
-            }
         }
     }
 
@@ -1096,7 +1238,6 @@ impl Renderer {
         is_active: bool,
         cmd_held: bool,
     ) {
-        let cw = self.font.cell_width;
         let ch = self.font.cell_height;
         self.set_screen_state(terminal);
 
@@ -1115,11 +1256,17 @@ impl Renderer {
             None => terminal.cursor_row,
         };
         let view_cursor_row = self.view_cursor_row;
-        // Cursor blink: Bar and Underline blink at ~2Hz, Block stays solid
-        let elapsed = self.start_time.elapsed().as_secs_f32();
-        let cursor_blink_on = match terminal.cursor_style {
-            crate::terminal::CursorStyle::Block => true,
-            _ => (elapsed * 2.0) as u32 % 2 == 0,
+        // Cursor blink: Bar and Underline blink at ~2Hz when `cursor_blink` is enabled
+        // and the window is focused; Block (or unfocused hollow outline, or blink disabled)
+        // stays continuously visible.
+        let elapsed = (self.start_time.elapsed().as_secs_f32() - self.blink_phase_offset).max(0.0);
+        let cursor_blink_on = if !self.cursor_blink || !self.window_focused {
+            true
+        } else {
+            match terminal.cursor_style {
+                crate::terminal::CursorStyle::Block => true,
+                _ => ((elapsed * 2.0) as u32).is_multiple_of(2),
+            }
         };
         let show_cursor = is_active && terminal.cursor_visible && !terminal.is_scrolled_back() && cursor_blink_on;
         // Kitty graphics placements are absolute grid coordinates that don't
@@ -1127,17 +1274,6 @@ impl Renderer {
         // them while looking at the live screen.
         let images_visible = !terminal.is_scrolled_back() && folded.is_none();
         let has_images = images_visible && terminal.image_store.has_placements();
-
-        // Scrollback indicator text (drawn over the first rows).
-        let indicator = if terminal.is_scrolled_back() {
-            Some(format!("[{}/{}]", terminal.scroll_offset, terminal.scrollback_len()))
-        } else {
-            None
-        };
-        let ind_rows = ((ch + 8).div_ceil(ch.max(1))).min(visible.len());
-        let ind_hash = indicator.as_ref().map_or(0, |t| {
-            t.bytes().fold(0x9e37u64, |h, b| mix(h, b as u64))
-        });
 
         // OSC 8 link under the pointer (underlined while hovered).
         let hover_link: u16 = match self.link_hover {
@@ -1159,21 +1295,38 @@ impl Renderer {
         let use_cache = key != NO_CACHE && !self.full_frame;
         let old_hashes = if use_cache { self.pane_rows.remove(&key).unwrap_or_default() } else { Vec::new() };
         let old_base = if use_cache { self.pane_base_rows.remove(&key).unwrap_or_default() } else { Vec::new() };
-        let old_had_ind = if use_cache { self.pane_had_indicator.get(&key).copied().unwrap_or(false) } else { false };
         let nrows = visible.len();
         let mut new_hashes: Vec<u64> = Vec::with_capacity(nrows);
         let mut new_base: Vec<u64> = Vec::with_capacity(nrows);
         let mut dirty = std::mem::take(&mut self.dirty_rows);
         dirty.clear();
-        // Selection spans of this pane (the visual shape, see `Selection::row_span`).
+        // Selection spans of this pane (the visual shape, see `Selection::row_span`),
+        // including highlighting spanned `ViewRow::Folded` placeholder rows.
         self.sel_spans.clear();
         if let Some(sel) = self.sel.filter(|_| self.sel_pane == self.cur_pane) {
-            let row_abs = crate::blocks_ui::view::view_abs_rows(terminal);
+            let view = crate::blocks_ui::view::pane_view(terminal);
+            let ((sr, _), (er, _)) = sel.normalized();
             for row in 0..nrows {
                 let cells = visible.row(row);
-                self.sel_spans.push(
-                    row_abs.get(row).copied().flatten().and_then(|abs| sel.row_span(abs, cells, terminal.cols)),
-                );
+                let span = match view.get(row).copied() {
+                    Some(crate::blocks_ui::view::ViewRow::Line(abs)) => {
+                        sel.row_span(abs, cells, terminal.cols)
+                    }
+                    Some(crate::blocks_ui::view::ViewRow::Folded { start, hidden, .. }) => {
+                        let fold_end = start.saturating_add(hidden).saturating_sub(1);
+                        if sr <= fold_end && er >= start {
+                            let used = cells
+                                .iter()
+                                .rposition(|c| c.c != ' ' && c.c != '\0')
+                                .map_or(0, |i| i + 1);
+                            (used > 0).then_some((0, used.min(terminal.cols)))
+                        } else {
+                            None
+                        }
+                    }
+                    None => None,
+                };
+                self.sel_spans.push(span);
             }
         }
         let sel_bits = rgb_bits(self.sel_bg);
@@ -1184,7 +1337,13 @@ impl Renderer {
                 base_h = mix(mix(base_h, 0x5e1 << 52 | (c0 as u64) << 26 | c1 as u64), sel_bits);
             }
             if show_cursor && row == view_cursor_row {
-                base_h = mix(base_h, 1 << 40 | (terminal.cursor_col as u64) << 8 | terminal.cursor_style as u64);
+                base_h = mix(
+                    base_h,
+                    1 << 40
+                        | (terminal.cursor_col as u64) << 8
+                        | (self.window_focused as u64) << 7
+                        | terminal.cursor_style as u64,
+                );
             }
             if has_images {
                 for col in 0..cells.len() {
@@ -1208,7 +1367,6 @@ impl Renderer {
                 if hl != 0 { base_h = mix(base_h, hl); }
             }
             let mut h = base_h;
-            if row < ind_rows { h = mix(h, ind_hash); }
             // Edge rows may carry pane-border pixels that interior rows don't.
             if row == 0 || row + 1 == nrows { h = mix(h, 0xed9e + row.min(1) as u64); }
             dirty.push(old_hashes.get(row) != Some(&h));
@@ -1222,6 +1380,8 @@ impl Renderer {
         let gpu_paint = false;
 
         // ── Vertical scroll-shift reuse (CPU `copy_within` / GPU `RowSlot` shift) ──
+        // Because the scrollback indicator is rendered strictly onto the transient
+        // output buffer (never into `self.back`), every unchanged row is safe to shift.
         if use_cache && !has_images && old_base.len() == nrows && nrows >= 4 {
             let unshifted_clean = dirty.iter().filter(|d| !**d).count();
             if unshifted_clean < nrows {
@@ -1229,13 +1389,10 @@ impl Renderer {
                     let k = delta.unsigned_abs();
                     let mut keep_mask = vec![false; nrows];
                     let mut shifted_clean = 0usize;
-                    let has_ind_now = indicator.is_some();
                     if delta > 0 {
                         for r in 0..(nrows - k) {
                             let src = r + k;
-                            let ind_safe = (gpu_paint || !old_had_ind || src >= ind_rows)
-                                && (gpu_paint || !has_ind_now || r >= ind_rows);
-                            if ind_safe && new_base[r] == old_base[src] {
+                            if new_base[r] == old_base[src] {
                                 keep_mask[r] = true;
                                 shifted_clean += 1;
                             }
@@ -1243,9 +1400,7 @@ impl Renderer {
                     } else {
                         for r in 0..(nrows - k) {
                             let dst = r + k;
-                            let ind_safe = (gpu_paint || !old_had_ind || r >= ind_rows)
-                                && (gpu_paint || !has_ind_now || dst >= ind_rows);
-                            if ind_safe && new_base[dst] == old_base[r] {
+                            if new_base[dst] == old_base[r] {
                                 keep_mask[dst] = true;
                                 shifted_clean += 1;
                             }
@@ -1256,7 +1411,7 @@ impl Renderer {
                             #[cfg(feature = "gpu")]
                             {
                                 let dy_px = -(delta as f32) * ch as f32;
-                                self.gpu.as_mut().map_or(false, |g| g.shift_pane_rows(key, nrows, delta, dy_px, &keep_mask))
+                                self.gpu.as_mut().is_some_and(|g| g.shift_pane_rows(key, nrows, delta, dy_px, &keep_mask))
                             }
                             #[cfg(not(feature = "gpu"))]
                             {
@@ -1299,8 +1454,8 @@ impl Renderer {
                             false
                         };
                         if applied {
-                            for r in 0..nrows {
-                                dirty[r] = !keep_mask[r];
+                            for (d, &kept) in dirty.iter_mut().zip(&keep_mask) {
+                                *d = !kept;
                             }
                         }
                     }
@@ -1317,7 +1472,7 @@ impl Renderer {
         }
 
         if !gpu_paint {
-            if let Some(buf) = buffer.as_deref_mut() {
+            if let Some(buf) = buffer {
                 for row in 0..nrows {
                     if !dirty[row] { continue; }
                     let cells = visible.row(row);
@@ -1337,50 +1492,37 @@ impl Renderer {
                     );
                     self.scratch.url_ranges = url_ranges;
                 }
-            }
-        }
 
-        // Rows that existed last frame but are gone now (short scrollback view):
-        // clear their bands, as the old whole-frame fill did.
-        if old_hashes.len() > nrows && !gpu_paint {
-            if let Some(buf) = buffer.as_deref_mut() {
+                // Rows that existed last frame but are gone now (short scrollback view)
+                // plus any sub-cell bottom margin strip (keeps DECSCNM parity with GPU).
                 let dbg = self.def_bg();
                 let bg_px = pack(dbg.0, dbg.1, dbg.2);
                 let x1 = (rect.x + rect.width).min(buf_width);
-                for row in nrows..old_hashes.len() {
-                    let y0 = rect.y + row * ch;
-                    if y0 + ch > rect.y + rect.height || y0 + ch > buf_height || x1 <= rect.x { continue; }
-                    for cy in 0..ch {
-                        let o = (y0 + cy) * buf_width;
-                        buf[o + rect.x..o + x1].fill(bg_px);
+                if x1 > rect.x {
+                    for row in nrows..old_hashes.len() {
+                        let y0 = rect.y + row * ch;
+                        if y0 + ch > rect.y + rect.height || y0 + ch > buf_height { continue; }
+                        for cy in 0..ch {
+                            let o = (y0 + cy) * buf_width;
+                            buf[o + rect.x..o + x1].fill(bg_px);
+                        }
                     }
-                }
-            }
-        }
-
-        // Scrollback indicator: repaint whenever any row under it was repainted
-        let has_indicator = indicator.is_some();
-        if let (Some(indicator), Some(buf)) = (indicator, buffer.as_deref_mut()) {
-            if dirty.iter().take(ind_rows).any(|d| *d) {
-                let ix = rect.x + rect.width.saturating_sub(indicator.len() * cw + 8);
-                let iy = rect.y + 4;
-                let ind_bg = pack(40, 40, 60);
-                for y in iy..iy + ch + 4 {
-                    for x in ix.saturating_sub(4)..ix + indicator.len() * cw + 4 {
-                        if x < buf_width && y < buf_height {
-                            let idx = y * buf_width + x;
-                            if idx < buf.len() { buf[idx] = ind_bg; }
+                    let used = (rect.height / ch.max(1)) * ch;
+                    if used < rect.height {
+                        let y_start = rect.y + used;
+                        let y_end = rect.bottom().min(buf_height);
+                        for y in y_start..y_end {
+                            let o = y * buf_width;
+                            buf[o + rect.x..o + x1].fill(bg_px);
                         }
                     }
                 }
-                self.draw_char_seq(buf, buf_width, buf_height, &indicator, ix, iy + 2, (200, 200, 255));
             }
         }
 
         if key != NO_CACHE {
             self.pane_rows.insert(key, new_hashes);
             self.pane_base_rows.insert(key, new_base);
-            self.pane_had_indicator.insert(key, has_indicator);
         }
         self.dirty_rows = dirty;
         self.sel_spans.clear();
@@ -1408,16 +1550,15 @@ impl Renderer {
         let y0 = rect.y + row * ch;
         if y0 + ch > rect.y + rect.height || y0 + ch > buf_height { return; }
 
-        // Row band background (replaces the old whole-frame buffer.fill).
+        // Row band background: always clear the full pane width so toggling
+        // DECSCNM on->off clears the right sub-cell margin cleanly.
         let dbg = self.def_bg();
         let theme_bg_px = pack(dbg.0, dbg.1, dbg.2);
-        // Under DECSCNM the whole pane is inverted, margins included.
-        let band_end = if self.scr_reverse { rect.x + rect.width } else { rect.x + cells.len().max(terminal.cols) * cw };
-        let bx1 = band_end.min(rect.x + rect.width).min(buf_width);
-        if bx1 > rect.x {
+        let rect_right = (rect.x + rect.width).min(buf_width);
+        if rect_right > rect.x {
             for cy in 0..ch {
                 let o = (y0 + cy) * buf_width;
-                buffer[o + rect.x..o + bx1].fill(theme_bg_px);
+                buffer[o + rect.x..o + rect_right].fill(theme_bg_px);
             }
         }
 
@@ -1444,8 +1585,7 @@ impl Renderer {
 
         for (col, cell) in cells.iter().enumerate() {
             let x0 = rect.x + col * cw;
-            if x0 + cw > rect.x + rect.width { continue; }
-            if x0 + cw > buf_width { continue; }
+            if x0 + cw > rect_right { continue; }
 
             // Kitty graphics: if this cell is covered by a placed image,
             // blit the corresponding slice of pixels and skip normal
@@ -1467,10 +1607,10 @@ impl Renderer {
             );
             if cell.reverse() { std::mem::swap(&mut fg, &mut bg); }
             if cell.dim() {
-                fg = (fg.0 / 2, fg.1 / 2, fg.2 / 2);
+                fg = dim_rgb(fg, bg);
             }
             // Selection: its background behind the glyph, text kept readable.
-            let selected = sel_span.map_or(false, |(a, b)| col >= a && col < b);
+            let selected = sel_span.is_some_and(|(a, b)| col >= a && col < b);
             if selected {
                 bg = sel_bg;
                 fg = self.theme.selection_text(fg, sel_bg);
@@ -1480,16 +1620,23 @@ impl Renderer {
             // Skip wide-char continuation placeholder
             if cell.c == '\0' { continue; }
 
+            let is_url = !url_ranges.is_empty() && url_ranges.iter().any(|&(s, e)| col >= s && col < e);
+            let is_cursor = show_cursor
+                && row == self.view_cursor_row
+                && col == terminal.cursor_col;
+            let on_filled_block = is_cursor
+                && self.window_focused
+                && terminal.cursor_style == crate::terminal::CursorStyle::Block;
+            if is_url && !on_filled_block && cell.c != ' ' && !cell.hidden() {
+                fg = self.theme.cursor;
+            }
+
             let style = font::style_bits(cell.bold(), cell.italic());
             let deco = if cell.hidden() { Deco::default() } else { cell_deco(cell) };
             let ul_rgb = match cell.underline_color() {
                 Some(c) if deco.ul != UnderlineStyle::None => self.resolve(c, true),
                 _ => fg,
             };
-
-            let is_cursor = show_cursor
-                && row == self.view_cursor_row
-                && col == terminal.cursor_col;
 
             let has_glyph = cell.c != ' ' && !cell.hidden() && !covered.get(col).copied().unwrap_or(false);
             let wide = has_glyph && font::is_wide(cell.c);
@@ -1514,55 +1661,35 @@ impl Renderer {
             } else {
                 self.draw_cell_slow(
                     cell, fg, bg, fill, is_cursor, wide, has_glyph, terminal.cursor_style,
-                    style, deco, ul_rgb, buffer, buf_width, x0, y0,
+                    style, deco, ul_rgb, buffer, buf_width, rect_right, x0, y0,
                 );
             }
 
             // Combining marks from the cluster extras, overlaid on the base glyph.
             if cell.extra_id() != 0 && !cell.hidden() {
                 let extra = cell.extra();
-                let on_block = is_cursor && terminal.cursor_style == crate::terminal::CursorStyle::Block;
-                let color = if on_block { self.theme.bg } else { fg };
-                self.overlay_marks(&extra, color, font::is_wide(cell.c), buffer, buf_width, x0, y0);
+                let color = if on_filled_block { self.theme.bg } else { fg };
+                self.overlay_marks(&extra, color, font::is_wide(cell.c), buffer, buf_width, rect_right, x0, y0);
             }
 
             // OSC 8 hyperlinks: dotted accent underline while Cmd is held
             // (all links) or when the pointer hovers the link.
             let link = cell.link();
             if link != 0 && (url_cmd || link == self.cur_hover_link) {
-                self.draw_link_underline(buffer, buf_width, buf_height, x0, y0, if font::is_wide(cell.c) { cw * 2 } else { cw });
+                let lw = (if font::is_wide(cell.c) { cw * 2 } else { cw }).min(rect_right.saturating_sub(x0));
+                self.draw_link_underline(buffer, buf_width, buf_height, x0, y0, lw);
             }
 
-            // URL: underline + accent color (only when Cmd held)
-            if !url_ranges.is_empty() {
-                let is_url = url_ranges.iter().any(|&(s, e)| col >= s && col < e);
-                if is_url {
-                    // Recolor text to accent/cursor color
+            // Plain-text URL underline (wide-char width aware, clipped to pane right).
+            if is_url && ch >= 2 {
+                let uy = y0 + ch - 2;
+                if uy < buf_height {
                     let accent = self.theme.cursor;
-                    if cell.c != ' ' && !cell.hidden() {
-                        let wide = font::is_wide(cell.c);
-                        let gw = if wide { cw * 2 } else { cw };
-                        let bitmap = if wide { self.font.rasterize_wide_styled(cell.c, style) } else { self.font.rasterize_styled(cell.c, style) };
-                        for cy in 0..ch {
-                            for cx in 0..gw.min(buf_width - x0) {
-                                let coverage = bitmap[cy * gw + cx] as u32;
-                                if coverage > 128 {
-                                    let idx = (y0 + cy) * buf_width + x0 + cx;
-                                    if idx < buffer.len() {
-                                        buffer[idx] = blend(accent, buffer[idx], coverage);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    // Underline
-                    let uy = y0 + ch - 2;
-                    if uy < buf_height {
-                        let ul_px = pack(accent.0, accent.1, accent.2);
-                        for cx in 0..cw {
-                            let idx = uy * buf_width + x0 + cx;
-                            if idx < buffer.len() { buffer[idx] = ul_px; }
-                        }
+                    let ul_px = pack(accent.0, accent.1, accent.2);
+                    let uw = (if font::is_wide(cell.c) { cw * 2 } else { cw }).min(rect_right.saturating_sub(x0));
+                    for cx in 0..uw {
+                        let idx = uy * buf_width + x0 + cx;
+                        if idx < buffer.len() { buffer[idx] = ul_px; }
                     }
                 }
             }
@@ -1611,6 +1738,7 @@ impl Renderer {
         shaped: &[(usize, font::ShapeFace, std::sync::Arc<shape::ShapedRun>)],
     ) {
         let right = (rect.x + rect.width).min(buf_width) as i32;
+        let bottom = (y0 + self.font.cell_height).min(rect.bottom()).min(buf_height) as i32;
         for (start, face, run) in shaped {
             let synth = face.synth_bold as u8 | (face.synth_italic as u8) << 1;
             for sg in &run.glyphs {
@@ -1626,7 +1754,7 @@ impl Renderer {
                 let fg_px = pack(cd.text.0, cd.text.1, cd.text.2);
                 for gy in 0..bm.h {
                     let py = oy + gy as i32;
-                    if py < y0 as i32 || py >= buf_height as i32 { continue; }
+                    if py < y0 as i32 || py >= bottom { continue; }
                     for gx in 0..bm.w {
                         let cov = bm.data[gy * bm.w + gx] as u32;
                         if cov == 0 { continue; }
@@ -1641,18 +1769,20 @@ impl Renderer {
     }
 
     /// Rasterize each combining mark in `extra` and blend it over the base
-    /// glyph's cell box at (`x0`, `y0`).
+    /// glyph's cell box at (`x0`, `y0`), clipped to `rect_right`.
+    #[allow(clippy::too_many_arguments)]
     fn overlay_marks(
         &mut self, extra: &str, color: Rgb, wide: bool,
-        buffer: &mut [u32], buf_width: usize, x0: usize, y0: usize,
+        buffer: &mut [u32], buf_width: usize, rect_right: usize, x0: usize, y0: usize,
     ) {
         let cw = self.font.cell_width;
         let ch = self.font.cell_height;
         let w = if wide { cw * 2 } else { cw };
+        let max_cx = w.min(rect_right.min(buf_width).saturating_sub(x0));
         for m in extra.chars().filter(|&c| font::is_overlay_mark(c)) {
             let bmp = self.font.rasterize_mark(m, wide);
             for cy in 0..ch {
-                for cx in 0..w.min(buf_width.saturating_sub(x0)) {
+                for cx in 0..max_cx {
                     let cov = bmp[cy * w + cx] as u32;
                     if cov == 0 { continue; }
                     let idx = (y0 + cy) * buf_width + x0 + cx;
@@ -1664,23 +1794,26 @@ impl Renderer {
         }
     }
 
-    /// Dotted underline in the accent color (hyperlink affordance).
+    /// Dotted underline in the accent color (hyperlink affordance), phase-aligned
+    /// across cell boundaries.
     fn draw_link_underline(
         &self, buffer: &mut [u32], buf_width: usize, buf_height: usize,
         x0: usize, y0: usize, w: usize,
     ) {
         let uy = y0 + self.font.cell_height.saturating_sub(2);
         if uy >= buf_height { return; }
+        let cw = self.font.cell_width;
         let a = self.theme.cursor;
         let px = pack(a.0, a.1, a.2);
-        for cx in (0..w).filter(|cx| cx % 2 == 0) {
+        for cx in (0..w).filter(|&cx| font::link_dot_on(cx, cw)) {
             let idx = uy * buf_width + x0 + cx;
             if x0 + cx < buf_width && idx < buffer.len() { buffer[idx] = px; }
         }
     }
 
     /// Per-pixel blending path: cursor cells, wide glyphs, and cells without
-    /// a glyph (background only). Mirrors the original renderer exactly.
+    /// a glyph (background only). Clipped strictly to `rect_right`.
+    #[allow(clippy::too_many_arguments)]
     fn draw_cell_slow(
         &mut self,
         cell: &Cell,
@@ -1696,25 +1829,37 @@ impl Renderer {
         ul_rgb: Rgb,
         buffer: &mut [u32],
         buf_width: usize,
+        rect_right: usize,
         x0: usize,
         y0: usize,
     ) {
         let cw = self.font.cell_width;
         let ch = self.font.cell_height;
+        let max_w = rect_right.min(buf_width).saturating_sub(x0);
+        if max_w == 0 {
+            return;
+        }
+        let scale = self.effective_scale();
+        let cur_t = (2.0 * scale).round().max(2.0) as usize;
+        let hol_t = scale.round().max(1.0) as usize;
+        let focused = self.window_focused;
+        let hollow_cursor = is_cursor && !focused;
+        let filled_block = is_cursor && focused && cursor_style == crate::terminal::CursorStyle::Block;
 
-        // Determine cursor width (2 cells for wide chars)
-        let cursor_w = if is_cursor {
+        // Determine cursor width (2 cells for wide chars), clipped to pane right.
+        let cursor_w = (if is_cursor {
             use unicode_width::UnicodeWidthChar;
             cell.c.width().unwrap_or(1).max(1) * cw
-        } else { cw };
+        } else {
+            cw
+        })
+        .min(max_w);
 
         // Background fill
-        if fill || (is_cursor && cursor_style == crate::terminal::CursorStyle::Block) {
-            let fill = if is_cursor && cursor_style == crate::terminal::CursorStyle::Block {
-                self.theme.cursor
-            } else { bg };
-            let px = pack(fill.0, fill.1, fill.2);
-            let fill_w = if is_cursor { cursor_w } else if wide { cw * 2 } else { cw };
+        if fill || filled_block {
+            let fill_rgb = if filled_block { self.theme.cursor } else { bg };
+            let px = pack(fill_rgb.0, fill_rgb.1, fill_rgb.2);
+            let fill_w = (if is_cursor { cursor_w } else if wide { cw * 2 } else { cw }).min(max_w);
             for cy in 0..ch {
                 let offset = (y0 + cy) * buf_width + x0;
                 if offset + fill_w <= buffer.len() {
@@ -1723,41 +1868,69 @@ impl Renderer {
             }
         }
 
-        // Bar cursor (left 2px)
-        if is_cursor && cursor_style == crate::terminal::CursorStyle::Bar {
-            let bar_px = pack(self.theme.cursor.0, self.theme.cursor.1, self.theme.cursor.2);
-            for cy in 0..ch {
-                let offset = (y0 + cy) * buf_width + x0;
-                if offset + 1 < buffer.len() {
-                    buffer[offset] = bar_px;
-                    buffer[offset + 1] = bar_px;
+        // Unfocused hollow block cursor outline
+        if hollow_cursor && cursor_w > 0 {
+            let px = pack(self.theme.cursor.0, self.theme.cursor.1, self.theme.cursor.2);
+            let t = hol_t.min(cursor_w).min(ch);
+            for cy in 0..t {
+                let top_off = (y0 + cy) * buf_width + x0;
+                if top_off + cursor_w <= buffer.len() {
+                    buffer[top_off..top_off + cursor_w].fill(px);
+                }
+                let bot_off = (y0 + ch - 1 - cy) * buf_width + x0;
+                if bot_off + cursor_w <= buffer.len() {
+                    buffer[bot_off..bot_off + cursor_w].fill(px);
+                }
+            }
+            for cy in t..ch.saturating_sub(t) {
+                let left_off = (y0 + cy) * buf_width + x0;
+                if left_off + t <= buffer.len() {
+                    buffer[left_off..left_off + t].fill(px);
+                }
+                if cursor_w > t {
+                    let right_off = (y0 + cy) * buf_width + x0 + cursor_w - t;
+                    if right_off + t <= buffer.len() {
+                        buffer[right_off..right_off + t].fill(px);
+                    }
                 }
             }
         }
 
-        // Underline cursor (bottom 2px, width matches char)
-        if is_cursor && cursor_style == crate::terminal::CursorStyle::Underline {
+        // Bar cursor (scaled thickness on left edge)
+        if is_cursor && focused && cursor_style == crate::terminal::CursorStyle::Bar {
+            let bar_px = pack(self.theme.cursor.0, self.theme.cursor.1, self.theme.cursor.2);
+            let bw = cur_t.min(cursor_w);
+            for cy in 0..ch {
+                let offset = (y0 + cy) * buf_width + x0;
+                if offset + bw <= buffer.len() {
+                    buffer[offset..offset + bw].fill(bar_px);
+                }
+            }
+        }
+
+        // Underline cursor (scaled thickness at bottom edge, clipped to pane right)
+        if is_cursor && focused && cursor_style == crate::terminal::CursorStyle::Underline {
             let ul_px = pack(self.theme.cursor.0, self.theme.cursor.1, self.theme.cursor.2);
-            for dy in 0..2usize {
+            let h = cur_t.min(ch);
+            for dy in 0..h {
                 let uy = y0 + ch.saturating_sub(1 + dy);
-                for cx in 0..cursor_w {
-                    let idx = uy * buf_width + x0 + cx;
-                    if idx < buffer.len() { buffer[idx] = ul_px; }
+                let offset = uy * buf_width + x0;
+                if offset + cursor_w <= buffer.len() {
+                    buffer[offset..offset + cursor_w].fill(ul_px);
                 }
             }
         }
 
         if has_glyph {
-            let text_color = if is_cursor && cursor_style == crate::terminal::CursorStyle::Block {
-                self.theme.bg
-            } else { fg };
+            let text_color = if filled_block { self.theme.bg } else { fg };
             let fg_px = pack(text_color.0, text_color.1, text_color.2);
             let gw = if wide { cw * 2 } else { cw };
+            let draw_w = gw.min(max_w);
             let bitmap = if wide { self.font.rasterize_wide_styled(cell.c, style) } else { self.font.rasterize_styled(cell.c, style) };
             for cy in 0..ch {
                 let row_off = (y0 + cy) * buf_width + x0;
                 let bmp_off = cy * gw;
-                for cx in 0..gw.min(buf_width - x0) {
+                for cx in 0..draw_w {
                     let coverage = bitmap[bmp_off + cx] as u32;
                     if coverage == 0 { continue; }
                     let idx = row_off + cx;
@@ -1771,11 +1944,9 @@ impl Renderer {
         }
 
         if deco.any() {
-            let text_color = if is_cursor && cursor_style == crate::terminal::CursorStyle::Block {
-                self.theme.bg
-            } else { fg };
-            let ul_c = if cell.underline_color().is_some() && !(is_cursor && cursor_style == crate::terminal::CursorStyle::Block) { ul_rgb } else { text_color };
-            let w = (if wide { cw * 2 } else { cursor_w.max(cw) }).min(buf_width.saturating_sub(x0));
+            let text_color = if filled_block { self.theme.bg } else { fg };
+            let ul_c = if cell.underline_color().is_some() && !filled_block { ul_rgb } else { text_color };
+            let w = (if wide { cw * 2 } else { cursor_w.max(cw) }).min(max_w);
             let dm = self.font.deco;
             font::paint_decor(
                 buffer, buf_width, x0, y0, w, ch, &deco, &dm,
@@ -1784,19 +1955,10 @@ impl Renderer {
         }
     }
 
-    fn draw_char_seq(
-        &mut self, buffer: &mut [u32], buf_width: usize, buf_height: usize,
-        text: &str, x: usize, y: usize, color: Rgb,
-    ) {
-        let cw = self.font.cell_width;
-        for (i, c) in text.chars().enumerate() {
-            if c == ' ' { continue; }
-            self.draw_char(buffer, buf_width, buf_height, c, x + i * cw, y, color);
-        }
-    }
-
     /// Blend every unfocused pane toward the theme background so the active
-    /// pane stands out. The hovered pane is dimmed half as much.
+    /// pane stands out. The hovered pane is dimmed half as much. Supports both
+    /// opaque CPU pixels and translucent GPU UI-layer pixels (`UI_TRANSPARENT`),
+    /// dimming Kitty images and pane content uniformly.
     fn dim_unfocused_panes(
         &self,
         layouts: &[(usize, PaneRect, bool)],
@@ -1805,32 +1967,38 @@ impl Renderer {
         buf_height: usize,
         hover_pane: Option<usize>,
     ) {
-        let bg = [self.theme.bg.0 as i32, self.theme.bg.1 as i32, self.theme.bg.2 as i32];
+        let bg_rgb = self.theme.bg;
+        let bg = [bg_rgb.0 as i32, bg_rgb.1 as i32, bg_rgb.2 as i32];
         for (idx, rect, is_active) in layouts {
             if *is_active { continue; }
-            let k = if hover_pane == Some(*idx) { UNFOCUSED_DIM * 0.5 } else { UNFOCUSED_DIM };
-            let k = (k.clamp(0.0, 1.0) * 256.0) as i32;
+            let kf = if hover_pane == Some(*idx) { UNFOCUSED_DIM * 0.5 } else { UNFOCUSED_DIM };
+            let k = (kf.clamp(0.0, 1.0) * 256.0) as i32;
+            let a = ((k as f32 / 256.0) * 255.0).round() as u32;
             let x0 = rect.x.min(buf_width);
             let x1 = rect.right().min(buf_width);
             for y in rect.y..rect.bottom().min(buf_height) {
                 let row = &mut buffer[y * buf_width + x0..y * buf_width + x1];
                 for px in row.iter_mut() {
                     let p = *px;
-                    let r = ((p >> 16) & 0xff) as i32;
-                    let g = ((p >> 8) & 0xff) as i32;
-                    let b = (p & 0xff) as i32;
-                    let r = r + (((bg[0] - r) * k) >> 8);
-                    let g = g + (((bg[1] - g) * k) >> 8);
-                    let b = b + (((bg[2] - b) * k) >> 8);
-                    *px = (r as u32) << 16 | (g as u32) << 8 | b as u32;
+                    if p >> 24 != 0 {
+                        *px = crate::ui::blend_ui(p, bg_rgb, a);
+                    } else {
+                        let r = ((p >> 16) & 0xff) as i32;
+                        let g = ((p >> 8) & 0xff) as i32;
+                        let b = (p & 0xff) as i32;
+                        let r = r + (((bg[0] - r) * k) >> 8);
+                        let g = g + (((bg[1] - g) * k) >> 8);
+                        let b = b + (((bg[2] - b) * k) >> 8);
+                        *px = (r as u32) << 16 | (g as u32) << 8 | b as u32;
+                    }
                 }
             }
         }
     }
 
-    /// Ghostty-style 1px dividers: muted by default, tinted with the cursor
-    /// color where they touch the active pane, and a 3px highlight while
-    /// hovered or dragged.
+    /// Ghostty-style dividers: luminance-aware muted by default, tinted with
+    /// the cursor color where they touch the active pane, and highlighted in a
+    /// second pass while hovered or dragged so T-junctions never notch them.
     fn render_pane_borders(
         &self,
         layouts: &[(usize, PaneRect, bool)],
@@ -1840,51 +2008,66 @@ impl Renderer {
         buf_height: usize,
         ui: &SplitUiState,
     ) {
-        let muted = lighten(self.theme.bg, DIVIDER_LIGHTEN);
-        let muted_px = pack(muted.0, muted.1, muted.2);
+        let scale = self.effective_scale();
+        let base_t = scale.round().max(1.0) as isize;
+        let muted = crate::config::mix_rgb(self.theme.bg, self.theme.fg, 0.14);
+        let muted_px = pack_rgb(muted);
         let tint_px = blend(self.theme.cursor, muted_px, 153); // cursor @ 60%
         let hot = self.theme.cursor;
-        let hot_px = pack(hot.0, hot.1, hot.2);
+        let hot_px = pack_rgb(hot);
         let active = layouts.iter().find(|l| l.2).map(|l| l.1);
 
-        for (i, b) in borders.iter().enumerate() {
-            let hot_border = match ui.dragging_border {
-                Some(d) => d == i,
-                None => ui.hover_border == Some(i),
-            };
-            let horizontal = b.dir == SplitDir::Horizontal;
-            let (span0, span1) = if horizontal {
-                (b.area.y, b.area.bottom())
-            } else {
-                (b.area.x, b.area.right())
-            };
-            // Part of the divider that touches the active pane.
-            let tinted = active.and_then(|a| {
-                let (touches, a0, a1) = if horizontal {
-                    (a.right() == b.pos || a.x == b.pos + BORDER, a.y, a.bottom())
+        let is_hot = |i: usize| match ui.dragging_border {
+            Some(d) => d == i,
+            None => ui.hover_border == Some(i),
+        };
+
+        // Pass 1: non-hot borders; Pass 2: hot/dragged border on top (no T-junction notches).
+        for pass_hot in [false, true] {
+            for (i, b) in borders.iter().enumerate() {
+                let hot_border = is_hot(i);
+                if hot_border != pass_hot {
+                    continue;
+                }
+                let horizontal = b.dir == SplitDir::Horizontal;
+                let (span0, span1) = if horizontal {
+                    (b.area.y, b.area.bottom())
                 } else {
-                    (a.bottom() == b.pos || a.y == b.pos + BORDER, a.x, a.right())
+                    (b.area.x, b.area.right())
                 };
-                let (s, e) = (a0.max(span0), a1.min(span1));
-                (touches && s < e).then_some((s, e))
-            });
-            // Pixel at (position along the divider, offset across it).
-            let at = |t: usize, off: isize| -> Option<usize> {
-                let across = b.pos.checked_add_signed(off)?;
-                let (x, y) = if horizontal { (across, t) } else { (t, across) };
-                (x < buf_width && y < buf_height).then(|| y * buf_width + x)
-            };
-            for t in span0..span1 {
-                let px = match tinted {
-                    Some((s, e)) if t >= s && t < e => tint_px,
-                    _ => muted_px,
+                // Part of the divider that touches the active pane.
+                let tinted = active.and_then(|a| {
+                    let (touches, a0, a1) = if horizontal {
+                        (a.right() == b.pos || a.x == b.pos + BORDER, a.y, a.bottom())
+                    } else {
+                        (a.bottom() == b.pos || a.y == b.pos + BORDER, a.x, a.right())
+                    };
+                    let (s, e) = (a0.max(span0), a1.min(span1));
+                    (touches && s < e).then_some((s, e))
+                });
+                let at = |t: usize, off: isize| -> Option<usize> {
+                    let across = b.pos.checked_add_signed(off)?;
+                    let (x, y) = if horizontal { (across, t) } else { (t, across) };
+                    (x < buf_width && y < buf_height).then(|| y * buf_width + x)
                 };
-                if let Some(i) = at(t, 0) { buffer[i] = px; }
-                if hot_border {
-                    if let Some(i) = at(t, 0) { buffer[i] = hot_px; }
-                    for off in [-1isize, 1] {
-                        if let Some(i) = at(t, off) {
-                            buffer[i] = blend(hot, buffer[i], 120);
+                for t in span0..span1 {
+                    if !hot_border {
+                        let px = match tinted {
+                            Some((s, e)) if t >= s && t < e => tint_px,
+                            _ => muted_px,
+                        };
+                        for off in 0..base_t {
+                            if let Some(idx) = at(t, off) { buffer[idx] = px; }
+                        }
+                    } else {
+                        for off in 0..base_t {
+                            if let Some(idx) = at(t, off) { buffer[idx] = hot_px; }
+                        }
+                        let glow = base_t;
+                        for off in (-glow..0).chain(base_t..base_t + glow) {
+                            if let Some(idx) = at(t, off) {
+                                buffer[idx] = blend(hot, buffer[idx], 120);
+                            }
                         }
                     }
                 }
@@ -1892,27 +2075,77 @@ impl Renderer {
         }
     }
 
-    /// Small "ZOOM" tag in the bottom-right corner of a zoomed pane.
-    fn draw_zoom_badge(&mut self, buffer: &mut [u32], buf_width: usize, buf_height: usize, rect: PaneRect) {
+    /// Luminance-aware scrollback `[N/M]` pill drawn onto the transient output
+    /// buffer (top-right of the scrolled pane).
+    fn draw_scrollback_indicator(
+        &mut self,
+        buffer: &mut [u32],
+        buf_width: usize,
+        buf_height: usize,
+        rect: PaneRect,
+        label: &str,
+    ) {
         let cw = self.font.cell_width;
         let ch = self.font.cell_height;
-        let label = "ZOOM";
-        let bw = label.len() * cw + 12;
-        let bh = ch + 4;
-        if rect.width < bw + 8 || rect.height < bh + 8 { return; }
-        let x = rect.right() - bw - 6;
-        let y = rect.bottom() - bh - 6;
-        let c = self.theme.cursor;
-        let badge_px = blend(c, pack(self.theme.bg.0, self.theme.bg.1, self.theme.bg.2), 200);
-        for yy in y..(y + bh).min(buf_height) {
-            let o = yy * buf_width;
-            if o + x + bw <= buffer.len() { buffer[o + x..o + x + bw].fill(badge_px); }
+        let scale = self.effective_scale();
+        let tk = crate::ui::kit::Tokens::with_scale(&self.theme, cw.max(1), ch.max(1), scale);
+        let pad_x = (6.0 * scale).round() as usize;
+        let pad_y = (2.0 * scale).round() as usize;
+        let margin = (6.0 * scale).round() as usize;
+        let bw = label.chars().count() * cw + 2 * pad_x;
+        let bh = ch + 2 * pad_y;
+        if rect.width < bw + margin || rect.height < bh + margin {
+            return;
         }
-        self.draw_char_seq(buffer, buf_width, buf_height, label, x + 6, y + 2, self.theme.bg);
+        let x = rect.right().saturating_sub(bw + margin);
+        let y = rect.y + margin;
+        let r = crate::ui::kit::Rect::new(x, y, bw, bh);
+        let mut cx = crate::ui::kit::Ctx::new(buffer, buf_width, buf_height, &mut self.font, &tk);
+        cx.fill_rrect(r, tk.radius_sm, tk.border_strong);
+        cx.fill_rrect(r.inset(1, 1), tk.radius_sm.saturating_sub(1), tk.elevated);
+        cx.text(x + pad_x, y + pad_y, label, tk.accent);
+    }
+
+    /// Unobtrusive top-right "ZOOM" pill on a zoomed pane (stays clear of
+    /// bottom-right status bars and Change Review chips).
+    fn draw_zoom_badge(
+        &mut self,
+        buffer: &mut [u32],
+        buf_width: usize,
+        buf_height: usize,
+        rect: PaneRect,
+        has_scrollback_pill: bool,
+    ) {
+        let cw = self.font.cell_width;
+        let ch = self.font.cell_height;
+        let scale = self.effective_scale();
+        let tk = crate::ui::kit::Tokens::with_scale(&self.theme, cw.max(1), ch.max(1), scale);
+        let label = "ZOOM";
+        let pad_x = (6.0 * scale).round() as usize;
+        let pad_y = (2.0 * scale).round() as usize;
+        let margin = (6.0 * scale).round() as usize;
+        let bw = label.len() * cw + 2 * pad_x;
+        let bh = ch + 2 * pad_y;
+        let y_off = if has_scrollback_pill { bh + margin } else { 0 };
+        if rect.width < bw + 2 * margin || rect.height < bh + y_off + 2 * margin {
+            return;
+        }
+        let x = rect.right().saturating_sub(bw + margin);
+        let y = rect.y + margin + y_off;
+        let r = crate::ui::kit::Rect::new(x, y, bw, bh);
+        let fg = if crate::ui::kit::contrast((0, 0, 0), tk.accent) > crate::ui::kit::contrast((255, 255, 255), tk.accent) {
+            (0, 0, 0)
+        } else {
+            (255, 255, 255)
+        };
+        let mut cx = crate::ui::kit::Ctx::new(buffer, buf_width, buf_height, &mut self.font, &tk);
+        cx.fill_rrect_ex(r, tk.radius_sm, tk.accent, 215, crate::ui::kit::draw::ALL);
+        cx.text(x + pad_x, y + pad_y, label, fg);
     }
 
     /// Render a snapshot grid (used by TimeWarp playback) with its top-left
     /// cell at (`offset_x`, `offset_y`) (the padded content area origin).
+    #[allow(clippy::too_many_arguments)]
     pub fn render_snapshot(
         &mut self,
         grid: &[Vec<crate::terminal::Cell>],
@@ -1925,40 +2158,48 @@ impl Renderer {
     ) {
         let cw = self.font.cell_width;
         let ch = self.font.cell_height;
-        let rows = grid.len();
 
-        for row in 0..rows {
-            let cols = grid[row].len();
-            for col in 0..cols {
+        for (row, grid_row) in grid.iter().enumerate() {
+            let y0 = offset_y + row * ch;
+            if y0 + ch > buf_height { continue; }
+            for (col, cell) in grid_row.iter().enumerate() {
+                if cell.c == '\0' { continue; }
                 let x0 = offset_x + col * cw;
-                let y0 = offset_y + row * ch;
-                if x0 + cw > buf_width || y0 + ch > buf_height { continue; }
+                if x0 + cw > buf_width { continue; }
 
-                let cell = &grid[row][col];
                 let (mut fg, mut bg) = (self.resolve_fg(cell), self.resolve(cell.bg, false));
                 if cell.reverse() { std::mem::swap(&mut fg, &mut bg); }
-                if cell.dim() { fg = (fg.0 / 2, fg.1 / 2, fg.2 / 2); }
+                if cell.dim() { fg = dim_rgb(fg, bg); }
 
                 let is_cursor = row == cursor_row && col == cursor_col;
+                let has_glyph = cell.c != ' ' && !cell.hidden();
+                let wide = has_glyph && font::is_wide(cell.c);
+                let gw = if wide { cw * 2 } else { cw };
+                let max_w = buf_width.saturating_sub(x0);
+                let draw_w = gw.min(max_w);
 
                 let fill = if is_cursor { self.theme.cursor } else { bg };
                 if is_cursor || cell.bg != Color::Default || cell.reverse() {
                     let px = pack(fill.0, fill.1, fill.2);
                     for cy in 0..ch {
                         let offset = (y0 + cy) * buf_width + x0;
-                        if offset + cw <= buffer.len() {
-                            buffer[offset..offset + cw].fill(px);
+                        if offset + draw_w <= buffer.len() {
+                            buffer[offset..offset + draw_w].fill(px);
                         }
                     }
                 }
 
-                if cell.c != ' ' && !cell.hidden() {
+                if has_glyph {
                     let text_color = if is_cursor { self.theme.bg } else { fg };
                     let style = font::style_bits(cell.bold(), cell.italic());
-                    let bitmap = self.font.rasterize_styled(cell.c, style);
+                    let bitmap = if wide {
+                        self.font.rasterize_wide_styled(cell.c, style)
+                    } else {
+                        self.font.rasterize_styled(cell.c, style)
+                    };
                     for cy in 0..ch {
-                        for cx in 0..cw {
-                            let coverage = bitmap[cy * cw + cx] as u32;
+                        for cx in 0..draw_w {
+                            let coverage = bitmap[cy * gw + cx] as u32;
                             if coverage == 0 { continue; }
                             let idx = (y0 + cy) * buf_width + x0 + cx;
                             if idx < buffer.len() {
@@ -1967,13 +2208,18 @@ impl Renderer {
                         }
                     }
                 }
+                if cell.extra_id() != 0 && !cell.hidden() {
+                    let extra = cell.extra();
+                    let color = if is_cursor { self.theme.bg } else { fg };
+                    self.overlay_marks(&extra, color, font::is_wide(cell.c), buffer, buf_width, buf_width, x0, y0);
+                }
                 if !cell.hidden() {
                     let deco = cell_deco(cell);
                     if deco.any() {
                         let ul_c = cell.underline_color().map_or(if is_cursor { self.theme.bg } else { fg }, |c| self.resolve(c, true));
                         let tc = if is_cursor { self.theme.bg } else { fg };
                         let dm = self.font.deco;
-                        font::paint_decor(buffer, buf_width, x0, y0, cw, ch, &deco, &dm,
+                        font::paint_decor(buffer, buf_width, x0, y0, draw_w, ch, &deco, &dm,
                             pack(tc.0, tc.1, tc.2), pack(ul_c.0, ul_c.1, ul_c.2));
                     }
                 }
@@ -2055,7 +2301,7 @@ impl Renderer {
     }
 }
 
-use crate::ui::{pack, pack_rgb, darken, dim, lighten};
+use crate::ui::{pack, pack_rgb, darken};
 
 /// Blit the slice of `img` that belongs in one terminal cell (as identified
 /// by `ic.offset_x`/`offset_y`, the cell's position within the image's
@@ -2144,30 +2390,70 @@ fn blend(fg: Rgb, base: u32, alpha: u32) -> u32 {
     pack(r as u8, g as u8, b as u8)
 }
 
-/// Ghostty-style tab shape: top-rounded rect, bottom flush, side margins for
-/// the gap between neighbours.
-fn fill_tab_shape(buffer: &mut [u32], buf_width: usize, x0: usize, x1: usize, bar_height: usize, px: u32) {
-    let margin = 4;
-    let top = 3;
+/// Ghostty-style tab shape: top-rounded rect with fractional-coverage
+/// anti-aliased corners and DPI-scaled radius/margins, flush bottom.
+fn fill_tab_shape(
+    buffer: &mut [u32],
+    buf_width: usize,
+    x0: usize,
+    x1: usize,
+    bar_height: usize,
+    color: Rgb,
+    scale: f32,
+) {
+    let margin = (4.0 * scale).round() as usize;
+    let top = (3.0 * scale).round() as usize;
     let pl = x0 + margin;
     let pr = x1.saturating_sub(margin);
-    let r = 8i32;
+    if pl >= pr || top >= bar_height {
+        return;
+    }
+    let w = pr - pl;
+    let h = bar_height - top;
+    let r = (8.0 * scale).min((w as f32) * 0.5).min(h as f32);
+    let r_ceil = r.ceil() as usize;
+    let px = pack_rgb(color);
+    let max_x = pr.min(buf_width);
+
     for y in top..bar_height {
-        let dy = (top as i32 + r) - y as i32;
-        let inset = if dy > 0 && dy <= r {
-            // Anti-aliased rounded corner
-            let exact = r as f32 - ((r * r - dy * dy) as f32).sqrt();
-            exact.round() as i32
-        } else {
-            0
-        };
-        let rl = (pl as i32 + inset).max(0) as usize;
-        let rr = (pr as i32 - inset).max(0) as usize;
-        if rl < rr && rl < buf_width {
-            let off = y * buf_width + rl;
-            let end = (off + rr - rl).min(buffer.len());
-            if off < buffer.len() {
-                buffer[off..end].fill(px);
+        let row_off = y * buf_width;
+        if row_off >= buffer.len() {
+            break;
+        }
+        let in_top_band = y < top + r_ceil;
+        if !in_top_band {
+            let end = (row_off + max_x).min(buffer.len());
+            if row_off + pl < end {
+                buffer[row_off + pl..end].fill(px);
+            }
+            continue;
+        }
+        let fy = y as f32 + 0.5;
+        let cy = top as f32 + r;
+        let lx = pl as f32 + r;
+        let rx = pr as f32 - r;
+        for x in pl..max_x {
+            let fx = x as f32 + 0.5;
+            let cov = if fx < lx {
+                let d = (fx - lx).hypot(fy - cy) - r;
+                (0.5 - d).clamp(0.0, 1.0)
+            } else if fx > rx {
+                let d = (fx - rx).hypot(fy - cy) - r;
+                (0.5 - d).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            if cov <= 0.0 {
+                continue;
+            }
+            let idx = row_off + x;
+            if idx >= buffer.len() {
+                break;
+            }
+            if cov >= 0.999 {
+                buffer[idx] = px;
+            } else {
+                buffer[idx] = blend(color, buffer[idx], (cov * 255.0).round() as u32);
             }
         }
     }
@@ -3089,5 +3375,29 @@ mod tests {
         let c = t.corner(&on, 0, 1);
         assert_ne!(c, t.bg_px());
         assert_ne!(c, t.sel_px());
+    }
+
+    #[test]
+    fn cursor_blink_disabled_and_unfocused_hollow_cursor() {
+        let Some(mut t) = SelRig::new(20, 4, "hi") else { return };
+        let crow = t.wm.active_pane().terminal.cursor_row;
+        let ccol = t.wm.active_pane().terminal.cursor_col;
+        // Switch terminal to Bar cursor and force odd 500ms blink-off phase.
+        t.wm.active_pane_mut().terminal.cursor_style = crate::terminal::CursorStyle::Bar;
+        t.r.start_time = std::time::Instant::now() - std::time::Duration::from_millis(600);
+        t.r.set_cursor_blink(false);
+        let steady = t.frame();
+        let cursor_cell = t.cell(&steady, crow, ccol);
+        let cur_px = pack_rgb(t.r.theme.cursor);
+        assert!(cursor_cell.contains(&cur_px), "Bar cursor must remain visible when cursor_blink is disabled");
+
+        // Unfocused window renders hollow outline (border has cursor color, center has bg).
+        t.r.set_window_focused(false);
+        let unfocused = t.frame();
+        let cw = t.r.font.cell_width;
+        let ch = t.r.font.cell_height;
+        let cell = t.cell(&unfocused, crow, ccol);
+        assert_eq!(cell[0], cur_px, "top-left corner of hollow cursor should be cursor color");
+        assert_eq!(cell[(ch / 2) * cw + (cw / 2)], t.bg_px(), "center of hollow cursor should remain background");
     }
 }

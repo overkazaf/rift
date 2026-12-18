@@ -109,6 +109,9 @@ pub struct GpuText {
     pub layout_gen: u64,
     /// pane index -> (first slot, row count)
     panes: HashMap<usize, (usize, usize)>,
+    /// Ordered `(first_slot, row_count, scissor_rect)` per pane for per-pane
+    /// GPU scissor clipping so wide CJK/ligatures never bleed across split dividers.
+    pane_scissors: Vec<(usize, usize, PaneRect)>,
     /// Rows rebuilt since the last submit (profiling).
     pub rows_built: u64,
     /// Slots whose instance list was truncated to `cap`.
@@ -145,6 +148,7 @@ impl GpuText {
             tail: Vec::new(),
             layout_gen: 0,
             panes: HashMap::new(),
+            pane_scissors: Vec::new(),
             rows_built: 0,
             overflowed: 0,
             cap_per_col: 3,
@@ -159,12 +163,14 @@ impl GpuText {
     /// everything dirty.
     pub fn layout(&mut self, panes: &[(usize, PaneRect)], cw: usize, ch: usize) {
         self.panes.clear();
+        self.pane_scissors.clear();
         self.pane_had_images.clear();
         let mut total = 0;
         let mut max_cols = 1;
         for (idx, r) in panes {
             let rows = r.height / ch.max(1);
             self.panes.insert(*idx, (total, rows));
+            self.pane_scissors.push((total, rows, *r));
             total += rows;
             max_cols = max_cols.max(r.width / cw.max(1) + 1);
         }
@@ -175,10 +181,24 @@ impl GpuText {
         self.layout_gen += 1;
     }
 
+    /// Per-pane `(first_slot, row_count, scissor_rect)` for GPU scissor clipping.
+    #[inline]
+    pub fn pane_scissors(&self) -> &[(usize, usize, PaneRect)] {
+        &self.pane_scissors
+    }
+
+    /// Whether `pane` had Kitty image pixels blitted into the UI layer on the
+    /// previous frame (so clearing placements forces a UI-layer clear pass).
+    #[inline]
+    pub fn pane_had_images(&self, pane: usize) -> bool {
+        self.pane_had_images.get(&pane).copied().unwrap_or(false)
+    }
+
     /// Shift unchanged row slots vertically by `delta` rows (`> 0`: content
     /// moved up, so new row `r` inherits old row `r + delta`; `< 0`: content
     /// moved down, so new row `r + |delta|` inherits old row `r`), updating
-    /// each moved instance's `pos[1]` by `dy_px` in place.
+    /// each moved instance's `pos[1]` by `dy_px` in place and refreshing atlas
+    /// page LRU timestamps so visible pages are never prematurely evicted.
     ///
     /// Caller guarantees every row with `keep_mask[r] == false` will be rebuilt
     /// in this frame (including any source slot emptied by a move).
@@ -194,6 +214,12 @@ impl GpuText {
                     let mut moved = std::mem::take(&mut self.slots[base + r + k].inst);
                     for inst in &mut moved {
                         inst.pos[1] += dy_px;
+                        let kind = inst.kind & 0xff;
+                        if kind == KIND_MASK {
+                            self.atlas.touch_page((inst.kind >> 8) as u8);
+                        } else if kind == KIND_COLOR {
+                            self.color_atlas.touch_page((inst.kind >> 8) as u8);
+                        }
                     }
                     let dst = &mut self.slots[base + r];
                     dst.inst = moved;
@@ -207,6 +233,12 @@ impl GpuText {
                     let mut moved = std::mem::take(&mut self.slots[base + r].inst);
                     for inst in &mut moved {
                         inst.pos[1] += dy_px;
+                        let kind = inst.kind & 0xff;
+                        if kind == KIND_MASK {
+                            self.atlas.touch_page((inst.kind >> 8) as u8);
+                        } else if kind == KIND_COLOR {
+                            self.color_atlas.touch_page((inst.kind >> 8) as u8);
+                        }
                     }
                     let dst = &mut self.slots[base + dst_r];
                     dst.inst = moved;
@@ -302,7 +334,7 @@ impl GpuText {
             }
             GlyphKey::LinkDots { w } => {
                 let w = w as usize;
-                let data: Vec<u8> = (0..w).map(|x| if x % 2 == 0 { 255 } else { 0 }).collect();
+                let data: Vec<u8> = (0..w).map(|x| if font::link_dot_on(x, cw) { 255 } else { 0 }).collect();
                 Bitmap::crop_mask(&data, w, 1, 0, ch as i32 - 2)
             }
             GlyphKey::Color { .. } => Bitmap::empty(),
@@ -407,14 +439,16 @@ impl Renderer {
         self.hl_hash.get(&row).copied().unwrap_or(0)
     }
 
-    /// Per-frame quads that follow the rows: margin strips below the last
-    /// row of each pane and the dimming of unfocused panes.
+    /// Per-frame quads that follow the rows: sub-cell bottom margin strips of
+    /// each pane. (Unfocused pane dimming runs on the UI layer in
+    /// `dim_unfocused_panes` so it dims Kitty images & chrome consistently with
+    /// CPU rendering.)
     pub(super) fn gpu_frame_tail(
         &mut self,
         layouts: &[(usize, PaneRect, bool)],
-        slots: &[(usize, PaneRect, bool)],
+        _slots: &[(usize, PaneRect, bool)],
         wm: &WindowManager,
-        hover_pane: Option<usize>,
+        _hover_pane: Option<usize>,
     ) {
         let ch = self.font.cell_height.max(1);
         let Some(mut g) = self.gpu.take() else { return };
@@ -423,24 +457,9 @@ impl Renderer {
         for (idx, rect, _) in layouts {
             let used = rect.height / ch * ch;
             if used < rect.height {
-                let reverse = active_tab.pane(*idx).map_or(false, |p| p.terminal.reverse_screen);
+                let reverse = active_tab.pane(*idx).is_some_and(|p| p.terminal.reverse_screen);
                 let c = if reverse { self.theme.fg } else { self.theme.bg };
                 g.tail.push(Inst::solid_rgb(rect.x, rect.y + used, rect.width, rect.height - used, c));
-            }
-        }
-        if slots.len() > 1 {
-            for (idx, rect, active) in slots {
-                if *active {
-                    continue;
-                }
-                let k = if hover_pane == Some(*idx) { UNFOCUSED_DIM * 0.5 } else { UNFOCUSED_DIM };
-                // Same weight as the CPU blend: k256 / 256 toward the theme bg.
-                let k256 = (k.clamp(0.0, 1.0) * 256.0) as i32;
-                let a = ((k256 as f32 / 256.0) * 255.0).round() as u8;
-                g.tail.push(Inst::solid(
-                    rect.x as f32, rect.y as f32, rect.width as f32, rect.height as f32,
-                    rgba(self.theme.bg, a),
-                ));
             }
         }
         g.tail.truncate(TAIL_CAP);
@@ -516,7 +535,11 @@ impl Renderer {
             self.scratch.url_ranges = url_ranges;
             g.set_slot(slot, out);
         }
-        g.pane_had_images.insert(pane, has_images);
+        // Only reset `pane_had_images` to `false` when `buffer` was actually
+        // present so `key_band` cleared stale Kitty image pixels from `self.back`.
+        if buffer.is_some() || has_images {
+            g.pane_had_images.insert(pane, has_images);
+        }
         // Rows that existed last frame but are gone now.
         for row in nrows..old_rows {
             if let Some(slot) = g.slot_index(pane, row) {
@@ -576,13 +599,17 @@ impl Renderer {
         );
 
         // ── Pass 1: cell backgrounds (merged runs) and cursor shapes ──
+        let scale = self.effective_scale();
+        let cur_t = (2.0 * scale).round().max(2.0) as usize;
+        let hol_t = scale.round().max(1.0) as usize;
+        let rect_right = (rect.x + rect.width).min(buf_width);
         cursor_quads.clear();
         let mut run: Option<(usize, usize, Rgb)> = None; // x start, x end, color
         for cd in &cds {
             if cd.skip {
                 continue;
             }
-            if cd.fill {
+            if cd.fill && cd.fill_w > 0 {
                 match &mut run {
                     Some((_, end, c)) if *end == cd.x0 && *c == cd.bg => *end = cd.x0 + cd.fill_w,
                     _ => {
@@ -593,14 +620,30 @@ impl Renderer {
                     }
                 }
             }
-            if cd.cursor {
-                match cursor_style {
-                    CursorStyle::Bar => cursor_quads.push(Inst::solid_rgb(cd.x0, y0, 2, ch, theme_cursor)),
-                    CursorStyle::Underline => {
-                        let h = 2.min(ch);
-                        cursor_quads.push(Inst::solid_rgb(cd.x0, y0 + ch - h, cd.cursor_w, h, theme_cursor));
+            if cd.cursor && cd.cursor_w > 0 {
+                if cd.hollow_cursor {
+                    // Unfocused window: hollow block outline in cursor color.
+                    let t = hol_t.min(cd.cursor_w).min(ch);
+                    cursor_quads.push(Inst::solid_rgb(cd.x0, y0, cd.cursor_w, t, theme_cursor));
+                    cursor_quads.push(Inst::solid_rgb(cd.x0, y0 + ch - t, cd.cursor_w, t, theme_cursor));
+                    if ch > 2 * t {
+                        cursor_quads.push(Inst::solid_rgb(cd.x0, y0 + t, t, ch - 2 * t, theme_cursor));
+                        if cd.cursor_w > t {
+                            cursor_quads.push(Inst::solid_rgb(cd.x0 + cd.cursor_w - t, y0 + t, t, ch - 2 * t, theme_cursor));
+                        }
                     }
-                    _ => {}
+                } else {
+                    match cursor_style {
+                        CursorStyle::Bar => {
+                            let bw = cur_t.min(cd.cursor_w);
+                            cursor_quads.push(Inst::solid_rgb(cd.x0, y0, bw, ch, theme_cursor));
+                        }
+                        CursorStyle::Underline => {
+                            let h = cur_t.min(ch);
+                            cursor_quads.push(Inst::solid_rgb(cd.x0, y0 + ch - h, cd.cursor_w, h, theme_cursor));
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -675,13 +718,14 @@ impl Renderer {
                 continue;
             }
             let cell = &cells[col];
+            let max_w = rect_right.saturating_sub(cd.x0);
             if cd.deco.any() {
-                let w = if cd.wide { cw * 2 } else if cd.cursor { cd.fill_w.max(cw) } else { cw };
+                let w = (if cd.wide { cw * 2 } else if cd.cursor { cd.fill_w.max(cw) } else { cw }).min(max_w);
                 let x0 = cd.x0;
                 let t = dm.ul_thick.max(1);
                 let rect_q = |top: usize, h: usize, c: Rgb| -> Option<Inst> {
                     let h = h.min(ch.saturating_sub(top));
-                    (h > 0).then(|| Inst::solid_rgb(x0, y0 + top, w, h, c))
+                    (h > 0 && w > 0).then(|| Inst::solid_rgb(x0, y0 + top, w, h, c))
                 };
                 match cd.deco.ul {
                     UnderlineStyle::None => {}
@@ -693,7 +737,7 @@ impl Renderer {
                         out.extend(rect_q(top, t, cd.ul));
                         out.extend(rect_q(top + t + gap, t, cd.ul));
                     }
-                    s @ (UnderlineStyle::Dotted | UnderlineStyle::Dashed | UnderlineStyle::Curly) => {
+                    s @ (UnderlineStyle::Dotted | UnderlineStyle::Dashed | UnderlineStyle::Curly) if w > 0 => {
                         let key = GlyphKey::Deco { bits: s as u64, w: w as u16 };
                         if let Some(e) = g.entry(&mut self.font, key) {
                             if !e.is_empty() {
@@ -701,6 +745,7 @@ impl Renderer {
                             }
                         }
                     }
+                    _ => {}
                 }
                 if cd.deco.strike {
                     out.extend(rect_q(dm.strike_top, dm.strike_thick.max(1), cd.text));
@@ -712,15 +757,20 @@ impl Renderer {
             // OSC 8 hyperlinks: dotted accent underline (Cmd held / hovered).
             let link = cell.link();
             if link != 0 && (url_cmd || link == self.cur_hover_link) {
-                let w = if font::is_wide(cell.c) { cw * 2 } else { cw };
-                if let Some(e) = g.entry(&mut self.font, GlyphKey::LinkDots { w: w as u16 }) {
-                    if !e.is_empty() {
-                        out.push(Inst::glyph(cd.x0 as i32 + e.off_x as i32, y0 as i32 + e.off_y as i32, &e, accent, KIND_MASK));
+                let w = (if font::is_wide(cell.c) { cw * 2 } else { cw }).min(max_w);
+                if w > 0 {
+                    if let Some(e) = g.entry(&mut self.font, GlyphKey::LinkDots { w: w as u16 }) {
+                        if !e.is_empty() {
+                            out.push(Inst::glyph(cd.x0 as i32 + e.off_x as i32, y0 as i32 + e.off_y as i32, &e, accent, KIND_MASK));
+                        }
                     }
                 }
             }
             if cd.url && ch >= 2 {
-                out.push(Inst::solid_rgb(cd.x0, y0 + ch - 2, cw, 1, accent));
+                let uw = (if cd.wide { cw * 2 } else { cw }).min(max_w);
+                if uw > 0 {
+                    out.push(Inst::solid_rgb(cd.x0, y0 + ch - 2, uw, 1, accent));
+                }
             }
         }
 

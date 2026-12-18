@@ -207,6 +207,15 @@ impl Atlas {
         self.frame += 1;
     }
 
+    /// Mark `page` as referenced this frame (used when cached row instances are
+    /// reused across a vertical scroll shift without re-querying `map`).
+    #[inline]
+    pub fn touch_page(&mut self, page: u8) {
+        if let Some(p) = self.pages.get_mut(page as usize) {
+            p.last_used = self.frame;
+        }
+    }
+
     /// Whether a page was evicted since the last call.
     pub fn take_evicted(&mut self) -> bool {
         std::mem::take(&mut self.evicted)

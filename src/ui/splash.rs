@@ -127,12 +127,14 @@ mod tests {
 
     #[test]
     fn splash_is_short_and_fully_fades() {
-        assert!(SPLASH_SECS <= 1.2);
+        const {
+            assert!(SPLASH_SECS <= 1.2);
+            assert!(REVEAL_END < FADE_START && FADE_START < SPLASH_SECS);
+        }
         assert_eq!(opacity(0.0), 1.0);
         assert_eq!(opacity(SPLASH_SECS), 0.0);
         assert!(reveal_frac(0.0) == 0.0 && reveal_frac(REVEAL_END) == 1.0);
         assert_eq!(glitch_amount(REVEAL_END), 0.0);
-        assert!(REVEAL_END < FADE_START && FADE_START < SPLASH_SECS);
     }
 
     #[test]

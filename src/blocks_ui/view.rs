@@ -482,13 +482,112 @@ impl Toolbar {
     }
 }
 
-/// Right margin kept free at the pane edge (scrollbar / chip alignment).
-pub const EDGE_MARGIN: usize = 12;
+/// Total visual rows (collapsing each hidden range into 1 placeholder row).
+#[allow(dead_code)]
+pub fn visual_total_rows(total: usize, folds: &[Fold]) -> usize {
+    let saved: usize = folds
+        .iter()
+        .filter(|f| f.start < total)
+        .map(|f| f.end.min(total - 1).saturating_sub(f.start))
+        .sum();
+    total.saturating_sub(saved)
+}
+
+/// Map a raw `scroll_offset` (lines from bottom) into visual-row space so
+/// scrollbars and wheel scrolling move smoothly past collapsed blocks.
+#[allow(dead_code)]
+pub fn raw_to_visual_offset(total: usize, scroll_offset: usize, folds: &[Fold]) -> usize {
+    let end = total.saturating_sub(scroll_offset);
+    let mut skipped_saved = 0usize;
+    for f in folds {
+        if f.end < end {
+            continue;
+        }
+        if f.start >= total {
+            break;
+        }
+        let hi = f.end.min(total - 1);
+        if end <= f.start {
+            skipped_saved += hi - f.start;
+        } else {
+            // `end` is inside the fold: lines `end..=hi` are collapsed into the same placeholder.
+            skipped_saved += hi.saturating_sub(end) + 1;
+        }
+    }
+    scroll_offset.saturating_sub(skipped_saved)
+}
+
+/// Map a visual-row scroll offset back into a raw `scroll_offset`.
+#[allow(dead_code)]
+pub fn visual_to_raw_offset(total: usize, visual_offset: usize, folds: &[Fold]) -> usize {
+    let mut l = total;
+    let mut rem = visual_offset;
+    let mut fi = folds.partition_point(|f| f.start < l);
+    while rem > 0 && l > 0 {
+        let line = l - 1;
+        while fi > 0 && folds[fi - 1].start > line {
+            fi -= 1;
+        }
+        match fi.checked_sub(1).map(|i| folds[i]) {
+            Some(f) if f.end >= line => {
+                l = f.start;
+                fi -= 1;
+            }
+            _ => l = line,
+        }
+        rem -= 1;
+    }
+    total.saturating_sub(l)
+}
+
+/// Step `scroll_offset` by `delta_visual` visible rows (`> 0` scrolls up / older,
+/// `< 0` scrolls down / newer), jumping atomically across collapsed blocks.
+#[allow(dead_code)]
+pub fn step_scroll_offset(total: usize, current_offset: usize, delta_visual: isize, folds: &[Fold]) -> usize {
+    let mut l = total.saturating_sub(current_offset);
+    if delta_visual > 0 {
+        let mut steps = delta_visual as usize;
+        let mut fi = folds.partition_point(|f| f.start < l);
+        while steps > 0 && l > 0 {
+            let line = l - 1;
+            while fi > 0 && folds[fi - 1].start > line {
+                fi -= 1;
+            }
+            match fi.checked_sub(1).map(|i| folds[i]) {
+                Some(f) if f.end >= line => {
+                    l = f.start;
+                    fi -= 1;
+                }
+                _ => l = line,
+            }
+            steps -= 1;
+        }
+    } else if delta_visual < 0 {
+        let mut steps = delta_visual.unsigned_abs();
+        let mut fi = folds.partition_point(|f| f.end < l);
+        while steps > 0 && l < total {
+            match folds.get(fi) {
+                Some(f) if f.start <= l && l <= f.end => {
+                    l = (f.end + 1).min(total);
+                    fi += 1;
+                }
+                _ => l += 1,
+            }
+            steps -= 1;
+        }
+    }
+    total.saturating_sub(l)
+}
+
+/// Right margin kept free at the pane edge (always `>= scrollbar::hit_rect` width
+/// so toolbar buttons never collide with the scrollbar hit zone).
+pub const EDGE_MARGIN: usize = 24;
 
 /// Toolbar for a block whose first visible row starts at pixel `row_y`,
 /// right-aligned inside `pane_x..pane_x + pane_w`. Finished blocks get all five
 /// buttons; running ones only the copy/AI actions. Labels switch to a compact
-/// form when the pane is narrow.
+/// form when the pane is narrow, and trailing buttons are dropped if even
+/// compact labels exceed `pane_w` (never overflows `pane_x + pane_w`).
 pub fn toolbar_layout(
     pane_x: usize,
     pane_w: usize,
@@ -522,17 +621,31 @@ pub fn toolbar_layout(
         short.push((Button::Rerun, "run"));
         short.push((Button::Collapse, fold_short));
     }
-    let avail = pane_w.saturating_sub(EDGE_MARGIN);
+    let margin = EDGE_MARGIN.max(crate::ui::scrollbar::hit_rect_width(cw));
+    let avail = pane_w.saturating_sub(margin);
     let (mut buttons, mut total) = build(&full);
     if total > avail {
         (buttons, total) = build(&short);
     }
-    let x = (pane_x + avail).saturating_sub(total).max(pane_x);
-    for b in &mut buttons {
-        b.x0 += x;
-        b.x1 += x;
+    // On ultra-narrow split panes, drop trailing buttons that would overflow `avail`
+    // (keeping toolbar strictly within `pane_x..pane_x + pane_w`).
+    if total > avail {
+        while let Some(last) = buttons.last() {
+            if last.x1 <= avail {
+                break;
+            }
+            buttons.pop();
+        }
+        total = buttons.last().map_or(0, |b| b.x1);
     }
-    Toolbar { x, y: row_y, w: total, h: ch, buttons }
+    let x = (pane_x + avail).saturating_sub(total).max(pane_x);
+    let pane_right = pane_x + pane_w;
+    for b in &mut buttons {
+        b.x0 = (b.x0 + x).min(pane_right);
+        b.x1 = (b.x1 + x).min(pane_right);
+    }
+    let w = total.min(pane_right.saturating_sub(x));
+    Toolbar { x, y: row_y, w, h: ch, buttons }
 }
 
 #[cfg(test)]
@@ -560,5 +673,30 @@ mod toolbar_tests {
         assert_eq!(narrow.buttons.last().unwrap().label, "open");
         let running = toolbar_layout(0, 1200, 0, 10, 20, true, false);
         assert!(running.buttons.iter().all(|b| b.button != Button::Rerun && b.button != Button::Collapse));
+    }
+
+    #[test]
+    fn ultra_narrow_toolbar_never_overflows_pane_right() {
+        let tb = toolbar_layout(100, 120, 40, 10, 20, false, false);
+        assert!(tb.x >= 100);
+        assert!(tb.x + tb.w <= 220, "toolbar overflowed pane right: {}+{} > 220", tb.x, tb.w);
+        for b in &tb.buttons {
+            assert!(b.x0 >= tb.x && b.x1 <= 220);
+        }
+        assert!(EDGE_MARGIN >= crate::ui::scrollbar::hit_rect_width(10));
+    }
+
+    #[test]
+    fn visual_scroll_steps_jump_atomically_across_folds() {
+        // 50-line collapsed block (lines 30..=79) in 100 total lines.
+        let folds = [Fold { block: 0, start: 30, end: 79 }];
+        assert_eq!(visual_total_rows(100, &folds), 51);
+        // Stepping up 20 rows lands at l=80 (raw offset 20). One more step jumps across 30..=79 to l=30 (raw offset 70).
+        let off = step_scroll_offset(100, 0, 21, &folds);
+        assert_eq!(off, 70);
+        // Stepping down 1 visual row returns to raw offset 20.
+        assert_eq!(step_scroll_offset(100, off, -1, &folds), 20);
+        assert_eq!(visual_to_raw_offset(100, 21, &folds), 70);
+        assert_eq!(raw_to_visual_offset(100, 70, &folds), 21);
     }
 }

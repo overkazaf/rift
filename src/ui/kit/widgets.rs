@@ -260,7 +260,7 @@ impl<'a> Ctx<'a> {
     pub fn button(&mut self, r: Rect, label: &str, kind: ButtonKind, state: ButtonState) {
         let tk = self.tk;
         let disabled = state == ButtonState::Disabled;
-        let (fill, border, fg) = match kind {
+        let (base_fill, base_border, base_fg) = match kind {
             ButtonKind::Primary => {
                 let on = if contrast((0, 0, 0), tk.accent) > contrast((255, 255, 255), tk.accent) { (0, 0, 0) } else { (255, 255, 255) };
                 (tk.accent, tk.accent, on)
@@ -271,13 +271,37 @@ impl<'a> Ctx<'a> {
         let (fill, border, fg) = if disabled {
             (tk.surface_alt, tk.border, tk.text_faint)
         } else {
-            (fill, border, fg)
+            match state {
+                ButtonState::Hover => match kind {
+                    ButtonKind::Primary => (mix(base_fill, base_fg, 0.10), tk.text, base_fg),
+                    ButtonKind::Secondary => (tk.elevated, tk.accent, tk.text),
+                    ButtonKind::Danger => (mix(tk.surface, tk.danger, 0.28), tk.danger, tk.danger),
+                },
+                ButtonState::Active => match kind {
+                    ButtonKind::Primary => (mix(base_fill, tk.bg, 0.18), base_border, base_fg),
+                    ButtonKind::Secondary => (tk.accent_soft, tk.accent, tk.text),
+                    ButtonKind::Danger => (mix(tk.surface, tk.danger, 0.36), tk.danger, tk.danger),
+                },
+                ButtonState::Normal | ButtonState::Focused | ButtonState::Disabled => (base_fill, base_border, base_fg),
+            }
         };
         self.fill_rrect(r, tk.radius_sm, border);
         self.fill_rrect(r.inset(1, 1), tk.radius_sm.saturating_sub(1), fill);
         if state == ButtonState::Focused {
-            let ring = Rect::new(r.x.saturating_sub(2), r.y.saturating_sub(2), r.w + 4, r.h + 4);
-            self.stroke_rrect(ring, tk.radius_sm + 2, 1, tk.accent);
+            let off = 2 * tk.scale.max(1);
+            let thick = tk.scale.max(1);
+            let ring = Rect::new(
+                r.x.saturating_sub(off),
+                r.y.saturating_sub(off),
+                r.w + 2 * off,
+                r.h + 2 * off,
+            );
+            let ring_col = match kind {
+                ButtonKind::Primary => tk.text,
+                ButtonKind::Danger => tk.danger,
+                ButtonKind::Secondary => tk.accent,
+            };
+            self.stroke_rrect(ring, tk.radius_sm + off, thick, ring_col);
         }
         let ty = self.text_y(r.y, r.h);
         self.text_center(r.x + tk.sp.sm, ty, r.w.saturating_sub(2 * tk.sp.sm), label, fg);
@@ -437,14 +461,14 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// Number of whole rows that fit in `h` pixels.
+    /// Number of whole rows that fit in `h` pixels (0 when cramped).
     pub fn rows_fit(&self, h: usize) -> usize {
-        (h / self.tk.row_h).max(1)
+        h / self.tk.row_h.max(1)
     }
 
     /// Draw a vertical scrollbar thumb at the right edge of `r` when needed.
     pub fn scrollbar(&mut self, r: Rect, total: usize, visible: usize, scroll: usize) {
-        if total <= visible || r.h == 0 {
+        if total <= visible || visible == 0 || r.h == 0 {
             return;
         }
         let tk = self.tk;
@@ -460,6 +484,9 @@ impl<'a> Ctx<'a> {
     pub fn list(&mut self, r: Rect, items: &[ListItem], selected: Option<usize>, scroll: usize, hover: Option<usize>) -> usize {
         let tk = self.tk;
         let vis = self.rows_fit(r.h);
+        if vis == 0 || r.w == 0 {
+            return 0;
+        }
         let scroll = scroll.min(items.len().saturating_sub(vis));
         let sb = if items.len() > vis { tk.sp.sm } else { 0 };
         let rw = r.w.saturating_sub(sb);
@@ -494,6 +521,9 @@ impl<'a> Ctx<'a> {
     /// Table with a header row. Returns the number of visible body rows.
     pub fn table(&mut self, r: Rect, cols: &[Column], rows: &[TableRow], selected: Option<usize>, scroll: usize) -> usize {
         let tk = self.tk;
+        if r.w == 0 || r.h < tk.row_h || cols.is_empty() {
+            return 0;
+        }
         let gap = tk.sp.md;
         let pad = tk.sp.md;
         let inner_w = r.w.saturating_sub(2 * pad + gap * cols.len().saturating_sub(1) + tk.sp.sm);
@@ -508,33 +538,42 @@ impl<'a> Ctx<'a> {
             })
             .collect();
 
-        // header
+        // header (clipped strictly inside `r.right()`)
+        let hdr_right = r.right().saturating_sub(pad);
         let mut x = r.x + pad + 2 * tk.scale;
-        for (c, w) in cols.iter().zip(&widths) {
-            let t = ellipsize(&c.title.to_uppercase(), self.cols(*w));
-            let tx = if c.align == Align::Right { x + w.saturating_sub(self.tw(&t)) } else { x };
+        for (c, &w) in cols.iter().zip(&widths) {
+            if x >= hdr_right {
+                break;
+            }
+            let w_clip = w.min(hdr_right - x);
+            let t = ellipsize(&c.title.to_uppercase(), self.cols(w_clip));
+            let tx = if c.align == Align::Right { x + w_clip.saturating_sub(self.tw(&t)) } else { x };
             self.line(tx, r.y, &t, tk.text_muted);
-            x += w + gap;
+            x = x.saturating_add(w + gap);
         }
         self.divider(r.x, r.y + tk.row_h - 1, r.w);
 
         let body = Rect::new(r.x, r.y + tk.row_h, r.w, r.h.saturating_sub(tk.row_h));
         let vis = self.rows_fit(body.h);
-        let vis = if body.h < tk.row_h { 0 } else { vis };
         let scroll = scroll.min(rows.len().saturating_sub(vis));
         let sb = if rows.len() > vis { tk.sp.sm } else { 0 };
         for (n, row) in rows.iter().skip(scroll).take(vis).enumerate() {
             let idx = scroll + n;
             let rr = Rect::new(body.x, body.y + n * tk.row_h, body.w.saturating_sub(sb), tk.row_h);
             self.row_bg(rr, selected == Some(idx), false);
+            let row_right = rr.right().saturating_sub(pad);
             let mut x = rr.x + pad + 2 * tk.scale;
-            for (i, (c, w)) in cols.iter().zip(&widths).enumerate() {
+            for (i, (c, &w)) in cols.iter().zip(&widths).enumerate() {
+                if x >= row_right {
+                    break;
+                }
+                let w_clip = w.min(row_right - x);
                 let cell = row.cells.get(i).map(|s| s.as_str()).unwrap_or("");
-                let t = ellipsize(cell, self.cols(*w));
-                let tx = if c.align == Align::Right { x + w.saturating_sub(self.tw(&t)) } else { x };
+                let t = ellipsize(cell, self.cols(w_clip));
+                let tx = if c.align == Align::Right { x + w_clip.saturating_sub(self.tw(&t)) } else { x };
                 let col = row.tone_for(i).map(|t| tk.tone(t)).unwrap_or(tk.text);
                 self.line(tx, rr.y, &t, col);
-                x += w + gap;
+                x = x.saturating_add(w + gap);
             }
         }
         self.scrollbar(body, rows.len(), vis, scroll);
@@ -545,14 +584,18 @@ impl<'a> Ctx<'a> {
 
     /// Horizontal progress bar; `frac` in 0..=1.
     pub fn progress(&mut self, r: Rect, frac: f32, tone: Tone) {
+        if r.w == 0 || r.h == 0 {
+            return;
+        }
         let tk = self.tk;
-        let h = (6 * tk.scale).min(r.h).max(2);
+        let h = (6 * tk.scale).min(r.h).max(1);
         let y = r.y + (r.h - h) / 2;
         let track = Rect::new(r.x, y, r.w, h);
         self.fill_rrect(track, h / 2, tk.border);
         let fw = ((r.w as f32) * frac.clamp(0.0, 1.0)).round() as usize;
         if fw > 0 {
-            self.fill_rrect(Rect::new(r.x, y, fw.max(h), h), h / 2, tk.tone(if tone == Tone::Neutral { Tone::Accent } else { tone }));
+            let fill_w = fw.max(h).min(r.w);
+            self.fill_rrect(Rect::new(r.x, y, fill_w, h), h / 2, tk.tone(if tone == Tone::Neutral { Tone::Accent } else { tone }));
         }
     }
 
@@ -610,11 +653,14 @@ impl<'a> Ctx<'a> {
     }
 
     /// Bottom-centre toast with an animated spinner (async operations).
+    /// Sits cleanly above [`crate::ui::toast::ToastManager`] so concurrent
+    /// toasts and spinners never overlap.
     pub fn spinner_toast(&mut self, msg: &str, elapsed: f32) -> Rect {
         let tk = self.tk;
         let w = (self.tw(msg) + 2 * tk.sp.lg + 3 * tk.cw).min(self.w.saturating_sub(2 * tk.sp.xl));
         let h = tk.row_h + tk.sp.md;
-        let r = Rect::new(self.w.saturating_sub(w) / 2, self.h.saturating_sub(h + tk.sp.xl + tk.row_h), w, h);
+        let y = self.h.saturating_sub(h + 2 * tk.row_h + tk.sp.lg);
+        let r = Rect::new(self.w.saturating_sub(w) / 2, y, w, h);
         self.shadow(r, tk.radius);
         self.fill_rrect(r, tk.radius, tk.border_strong);
         self.fill_rrect(r.inset(1, 1), tk.radius.saturating_sub(1), tk.elevated);
@@ -641,22 +687,120 @@ impl<'a> Ctx<'a> {
     /// Tab strip on a `row_h` line box: active tab accent + underline, others
     /// muted. Returns the x extent used.
     pub fn tabs(&mut self, x: usize, y: usize, max_w: usize, labels: &[&str], active: usize) -> usize {
+        let rects = self.tabs_with_rects(x, y, max_w, labels, active, None);
+        rects.iter().filter(|r| r.w > 0).map(|r| r.right().saturating_sub(x)).max().unwrap_or(0)
+    }
+
+    /// Tab strip returning the rendered hit [`Rect`] for every label (single
+    /// source of truth for draw + hit-testing). Unrendered overflow tabs get an
+    /// empty `Rect::default()`. Ensures `active` stays visible on narrow bars
+    /// and draws overflow indicators when clipped.
+    pub fn tabs_with_rects(
+        &mut self,
+        x: usize,
+        y: usize,
+        max_w: usize,
+        labels: &[&str],
+        active: usize,
+        hover: Option<usize>,
+    ) -> Vec<Rect> {
         let tk = self.tk;
+        let mut rects = vec![Rect::default(); labels.len()];
+        if labels.is_empty() || max_w == 0 {
+            return rects;
+        }
+        let gap = tk.sp.lg;
+        let widths: Vec<usize> = labels.iter().map(|l| self.tw(l)).collect();
+        let total_w: usize = widths.iter().sum::<usize>() + gap * labels.len().saturating_sub(1);
+        let ind_w = tk.cw + tk.sp.xs;
+
+        // If everything overflows, shift `start` forward so `active` fits inside `max_w`.
+        let mut start = 0usize;
+        if total_w > max_w {
+            let act = active.min(labels.len() - 1);
+            let budget = max_w.saturating_sub(2 * ind_w);
+            let mut need = widths[act];
+            start = act;
+            while start > 0 && need + gap + widths[start - 1] <= budget {
+                start -= 1;
+                need += gap + widths[start];
+            }
+        }
+
         let mut cx = x;
-        for (i, l) in labels.iter().enumerate() {
-            let tw = self.tw(l);
-            if cx + tw > x + max_w {
+        let mut right_limit = x + max_w;
+        if start > 0 && max_w > ind_w {
+            self.line(cx, y, "\u{2039}", tk.text_faint);
+            cx += ind_w;
+        }
+        // Check whether tabs beyond what fits require a right overflow indicator.
+        let mut probe = cx;
+        let mut end = start;
+        for (i, &tw) in widths.iter().enumerate().skip(start) {
+            let next = if i == start { probe + tw } else { probe + gap + tw };
+            if next > right_limit {
                 break;
             }
+            probe = next;
+            end = i + 1;
+        }
+        if end < labels.len() && right_limit > cx + ind_w {
+            right_limit -= ind_w;
+            // Recompute `end` with the reserved right indicator.
+            probe = cx;
+            end = start;
+            for (i, &tw) in widths.iter().enumerate().skip(start) {
+                let next = if i == start { probe + tw } else { probe + gap + tw };
+                if next > right_limit {
+                    break;
+                }
+                probe = next;
+                end = i + 1;
+            }
+        }
+
+        let mut drawn_any = false;
+        for (i, l) in labels.iter().enumerate().skip(start).take(end.saturating_sub(start)) {
+            let tw = widths[i];
+            if drawn_any {
+                cx += gap;
+            }
             let on = i == active;
-            self.line(cx, y, l, if on { tk.accent } else { tk.text_muted });
+            let is_hover = hover == Some(i) && !on;
+            let pad_x = tk.sp.xs;
+            let hit = Rect::new(
+                cx.saturating_sub(pad_x).max(x),
+                y,
+                (tw + 2 * pad_x).min((x + max_w).saturating_sub(cx.saturating_sub(pad_x).max(x))),
+                tk.row_h,
+            );
+            if is_hover {
+                self.fill_rrect(hit, tk.radius_sm, tk.surface_alt);
+            }
+            self.line(cx, y, l, if on { tk.accent } else if is_hover { tk.text } else { tk.text_muted });
             if on {
-                let uy = y + tk.row_h - 2 * tk.scale;
+                let uy = y + tk.row_h.saturating_sub(2 * tk.scale);
                 self.fill(Rect::new(cx, uy, tw, 2 * tk.scale), tk.accent);
             }
-            cx += tw + tk.sp.lg;
+            rects[i] = hit;
+            cx += tw;
+            drawn_any = true;
         }
-        cx - x
+        // Guarantee at least the active tab renders (ellipsized) on ultra-narrow rects.
+        if !drawn_any {
+            let act = active.min(labels.len() - 1);
+            let avail = right_limit.saturating_sub(cx);
+            if avail > 0 {
+                let tw = self.line_fit(cx, y, avail, labels[act], tk.accent);
+                let uy = y + tk.row_h.saturating_sub(2 * tk.scale);
+                self.fill(Rect::new(cx, uy, tw.min(avail), 2 * tk.scale), tk.accent);
+                rects[act] = Rect::new(cx, y, tw.min(avail), tk.row_h);
+            }
+        }
+        if end < labels.len() && x + max_w >= ind_w {
+            self.line((x + max_w).saturating_sub(tk.cw), y, "\u{203a}", tk.text_faint);
+        }
+        rects
     }
 
     /// Floating, non-modal container (search bar, popups): shadow + border +
@@ -710,7 +854,7 @@ impl<'a> ListItem<'a> {
 pub enum ButtonKind { Primary, Secondary, Danger }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ButtonState { Normal, Focused, Disabled }
+pub enum ButtonState { Normal, Hover, Active, Focused, Disabled }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Align { Left, Right }
@@ -802,6 +946,25 @@ mod tests {
         cx.toast(Tone::Danger, "boom");
         cx.progress(Rect::new(0, 0, 100, 10), 0.5, Tone::Success);
         cx.empty_state(Rect::new(0, 0, 100, 80), "nothing", "try again");
+    }
+
+    #[test]
+    fn progress_small_rects_never_underflow_or_overflow() {
+        let mut font = FontManager::new(&crate::config::find_font_path(), 14.0);
+        let tk = Tokens::new(&Theme::catppuccin_mocha(), font.cell_width.max(1), font.cell_height.max(1));
+        let (w, h) = (40usize, 20usize);
+        let mut buf = vec![0u32; w * h];
+        let mut cx = Ctx::new(&mut buf, w, h, &mut font, &tk);
+        // r.h == 0 and r.h == 1 previously panicked on `(r.h - h) / 2`.
+        cx.progress(Rect::new(4, 4, 20, 0), 0.5, Tone::Accent);
+        cx.progress(Rect::new(4, 4, 0, 1), 0.5, Tone::Accent);
+        cx.progress(Rect::new(4, 4, 20, 1), 0.5, Tone::Accent);
+        // Narrow track (r.w < h) must not paint past r.right().
+        let narrow = Rect::new(4, 10, 2, 10);
+        cx.progress(narrow, 0.25, Tone::Success);
+        for y in narrow.y..narrow.bottom() {
+            assert_eq!(buf[y * w + narrow.right()], 0, "progress fill overflowed r.right() at y={y}");
+        }
     }
 
     #[test]

@@ -283,8 +283,8 @@ fn cpu_amber(buf: &mut [u32], i: f32) {
     let t = ((0.35 + 0.65 * i) * 256.0) as u32;
     for px in buf.iter_mut() {
         let p = *px;
-        let l = (luma8(p) * 295 >> 8).min(255);
-        let (ar, ag, ab) = (l, l * 176 >> 8, 0);
+        let l = ((luma8(p) * 295) >> 8).min(255);
+        let (ar, ag, ab) = (l, (l * 176) >> 8, 0);
         let r = lerp8((p >> 16) & 0xff, ar, t);
         let g = lerp8((p >> 8) & 0xff, ag, t);
         let b = lerp8(p & 0xff, ab, t);
@@ -307,13 +307,13 @@ fn cpu_hologram(buf: &mut [u32], w: usize, h: usize, i: f32, time: f32) {
         for px in &mut buf[y * w..(y + 1) * w] {
             let p = *px;
             let l = luma8(p);
-            let (cr, cg, cb) = (l * 60 >> 8, (l * 245 >> 8) + 6, (l * 255 >> 8) + 10);
+            let (cr, cg, cb) = ((l * 60) >> 8, ((l * 245) >> 8) + 6, ((l * 255) >> 8) + 10);
             let r = lerp8((p >> 16) & 0xff, cr, t);
             let g = lerp8((p >> 8) & 0xff, cg, t);
             let b = lerp8(p & 0xff, cb, t);
-            let r = ((r * f >> 8) + glow / 4).min(255);
-            let g = ((g * f >> 8) + glow).min(255);
-            let b = ((b * f >> 8) + glow).min(255);
+            let r = (((r * f) >> 8) + glow / 4).min(255);
+            let g = (((g * f) >> 8) + glow).min(255);
+            let b = (((b * f) >> 8) + glow).min(255);
             *px = (r << 16) | (g << 8) | b;
         }
     }
@@ -419,7 +419,7 @@ mod tests {
         let mut p = ShaderPipeline::new();
         p.set_effect(Some(EffectKind::Crt));
         p.set_intensity(0.6);
-        let src: Vec<u32> = (0..64 * 32).map(|i| ((i as u32).wrapping_mul(0x0102_03)) & 0x00ff_ffff).collect();
+        let src: Vec<u32> = (0..64 * 32).map(|i| ((i as u32).wrapping_mul(0x0001_0203)) & 0x00ff_ffff).collect();
 
         let mut b1 = src.clone();
         p.apply(&mut b1, 64, 32, 0.0);

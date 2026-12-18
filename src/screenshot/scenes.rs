@@ -1093,10 +1093,13 @@ fn preferences(s: &mut Stage) {
     let _ = prefs.handle_key_ex(PrefsKey::Down);
     s.prefs = Some(prefs);
 
-    s.toast.success(format!(
-        "Saved config.toml \u{b7} rift v{} (wgpu GPU)",
-        crate::config::VERSION
-    ));
+    s.toast.show_pinned(
+        format!(
+            "Saved config.toml \u{b7} rift v{} (wgpu GPU)",
+            crate::config::VERSION
+        ),
+        crate::ui::ToastSeverity::Success,
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────

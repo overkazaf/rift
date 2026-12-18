@@ -46,10 +46,17 @@ pub fn render_text(
 }
 
 pub fn fill_rect(buffer: &mut [u32], buf_w: usize, x: usize, y: usize, w: usize, h: usize, px: u32) {
+    if buf_w == 0 || x >= buf_w || w == 0 || h == 0 {
+        return;
+    }
+    let cw = w.min(buf_w - x);
     for dy in 0..h {
         let off = (y + dy) * buf_w + x;
-        let end = (off + w).min(buffer.len());
-        if off < buffer.len() { buffer[off..end].fill(px); }
+        if off >= buffer.len() {
+            break;
+        }
+        let end = (off + cw).min(buffer.len());
+        buffer[off..end].fill(px);
     }
 }
 
@@ -247,5 +254,20 @@ mod ui_blend_tests {
         let alpha = |p: u32| 255 - (p >> 24);
         // 1 - (1-100/255)^2 ~= 0.63 -> ~161
         assert!((158..=164).contains(&alpha(twice)), "{}", alpha(twice));
+    }
+
+    #[test]
+    fn fill_rect_clips_horizontally_without_wrapping() {
+        let (w, h) = (10usize, 4usize);
+        let mut buf = vec![0u32; w * h];
+        // Starts at x=8 with width 5 -> must clip at x=10, never wrap onto row 1 col 0.
+        fill_rect(&mut buf, w, 8, 0, 5, 1, 0x00ff_0000);
+        assert_eq!(buf[8], 0x00ff_0000);
+        assert_eq!(buf[9], 0x00ff_0000);
+        assert_eq!(buf[10], 0, "must not wrap onto next scanline");
+        // Starts past buf_w -> complete no-op.
+        fill_rect(&mut buf, w, 12, 0, 4, 2, 0x0000_ff00);
+        assert_eq!(buf[10], 0);
+        assert_eq!(buf[12], 0);
     }
 }

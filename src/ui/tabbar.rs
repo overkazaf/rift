@@ -45,8 +45,40 @@ pub enum TabBarHit {
     ScrollRight,
 }
 
+/// Width reserved on the right of the tab bar when MCP clients are connected
+/// (0 when no clients are connected).
+pub fn mcp_reserve_width(mcp_clients: u16, cell_w: usize) -> usize {
+    if mcp_clients == 0 {
+        return 0;
+    }
+    let label = crate::mcp::overlay::indicator(mcp_clients as usize);
+    let cw = cell_w.max(1);
+    (text_cols(&label) + 2) * cw + cw
+}
+
+/// Scroll-aware tab bar layout with an explicit right-side reservation (e.g. for
+/// the MCP connected-agent pill) so `+` sits cleanly to its left.
+pub fn layout_scrolled_with_reserve(
+    total_w: usize,
+    tab_count: usize,
+    plus_w: usize,
+    reserve_right: usize,
+    cell_w: usize,
+    scroll_offset: usize,
+) -> TabBarViewport {
+    // Only reserve right-edge space if enough room remains for at least one tab + plus.
+    let min_keep = (MIN_TAB_COLS * cell_w.max(1)).saturating_add(plus_w).min(total_w);
+    let effective_w = if total_w >= reserve_right + min_keep {
+        total_w - reserve_right
+    } else {
+        total_w
+    };
+    layout_scrolled(effective_w, tab_count, plus_w, cell_w, scroll_offset)
+}
+
 /// Compute a scroll-aware tab bar layout enforcing [`MIN_TAB_COLS`] per tab and
-/// adding left/right overflow chevrons when needed.
+/// adding left/right overflow chevrons when needed (reserving chevron margins
+/// only on sides that actually have hidden tabs).
 #[allow(dead_code)]
 pub fn layout_scrolled(
     total_w: usize,
@@ -75,13 +107,17 @@ pub fn layout_scrolled(
     }
 
     let arrow_w = (cw * 3).min(avail / 6).max(1);
-    let inner_avail = avail.saturating_sub(2 * arrow_w);
-    let max_vis = (inner_avail / min_w).max(1).min(n);
+    let conservative_avail = avail.saturating_sub(2 * arrow_w);
+    let max_vis = (conservative_avail / min_w).max(1).min(n);
     let start = scroll_offset.min(n.saturating_sub(max_vis));
     let end = (start + max_vis).min(n);
     let vis_n = end - start;
+    // Reserve chevron space only on sides that actually overflow (no dead blank margin).
+    let left_pad = if start > 0 { arrow_w } else { 0 };
+    let right_pad = if end < n { arrow_w } else { 0 };
+    let inner_avail = avail.saturating_sub(left_pad + right_pad);
     let w = inner_avail / vis_n.max(1);
-    let x_base = arrow_w;
+    let x_base = left_pad;
     let mut tabs = Vec::with_capacity(vis_n);
     for (k, idx) in (start..end).enumerate() {
         let x0 = x_base + k * w;
@@ -503,8 +539,9 @@ pub fn render_editor(
     }
     let cw = font.cell_width;
     let ch = font.cell_height;
-    let bg = crate::ui::pack_rgb(crate::ui::lighten(theme.bg, 14));
-    let border = crate::ui::pack_rgb(theme.cursor);
+    let tk = crate::ui::kit::Tokens::new(theme, cw.max(1), ch.max(1));
+    let bg = crate::ui::pack_rgb(tk.field);
+    let border = crate::ui::pack_rgb(tk.accent);
     crate::ui::fill_rect(buffer, buf_w, x, y, w, h, bg);
     crate::ui::draw_border(buffer, buf_w, x, y, w, h, border);
 
@@ -521,23 +558,30 @@ pub fn render_editor(
     }
     let ty = y + h.saturating_sub(ch) / 2;
     let tx = x + pad;
-    let clip = x + w - 2;
-    let fg = theme.fg;
+    let clip = (x + w.saturating_sub(2)).min(buf_w);
+    let fg = tk.text;
     if ed.all && preedit.is_empty() {
         // Selected text (typing replaces it).
         let sw = (text_cols(&shown) * cw).min(clip.saturating_sub(tx));
-        let sel = crate::ui::pack_rgb(crate::ui::lighten(theme.bg, 45));
+        let sel = crate::ui::pack_rgb(tk.selection);
         crate::ui::fill_rect(buffer, buf_w, tx, ty, sw, ch, sel);
     }
     let end = draw_text(buffer, buf_w, buf_h, font, &shown, tx, ty, clip, fg);
     if !preedit.is_empty() {
-        // Underline the composition.
+        // Underline the composition, clamped strictly inside `[tx, clip]`.
         let pw = text_cols(preedit) * cw;
-        let ux = end.saturating_sub(pw);
-        crate::ui::fill_rect(buffer, buf_w, ux, (ty + ch).saturating_sub(2), end - ux, 1, border);
+        let ux = end.saturating_sub(pw).max(tx);
+        let ue = end.min(clip);
+        if ue > ux {
+            crate::ui::fill_rect(buffer, buf_w, ux, (ty + ch).saturating_sub(2), ue - ux, 1, border);
+        }
     }
-    // Caret.
-    crate::ui::fill_rect(buffer, buf_w, end.min(clip.saturating_sub(1)), ty, 2, ch, border);
+    // Caret, kept strictly inside the right border.
+    let caret_w = 2usize.min(clip.saturating_sub(tx));
+    if caret_w > 0 {
+        let caret_x = end.min(clip.saturating_sub(caret_w)).max(tx);
+        crate::ui::fill_rect(buffer, buf_w, caret_x, ty, caret_w, ch, border);
+    }
     let room = clip.saturating_sub(end + 2);
     let (tail, _) = fit_title(&after, room / cw.max(1));
     draw_text(buffer, buf_w, buf_h, font, &tail, end + 2, ty, clip, fg);
