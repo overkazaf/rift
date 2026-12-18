@@ -61,14 +61,77 @@ pub fn is_local(c: &LlmConfig) -> bool {
     is_loopback_url(&c.api_url)
 }
 
-/// The local model to use when `default` is not already local: the user's
-/// last local selection if its server is still up, else the first discovered.
+/// Canonicalize an endpoint URL for equality comparison: lowercase scheme and
+/// host, trim trailing slashes, and map loopback aliases (`localhost`, `[::1]`)
+/// to `127.0.0.1` so `LlmConfig::default()` matches `default_probes()`.
+pub fn normalize_url(url: &str) -> String {
+    let trimmed = url.trim().trim_end_matches('/');
+    let (scheme, rest) = match trimmed.split_once("://") {
+        Some((s, r)) => (Some(s.to_ascii_lowercase()), r),
+        None => (None, trimmed),
+    };
+    let (auth, path) = match rest.find(['/', '?', '#']) {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    let (userinfo, hostport) = match auth.rsplit_once('@') {
+        Some((u, hp)) => (Some(u), hp),
+        None => (None, auth),
+    };
+    let (host, port) = if let Some(v6) = hostport.strip_prefix('[') {
+        match v6.split_once(']') {
+            Some((h, after)) => (h, after),
+            None => (hostport, ""),
+        }
+    } else if let Some((h, _)) = hostport.rsplit_once(':') {
+        if !h.contains(':') {
+            (h, &hostport[h.len()..])
+        } else {
+            (hostport, "")
+        }
+    } else {
+        (hostport, "")
+    };
+    let host_low = host.trim_end_matches('.').to_ascii_lowercase();
+    let canon_host = if host_low == "localhost" || host_low == "::1" || host_low == "127.0.0.1" {
+        "127.0.0.1".to_string()
+    } else if host_low.contains(':') {
+        format!("[{host_low}]")
+    } else {
+        host_low
+    };
+    let mut out = String::with_capacity(trimmed.len());
+    if let Some(s) = scheme {
+        out.push_str(&s);
+        out.push_str("://");
+    }
+    if let Some(u) = userinfo {
+        out.push_str(u);
+        out.push('@');
+    }
+    out.push_str(&canon_host);
+    out.push_str(port);
+    out.push_str(path.trim_end_matches('/'));
+    out
+}
+
+pub fn same_url(a: &str, b: &str) -> bool {
+    normalize_url(a) == normalize_url(b)
+}
+
+/// The local model to use when `default` is not already an enabled local model:
+/// the user's last local selection if its server is still up AND still serves
+/// that model, else the first discovered server's default chat model.
 pub fn local_candidate(default: &LlmConfig, last_local: Option<&LlmConfig>, servers: &[LocalServer]) -> Option<LlmConfig> {
-    if is_local(default) {
+    if default.enabled && is_local(default) {
         return Some(default.clone());
     }
     if let Some(l) = last_local {
-        if servers.iter().any(|s| s.base_url.trim_end_matches('/') == l.api_url.trim_end_matches('/')) {
+        if l.enabled
+            && servers
+                .iter()
+                .any(|s| same_url(&s.base_url, &l.api_url) && s.models.iter().any(|m| m == &l.model))
+        {
             return Some(l.clone());
         }
     }
@@ -84,7 +147,8 @@ pub fn pick(
     cloud: Option<&LlmConfig>,
 ) -> Option<LlmConfig> {
     let pref = routing.get(feature);
-    let default_local = is_local(default);
+    let default_local = default.enabled && is_local(default);
+    let default_cloud = default.enabled && !is_local(default);
     match pref {
         // Unset: fix / # prefer local when available, everything else uses the default.
         None => match feature {
@@ -100,7 +164,7 @@ pub fn pick(
             }
         }
         Some(Route::Cloud) => {
-            if !default_local {
+            if default_cloud {
                 Some(default.clone())
             } else {
                 cloud.cloned()
@@ -177,5 +241,41 @@ mod tests {
         // last selection's server is gone -> first discovered
         assert_eq!(local_candidate(&c, Some(&last), &[LocalServer { base_url: "http://127.0.0.1:1234".into(), ..srv.clone() }]).unwrap().api_url, "http://127.0.0.1:1234");
         assert!(local_candidate(&c, None, &[]).is_none());
+    }
+
+    #[test]
+    fn disabled_default_does_not_shadow_discovered_and_loopback_aliases_match() {
+        let srv = LocalServer {
+            kind: discovery::ServerKind::Ollama,
+            base_url: "http://127.0.0.1:11434".into(),
+            models: vec!["qwen2.5-coder:7b".into(), "llama3.2".into()],
+        };
+        // LlmConfig::default() has localhost:11434 + enabled=false; must NOT shadow live server.
+        let disabled_default = LlmConfig::default();
+        let cand = local_candidate(&disabled_default, None, std::slice::from_ref(&srv)).unwrap();
+        assert!(cand.enabled);
+        assert_eq!(cand.model, "qwen2.5-coder:7b");
+
+        // Route::Local with disabled default picks the live discovered local server.
+        let r = Routing { chat: Some(Route::Local), ..Routing::default() };
+        let picked = pick(Feature::Chat, &r, &disabled_default, Some(&cand), None).unwrap();
+        assert!(picked.enabled);
+        assert_eq!(picked.model, "qwen2.5-coder:7b");
+
+        // localhost / [::1] / 127.0.0.1 normalize identically.
+        assert!(same_url("http://localhost:11434/", "http://127.0.0.1:11434"));
+        assert!(same_url("http://[::1]:11434", "http://127.0.0.1:11434"));
+        assert!(!same_url("http://localhost:11434", "http://127.0.0.1:1234"));
+
+        // last_local at localhost:11434 matches discovered 127.0.0.1:11434 if model still exists...
+        let last_ok = cfg("http://localhost:11434", "ollama", "llama3.2");
+        assert_eq!(local_candidate(&cloud(), Some(&last_ok), std::slice::from_ref(&srv)).unwrap().model, "llama3.2");
+
+        // ...but if last_local's model was uninstalled from that server, fall back to first discovered.
+        let last_gone = cfg("http://localhost:11434", "ollama", "deleted-model");
+        assert_eq!(
+            local_candidate(&cloud(), Some(&last_gone), std::slice::from_ref(&srv)).unwrap().model,
+            "qwen2.5-coder:7b"
+        );
     }
 }

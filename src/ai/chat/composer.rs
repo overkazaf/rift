@@ -253,8 +253,38 @@ impl Composer {
             w += cw;
             pos += 1;
         }
+        // `locate()` maps a soft-wrap boundary (`pos == l.end == next.start`)
+        // to column 0 of the *next* visual row. Clamp inside `l` so ArrowUp
+        // from the end of a wrapped row never bounces back onto the lower row.
+        let soft_wrapped = lines.get(target + 1).is_some_and(|n| n.start == l.end);
+        if soft_wrapped && pos >= l.end && l.end > l.start {
+            pos = l.end - 1;
+        }
         self.cursor = pos;
         true
+    }
+
+    /// Char index corresponding to a click at visual `(row, col)` (in cells),
+    /// staying on `row` when clicking past the end of a soft-wrapped line.
+    pub fn cursor_at_visual(&self, cols: usize, row: usize, col: usize) -> usize {
+        let lines = self.visual_lines(cols.max(1));
+        let idx = row.min(lines.len().saturating_sub(1));
+        let l = lines[idx];
+        let mut w = 0;
+        let mut pos = l.start;
+        while pos < l.end {
+            let cwid = cells(self.chars[pos]);
+            if col < w + cwid.div_ceil(2) {
+                break;
+            }
+            w += cwid;
+            pos += 1;
+        }
+        let soft_wrapped = lines.get(idx + 1).is_some_and(|n| n.start == l.end);
+        if soft_wrapped && pos >= l.end && l.end > l.start {
+            pos = l.end - 1;
+        }
+        pos
     }
 }
 
@@ -395,5 +425,42 @@ mod tests {
         let l = c.visual_lines(4);
         assert_eq!(c.locate(&l, 3), (1, 0));
         assert_eq!(c.locate(&l, 2), (0, 2));
+    }
+
+    #[test]
+    fn arrow_up_does_not_trap_on_soft_wrapped_ascii_or_cjk() {
+        // ASCII: 3 soft-wrapped rows of 4 cols (`abcd` | `efgh` | `ijkl`).
+        let mut c = comp("abcdefghijkl");
+        c.cols = 4;
+        assert_eq!(c.cursor(), 12);
+        let lines = c.visual_lines(4);
+        assert_eq!(c.locate(&lines, c.cursor()), (2, 4));
+
+        assert!(c.move_vertical(false));
+        assert_eq!(c.locate(&lines, c.cursor()).0, 1, "first ArrowUp must reach row 1");
+        assert!(c.move_vertical(false));
+        assert_eq!(c.locate(&lines, c.cursor()).0, 0, "second ArrowUp must reach row 0");
+        assert!(!c.move_vertical(false), "at row 0, ArrowUp returns false");
+
+        // Moving back down restores goal column on the final row.
+        assert!(c.move_vertical(true));
+        assert_eq!(c.locate(&lines, c.cursor()).0, 1);
+        assert!(c.move_vertical(true));
+        assert_eq!(c.locate(&lines, c.cursor()), (2, 4));
+
+        // CJK: width 5 fits 2 wide chars (4 cells) per row (`中中` | `中中`).
+        let mut cjk = comp("中中中中");
+        cjk.cols = 5;
+        let l = cjk.visual_lines(5);
+        assert_eq!(cjk.locate(&l, cjk.cursor()), (1, 4));
+        assert!(cjk.move_vertical(false));
+        assert_eq!(cjk.locate(&l, cjk.cursor()).0, 0, "CJK ArrowUp must not trap on row 1");
+        assert!(!cjk.move_vertical(false));
+
+        // Clicking past the end of soft-wrapped row 0 keeps cursor on row 0.
+        let click_pos = c.cursor_at_visual(4, 0, 20);
+        assert_eq!(c.locate(&lines, click_pos).0, 0);
+        let click_cjk = cjk.cursor_at_visual(5, 0, 20);
+        assert_eq!(cjk.locate(&l, click_cjk).0, 0);
     }
 }
