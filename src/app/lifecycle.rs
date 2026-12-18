@@ -182,6 +182,7 @@ fn has_dynamic_ui(
         || app.win.teaching.enabled
         || app.win.ssh_connecting.is_some()
         || !app.win.ime_preedit.is_empty()
+        || !app.win.hovered_files.is_empty()
         || app.win.inline_ai.popover.is_some()
         || app.win.inline_ai.fix.current.is_some()
         || !matches!(app.win.inline_ai.nl, crate::ai::inline::NlState::Idle)
@@ -204,10 +205,34 @@ fn has_dynamic_ui(
     })
 }
 
+/// True when UI overlays, popovers, docks, special modes, or drag-drop chrome
+/// need immediate rendering even if a terminal pane is mid-DEC-2026 sync.
+fn ui_bypasses_sync_hold(app: &App) -> bool {
+    startup_active(app)
+        || super::overlays::any_modal_open(app)
+        || app.win.tutorial.playing()
+        || app.win.timewarp_browser.active
+        || app.win.mui.menu.visible
+        || app.win.tab_menu.visible
+        || app.win.mui.tabs.editor.is_some()
+        || app.win.inline_ai.popover.is_some()
+        || app.win.autocomplete.visible
+        || app.win.chat.visible
+        || app.browser_visible()
+        || app.win.agents_ui.visible
+        || !app.win.ime_preedit.is_empty()
+        || !app.win.hovered_files.is_empty()
+}
+
 pub fn redraw(app: &mut App) {
-    // DEC 2026 synchronized output: hold the frame while the app is mid-update
-    // (the scheduler re-requests a redraw once the 150 ms safety timeout hits).
-    if app.win.wm.active_pane().terminal.sync_pending() {
+    // DEC 2026 synchronized output: only hold the whole frame when a single
+    // terminal pane is syncing with no UI overlays/docks or other splits active
+    // (never freeze UI overlays or sibling split panes for 150 ms).
+    if app.win.wm.active_tab().pane_count() == 1
+        && app.win.wm.active_pane().terminal.sync_pending()
+        && !ui_bypasses_sync_hold(app)
+    {
+        app.win.sched.redraw_pending = true;
         return;
     }
     let Some(window) = app.win.window.clone() else { return };
@@ -545,12 +570,18 @@ fn paint_frame_into_buffer(
     let t_overlays = Instant::now();
 
     // IME: position OS candidate window & draw inline preedit text when terminal owns focus.
-    let ime_owned_by_ui = app.win.mui.tabs.editor.is_some()
+    let ime_owned_by_ui = super::overlays::any_modal_open(app)
+        || app.win.mui.tabs.editor.is_some()
         || app.win.inline_ai.popover.is_some()
+        || app.win.browser.editing
         || app.win.chat.focused
         || app.win.agents_ui.composing()
         || app.win.search.visible
         || app.win.command_palette.visible
+        || app.win.ssh_dialog.visible
+        || app.win.webview_dialog.visible
+        || app.win.regex_playground.visible
+        || app.win.history.visible
         || (global_ui && app.workflows.ui.text_input_active());
     if !ime_owned_by_ui {
         super::ime::update_cursor_area(&app.win.wm, &app.win.renderer, window, &mut app.win.ime_area, content_area);
@@ -561,6 +592,7 @@ fn paint_frame_into_buffer(
             app.win.ime_preedit_cursor,
             buffer,
             width as usize,
+            height as usize,
             content_area,
         );
     }
@@ -639,23 +671,16 @@ fn paint_frame_into_buffer(
         }
     }
 
-    // Autocomplete popup
+    // Autocomplete popup (split-, dock-, scroll-, and fold-aware)
     if app.win.autocomplete.visible {
-        let cw = app.win.renderer.cell_width();
-        let ch = app.win.renderer.cell_height();
-        let pane = app.win.wm.active_pane();
-        let layouts = app.win.wm.pane_layouts(content_area);
-        let active_idx = app.win.wm.active_tab().active;
-        let pane_rect = layouts.iter()
-            .find(|(idx, _, _)| *idx == active_idx)
-            .map(|(_, r, _)| *r)
-            .unwrap_or(content_area);
-        let cx = pane_rect.x + pane.terminal.cursor_col * cw;
-        let cy = pane_rect.y + pane.terminal.cursor_row * ch;
-        app.win.autocomplete.render(
-            buffer, width as usize, height as usize,
-            &mut app.win.renderer.font, &app.win.renderer.theme, cx, cy,
-        );
+        if let Some((_, cx, cy, _, _)) =
+            super::ime::visible_cursor_cell_rect(&app.win.wm, &app.win.renderer, content_area)
+        {
+            app.win.autocomplete.render(
+                buffer, width as usize, height as usize,
+                &mut app.win.renderer.font, &app.win.renderer.theme, cx, cy,
+            );
+        }
     }
 
     // Docked AI chat sidebar
@@ -678,13 +703,49 @@ fn paint_frame_into_buffer(
             buffer, width as usize, height as usize, layout, &mut app.win.browser, wv,
             app.win.webview_maximized, &mut app.win.renderer.font, &app.win.renderer.theme,
         );
+        if app.win.browser.editing && !super::overlays::any_modal_open(app) {
+            let cw = app.win.renderer.cell_width().max(1);
+            let ch = app.win.renderer.cell_height().max(1);
+            let (tx, ty) = layout.field_text_origin(cw);
+            let field_clip_x = layout.field.x.saturating_add(4);
+            let field_clip_w = layout.field.w.saturating_sub(8);
+            let cur_cols: usize = {
+                use unicode_width::UnicodeWidthChar;
+                app.win
+                    .browser
+                    .field
+                    .chars()
+                    .iter()
+                    .take(app.win.browser.field.cursor())
+                    .map(|c| c.width().unwrap_or(0))
+                    .sum()
+            };
+            let caret_x = tx.saturating_add(cur_cols * cw).min(field_clip_x + field_clip_w.saturating_sub(cw));
+            let area = if !app.win.ime_preedit.is_empty() {
+                super::ime::render_preedit_clipped(
+                    &mut app.win.renderer,
+                    &app.win.ime_preedit,
+                    app.win.ime_preedit_cursor,
+                    buffer,
+                    width as usize,
+                    height as usize,
+                    field_clip_x,
+                    field_clip_w,
+                    caret_x,
+                    ty,
+                )
+                .unwrap_or((caret_x, ty, cw, ch))
+            } else {
+                (caret_x, ty, cw, ch)
+            };
+            super::ime::set_cursor_area(window, &mut app.win.ime_area, area);
+        }
     }
-
-    let ime_arg = (!app.win.ime_preedit.is_empty()).then_some((app.win.ime_preedit.as_str(), app.win.ime_preedit_cursor));
 
     // Search overlay (anchored below tab bar, with IME preedit & caret tracking)
     if app.win.search.visible {
         let top_y = tbh + (8.0 * app.win.scale_factor).round() as usize;
+        let ime_arg = (!app.win.ime_preedit.is_empty()).then_some((app.win.ime_preedit.as_str(), app.win.ime_preedit_cursor));
         if let Some(caret) = app.win.search.render_at(
             buffer, width as usize, height as usize,
             &mut app.win.renderer.font, &app.win.renderer.theme,
@@ -744,27 +805,34 @@ fn paint_frame_into_buffer(
     }
     if app.win.regex_playground.visible {
         app.win.regex_playground.render(buffer, width as usize, height as usize, &mut app.win.renderer.font, &app.win.renderer.theme);
+        render_regex_ime(app, window, buffer, width as usize, height as usize);
     }
     if app.win.error_notif.visible {
         app.win.error_notif.render(buffer, width as usize, height as usize, &mut app.win.renderer.font, &app.win.renderer.theme);
     }
     if app.win.teaching.enabled {
-        let cw = app.win.renderer.cell_width();
-        let ch = app.win.renderer.cell_height();
-        let pane = app.win.wm.active_pane();
-        let cx = pane.terminal.cursor_col * cw;
-        let cy = tbh + pane.terminal.cursor_row * ch;
+        let (cx, cy) = match super::ime::visible_cursor_cell_rect(&app.win.wm, &app.win.renderer, content_area) {
+            Some((_, cx, cy, _, _)) => (cx, cy),
+            None => {
+                let pr = super::ime::active_pane_rect(&app.win.wm, content_area);
+                let ch = app.win.renderer.cell_height();
+                (pr.x, pr.bottom().saturating_sub(ch).max(pr.y))
+            }
+        };
         app.win.teaching.render(buffer, width as usize, height as usize, &mut app.win.renderer.font, &app.win.renderer.theme, cx, cy);
     }
 
     app.win.renderer.render_overlay(&app.win.prefs, buffer, width, height);
     if app.win.ssh_dialog.visible {
         app.win.ssh_dialog.render(buffer, width as usize, height as usize, &mut app.win.renderer.font, &app.win.renderer.theme);
+        render_ssh_ime(app, window, buffer, width as usize, height as usize);
     }
     if app.win.webview_dialog.visible {
         app.win.webview_dialog.render(buffer, width as usize, height as usize, &mut app.win.renderer.font, &app.win.renderer.theme);
+        render_webview_dialog_ime(app, window, buffer, width as usize, height as usize);
     }
     if app.win.command_palette.visible {
+        let ime_arg = (!app.win.ime_preedit.is_empty()).then_some((app.win.ime_preedit.as_str(), app.win.ime_preedit_cursor));
         if let Some(caret) = app.win.command_palette.render_with_ime(
             buffer, width as usize, height as usize,
             &mut app.win.renderer.font, &app.win.renderer.theme,
@@ -787,9 +855,15 @@ fn paint_frame_into_buffer(
         );
     }
     if let Some(ref summary) = app.win.observer_summary {
+        let scrolled: String = summary
+            .lines()
+            .skip(app.win.observer_scroll)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let display = if app.win.observer_scroll == 0 { summary.as_str() } else { scrolled.as_str() };
         crate::ui::observer_summary::render(
             buffer, width as usize, height as usize,
-            &mut app.win.renderer.font, &app.win.renderer.theme, summary, app.observer.enabled,
+            &mut app.win.renderer.font, &app.win.renderer.theme, display, app.observer.enabled,
         );
     }
     if crate::ui::kit::gallery::visible() {
@@ -797,6 +871,12 @@ fn paint_frame_into_buffer(
     }
     if app.win.history.visible {
         app.win.history.render(buffer, width as usize, height as usize, &mut app.win.renderer.font, &app.win.renderer.theme);
+        render_history_ime(app, window, buffer, width as usize, height as usize);
+    }
+
+    // Drag-and-drop visual feedback when OS files are hovered over the window.
+    if !app.win.hovered_files.is_empty() && !super::overlays::any_modal_open(app) {
+        render_drop_overlay(app, buffer, width as usize, height as usize, content_area);
     }
 
     // Loading spinners for async operations
@@ -861,6 +941,236 @@ fn finish_frame(app: &mut App, t_present: Instant) {
     s.redraw_pending = false;
 }
 
+// ── Overlay IME preedit/anchor & Drag-and-Drop feedback helpers ──
+
+fn overlay_text_display_cols(s: &str) -> usize {
+    use unicode_width::UnicodeWidthChar;
+    s.chars().map(|c| c.width().unwrap_or(0)).sum()
+}
+
+fn overlay_panel_content(
+    rect: crate::ui::kit::Rect,
+    tk: &crate::ui::kit::Tokens,
+) -> crate::ui::kit::Rect {
+    let unit = (4 * tk.scale).max(1);
+    let title_h = (tk.row_h + tk.sp.sm).div_ceil(unit) * unit;
+    let footer_h = tk.row_h + tk.sp.xs;
+    let top = rect.y + title_h.min(rect.h.saturating_sub(2));
+    let bottom = rect.bottom().saturating_sub(footer_h);
+    let cy = top + tk.sp.md;
+    crate::ui::kit::Rect::new(
+        rect.x + tk.sp.lg,
+        cy,
+        rect.w.saturating_sub(2 * tk.sp.lg),
+        bottom.saturating_sub(cy + tk.sp.md),
+    )
+}
+
+fn render_input_field_ime(
+    app: &mut App,
+    window: &winit::window::Window,
+    buffer: &mut [u32],
+    w: usize,
+    h: usize,
+    input: crate::ui::kit::Rect,
+    text: &str,
+) {
+    let cw = app.win.renderer.cell_width().max(1);
+    let ch = app.win.renderer.cell_height().max(1);
+    let tk = crate::ui::kit::Tokens::new(&app.win.renderer.theme, cw, ch);
+    let clip_x = input.x + tk.sp.sm;
+    let clip_w = input.w.saturating_sub(2 * tk.sp.sm);
+    let ty = input.y + input.h.saturating_sub(ch) / 2;
+    let text_w = overlay_text_display_cols(text) * cw;
+    let caret_x = clip_x.saturating_add(text_w).min(clip_x + clip_w.saturating_sub(cw));
+    let area = if !app.win.ime_preedit.is_empty() {
+        super::ime::render_preedit_clipped(
+            &mut app.win.renderer,
+            &app.win.ime_preedit,
+            app.win.ime_preedit_cursor,
+            buffer,
+            w,
+            h,
+            clip_x,
+            clip_w,
+            caret_x,
+            ty,
+        )
+        .unwrap_or((caret_x, ty, cw, ch))
+    } else {
+        (caret_x, ty, cw, ch)
+    };
+    super::ime::set_cursor_area(window, &mut app.win.ime_area, area);
+}
+
+fn render_webview_dialog_ime(
+    app: &mut App,
+    window: &winit::window::Window,
+    buffer: &mut [u32],
+    w: usize,
+    h: usize,
+) {
+    let tk = crate::ui::kit::Tokens::new(&app.win.renderer.theme, app.win.renderer.cell_width(), app.win.renderer.cell_height());
+    let unit = (4 * tk.scale).max(1);
+    let title_h = (tk.row_h + tk.sp.sm).div_ceil(unit) * unit;
+    let footer_h = tk.row_h + tk.sp.xs;
+    let want = title_h + footer_h + 2 * tk.sp.md + tk.input_h;
+    let rect = crate::ui::kit::layout::centered_px(w, h, 56 * tk.cw + 2 * tk.sp.lg, want, tk.sp.xl);
+    let body = overlay_panel_content(rect, &tk);
+    let input = crate::ui::kit::Rect::new(body.x, body.y, body.w, tk.input_h);
+    let url = app.win.webview_dialog.url.clone();
+    render_input_field_ime(app, window, buffer, w, h, input, &url);
+}
+
+fn render_history_ime(
+    app: &mut App,
+    window: &winit::window::Window,
+    buffer: &mut [u32],
+    w: usize,
+    h: usize,
+) {
+    let tk = crate::ui::kit::Tokens::new(&app.win.renderer.theme, app.win.renderer.cell_width(), app.win.renderer.cell_height());
+    let unit = (4 * tk.scale).max(1);
+    let title_h = (tk.row_h + tk.sp.sm).div_ceil(unit) * unit;
+    let footer_h = tk.row_h + tk.sp.xs;
+    let chrome_h = title_h + footer_h + tk.input_h + tk.sp.sm + 2 * tk.sp.md;
+    let max_total_h = (h * 3 / 5).max(tk.row_h * 10).min(h.saturating_sub(tk.row_h));
+    let rows_budget = max_total_h.saturating_sub(chrome_h);
+    let visible_rows = 10usize.min((rows_budget / tk.row_h.max(1)).max(1)).max(1);
+    let sheet_h = (chrome_h + visible_rows * tk.row_h).min(h);
+    let sheet = crate::ui::kit::layout::bottom_sheet(w, h, sheet_h + tk.sp.sm);
+    let rect = crate::ui::kit::Rect::new(sheet.x + tk.sp.sm, sheet.y, sheet.w.saturating_sub(2 * tk.sp.sm), sheet_h);
+    let body = overlay_panel_content(rect, &tk);
+    let input = crate::ui::kit::Rect::new(body.x, body.y, body.w, tk.input_h);
+    let query = app.win.history.query.clone();
+    render_input_field_ime(app, window, buffer, w, h, input, &query);
+}
+
+fn render_regex_ime(
+    app: &mut App,
+    window: &winit::window::Window,
+    buffer: &mut [u32],
+    w: usize,
+    h: usize,
+) {
+    let tk = crate::ui::kit::Tokens::new(&app.win.renderer.theme, app.win.renderer.cell_width(), app.win.renderer.cell_height());
+    let rect = crate::ui::kit::layout::centered_px(w, h, 96 * tk.cw + 2 * tk.sp.lg, h * 85 / 100, tk.sp.xl);
+    let body = overlay_panel_content(rect, &tk);
+    match app.win.regex_playground.active_field {
+        crate::tools::regex_playground::Field::Pattern => {
+            let input = crate::ui::kit::Rect::new(body.x, body.y + tk.row_h, body.w, tk.input_h);
+            let pat = app.win.regex_playground.pattern.clone();
+            render_input_field_ime(app, window, buffer, w, h, input, &pat);
+        }
+        crate::tools::regex_playground::Field::TestText => {
+            let y = body.y + tk.row_h + tk.input_h + tk.sp.sm + 2 * tk.row_h + tk.sp.xs + tk.row_h;
+            let last_line = app.win.regex_playground.test_text.lines().last().unwrap_or("").to_string();
+            let line_idx = app.win.regex_playground.test_text.split('\n').count().saturating_sub(1).min(5);
+            let input = crate::ui::kit::Rect::new(body.x, y + tk.sp.sm + line_idx * tk.ch, body.w, tk.ch + tk.sp.xs);
+            render_input_field_ime(app, window, buffer, w, h, input, &last_line);
+        }
+    }
+}
+
+fn render_ssh_ime(
+    app: &mut App,
+    window: &winit::window::Window,
+    buffer: &mut [u32],
+    w: usize,
+    h: usize,
+) {
+    // SshDialog keeps mode/field_sel private (Phase-3 wiring: SshDialog::render_with_ime).
+    // Anchor IME candidate window to the dialog input area and render an inline
+    // preedit strip inside the dialog when composing.
+    let tk = crate::ui::kit::Tokens::new(&app.win.renderer.theme, app.win.renderer.cell_width(), app.win.renderer.cell_height());
+    let unit = (4 * tk.scale).max(1);
+    let title_h = (tk.row_h + tk.sp.sm).div_ceil(unit) * unit;
+    let footer_h = tk.row_h + tk.sp.xs;
+    let field_h = tk.input_h + tk.sp.sm;
+    let want = title_h + footer_h + 2 * tk.sp.md + 4 * field_h + tk.row_h;
+    let rect = crate::ui::kit::layout::centered_px(w, h, 52 * tk.cw + 2 * tk.sp.lg, want, tk.sp.xl);
+    let body = overlay_panel_content(rect, &tk);
+    let ix = body.x + 7 * tk.cw;
+    let strip = crate::ui::kit::Rect::new(
+        ix,
+        body.bottom().saturating_sub(tk.row_h),
+        body.right().saturating_sub(ix),
+        tk.row_h,
+    );
+    render_input_field_ime(app, window, buffer, w, h, strip, "");
+}
+
+/// Clean drop-target overlay drawn while OS files are dragged over the window.
+fn render_drop_overlay(
+    app: &mut App,
+    buffer: &mut [u32],
+    w: usize,
+    h: usize,
+    content_area: crate::window::PaneRect,
+) {
+    use crate::ui::kit::{Ctx, Rect, Tokens, Tone};
+    let cw = app.win.renderer.cell_width().max(1);
+    let ch = app.win.renderer.cell_height().max(1);
+    let tk = Tokens::new(&app.win.renderer.theme, cw, ch);
+    let mut cx = Ctx::new(buffer, w, h, &mut app.win.renderer.font, &tk);
+
+    let area = Rect::new(
+        content_area.x.min(w),
+        content_area.y.min(h),
+        content_area.width.min(w.saturating_sub(content_area.x)),
+        content_area.height.min(h.saturating_sub(content_area.y)),
+    );
+    if area.w < 40 || area.h < 40 {
+        return;
+    }
+
+    // Soft translucent highlight + crisp accent border around the terminal area.
+    let frame = area.inset(tk.sp.sm, tk.sp.sm);
+    cx.fill_rrect_ex(frame, tk.radius, tk.accent, 28, crate::ui::kit::draw::ALL);
+    cx.stroke_rrect(frame, tk.radius, (2 * tk.scale).max(2), tk.accent);
+
+    // Centered floating card summarizing the dragged file(s).
+    let count = app.win.hovered_files.len();
+    let title = if count == 1 {
+        "Drop file to paste path".to_string()
+    } else {
+        format!("Drop {count} files to paste paths")
+    };
+    let first_name = app
+        .win
+        .hovered_files
+        .first()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+        .or_else(|| app.win.hovered_files.first().map(|p| p.display().to_string()))
+        .unwrap_or_default();
+    let sub = if count > 1 {
+        format!("{first_name} (+{} more)", count - 1)
+    } else {
+        first_name
+    };
+
+    let card_w = (44 * tk.cw + 2 * tk.sp.lg).min(frame.w.saturating_sub(2 * tk.sp.md)).max(20 * tk.cw.min(frame.w));
+    let card_h = (2 * tk.row_h + 2 * tk.sp.md + tk.sp.xs).min(frame.h);
+    let card = Rect::new(
+        frame.x + frame.w.saturating_sub(card_w) / 2,
+        frame.y + frame.h.saturating_sub(card_h) / 2,
+        card_w,
+        card_h,
+    );
+    let inner = cx.float(card);
+    let bw = cx.badge_w("DROP");
+    let tx = inner.x + tk.sp.sm;
+    let ty = inner.y + tk.sp.xs;
+    cx.badge_line(tx, ty, "DROP", Tone::Accent);
+    let title_x = tx + bw + tk.sp.sm;
+    if title_x < inner.right() {
+        cx.line_fit(title_x, ty, inner.right() - title_x, &title, tk.text);
+    }
+    if !sub.is_empty() && ty + tk.row_h < inner.bottom() {
+        cx.line_fit(tx, ty + tk.row_h, inner.w.saturating_sub(2 * tk.sp.sm), &sub, tk.text_muted);
+    }
+}
+
 // ── Resize ──
 
 pub fn handle_resize(app: &mut App, width: u32, height: u32) {
@@ -899,7 +1209,7 @@ pub struct Sched {
     /// PTY output was processed but not yet drawn (throttled).
     redraw_pending: bool,
     /// Last cursor blink phase we requested a redraw for.
-    last_blink_phase: Option<u32>,
+    pub(super) last_blink_phase: Option<u32>,
 }
 
 pub fn about_to_wait(app: &mut App, event_loop: &ActiveEventLoop) {
@@ -1040,26 +1350,32 @@ fn window_tick(app: &mut App, event_loop: &ActiveEventLoop, wake_at: &mut Instan
             match result {
                 Ok(ssh) => {
                     let id = app.win.wm.alloc_pane_id();
-                    let cols = app.win.wm.active_pane().terminal.cols;
-                    let rows = app.win.wm.active_pane().terminal.rows;
+                    let (cols, rows) = super::shortcuts::full_tab_size(app);
                     let pane = Pane::from_ssh(id, cols, rows, ssh);
                     let title = if !info.req.alias.is_empty() {
                         info.req.alias.clone()
                     } else {
                         format!("{}@{}:{}", info.req.user, info.req.host, info.req.port)
                     };
+                    let old_tab = app.win.wm.active_tab;
                     app.win.wm.add_ssh_tab(pane, &title);
+                    let new_idx = app.win.wm.active_tab;
+                    app.win.wm.active_tab = old_tab;
                     app.win.ssh_dialog.save_host(&info.req);
-                    super::tabs::ensure_active_visible(app);
+                    super::tabs::activate_tab(app, new_idx);
+                    super::shortcuts::resize_from_window(app);
                     log::info!("SSH: connected as '{}', new tab opened", title);
                 }
                 Err(e) => {
                     log::error!("SSH: connection failed: {e}");
+                    app.win.ssh_dialog.error_msg = Some(format!("Failed: {e}"));
                     if e.contains("HOST IDENTIFICATION HAS CHANGED") {
                         crate::ui::confirm::show_notice(app, "SSH host key changed", &e);
+                    } else if !super::overlays::any_modal_open(app) {
+                        app.win.ssh_dialog.visible = true;
+                    } else {
+                        app.toast(format!("SSH failed: {e}"), ToastSeverity::Danger);
                     }
-                    app.win.ssh_dialog.error_msg = Some(format!("Failed: {e}"));
-                    app.win.ssh_dialog.visible = true;
                 }
             }
             app.update_title();
@@ -1130,11 +1446,11 @@ fn window_tick(app: &mut App, event_loop: &ActiveEventLoop, wake_at: &mut Instan
                             }
                         }
                         crate::terminal::ClipboardRequest::Query => {
-                            if let Some(text) = crate::window::selection::paste_from_clipboard() {
-                                let encoded = crate::tools::codec::base64_encode(text.as_bytes());
-                                let response = format!("\x1b]52;c;{}\x07", encoded);
-                                pane.terminal.response_queue.push(response.into_bytes());
-                            }
+                            let text = crate::window::selection::paste_from_clipboard().unwrap_or_default();
+                            let encoded = crate::tools::codec::base64_encode(text.as_bytes());
+                            let response = format!("\x1b]52;c;{}\x07", encoded);
+                            pane.terminal.response_queue.push(response.into_bytes());
+                            pane.flush_responses();
                         }
                         crate::terminal::ClipboardRequest::Blocked { query, oversized } => {
                             let (flag, msg) = if query {
@@ -1156,7 +1472,7 @@ fn window_tick(app: &mut App, event_loop: &ActiveEventLoop, wake_at: &mut Instan
                     #[cfg(target_os = "macos")]
                     if let Some(w) = &app.win.window {
                         if !app.win.window_focused {
-                            let _ = w.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+                            w.request_user_attention(Some(winit::window::UserAttentionType::Informational));
                         }
                     }
                 }
@@ -1269,8 +1585,9 @@ fn window_tick(app: &mut App, event_loop: &ActiveEventLoop, wake_at: &mut Instan
         }
     }
 
-    // Cursor blink (Bar/Underline, ~2Hz) — honored only when cursor_blink is enabled.
-    let blink_style = app.win.cursor_blink && {
+    // Cursor blink (Bar/Underline, ~2Hz) — honored only when cursor_blink is
+    // enabled AND the window is focused (zero 2Hz idle wakeups when unfocused).
+    let blink_style = app.win.cursor_blink && app.win.window_focused && {
         let t = &app.win.wm.active_pane().terminal;
         t.cursor_visible
             && !t.is_scrolled_back()
@@ -1294,11 +1611,21 @@ fn window_tick(app: &mut App, event_loop: &ActiveEventLoop, wake_at: &mut Instan
     // to slow_anim's 100ms cadence or dropped when slow_anim ends mid-interval).
     if pty_changed { app.win.sched.redraw_pending = true; }
     let (pending, last) = (app.win.sched.redraw_pending, app.win.sched.last_redraw);
-    let sync_hold = app.win.wm.active_pane().terminal.sync_remaining();
-    if let Some(rem) = sync_hold.filter(|_| pending) {
+    let any_sync_rem = app
+        .win
+        .wm
+        .active_tab()
+        .panes()
+        .into_iter()
+        .filter_map(|p| p.terminal.sync_remaining())
+        .min();
+    let hold_frame = app.win.wm.active_tab().pane_count() == 1
+        && !ui_bypasses_sync_hold(app)
+        && any_sync_rem.is_some();
+    if let Some(rem) = any_sync_rem.filter(|_| pending) {
         *wake_at = (*wake_at).min(now + rem);
     }
-    if pending && sync_hold.is_none() {
+    if pending && !hold_frame {
         let ready_at = last.map(|t| t + PTY_FRAME_INTERVAL);
         match ready_at {
             Some(t) if t > now => *wake_at = (*wake_at).min(t),

@@ -539,3 +539,21 @@ fn stage_has_window_padding_and_the_layout_is_centred() {
     let l = view::PlayerLayout::compute(1100, 500, sw, sh, &tk);
     assert!(l.header.y > 0 && l.transport.bottom() <= 500);
 }
+
+#[test]
+fn cast_caps_huge_dimensions_and_tiny_window_never_panics() {
+    let huge = "{\"version\":2,\"width\":1000,\"height\":1000}\n[0.1,\"o\",\"hi\"]\n";
+    let c = Cast::parse(huge).unwrap();
+    assert!(c.cols <= 240 && c.rows <= 100, "got {}x{}", c.cols, c.rows);
+
+    let font = crate::config::find_font_path();
+    if std::path::Path::new(&font).exists() {
+        let theme = crate::config::Config::theme_by_name("rift-neon").unwrap();
+        let mut r = crate::renderer::Renderer::new(&font, 28.0, theme);
+        let km = Keymap::default();
+        let mut p = Player::new(c, "Huge".into(), None, (16, 36));
+        // Very short / narrow window where vis_h < rad on Retina.
+        let mut buf = vec![0u32; 80 * 40];
+        view::draw_player(&mut p, &mut buf, 80, 40, &mut r, &km);
+    }
+}

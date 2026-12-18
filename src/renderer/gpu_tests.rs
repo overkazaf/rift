@@ -298,6 +298,45 @@ fn tab_bar_and_scrollback_indicator() {
     r.assert_match("tabbar_bottom", TOL, FRAC);
     r.wm.active_pane_mut().terminal.scroll_view_up(7);
     r.assert_match("tabbar_scrolled_back", TOL, FRAC);
+    // Regression: scrolling down (narrowing digits & returning 7 -> 0) must
+    // never leave a ghosted `[N/M]` badge stamped in `self.back` or freeze digits.
+    r.wm.active_pane_mut().terminal.scroll_view_up(15);
+    r.assert_match("tabbar_scrolled_22", TOL, FRAC);
+    r.wm.active_pane_mut().terminal.scroll_view_down(15);
+    r.assert_match("tabbar_scrolled_7_again", TOL, FRAC);
+    r.wm.active_pane_mut().terminal.scroll_view_down(7);
+    assert_eq!(r.wm.active_pane().terminal.scroll_offset, 0);
+    r.assert_match("tabbar_returned_to_0", TOL, FRAC);
+}
+
+#[test]
+fn deleted_kitty_image_does_not_ghost_in_terminal_only_fast_path() {
+    let Some(mut r) = Rig::new(40, 8, &font_path(), false) else { return };
+    r.feed(b"text behind kitty image\r\nsecond row of live text\r\n");
+    // Place a bright magenta 4x4 Kitty image covering cells (0..2, 0..2).
+    let rgba = [255u8, 0, 255, 255].repeat(16);
+    let id = r.wm.active_pane_mut().terminal.image_store.add_image(0, 4, 4, rgba);
+    r.wm.active_pane_mut().terminal.image_store.place_image(id, 0, 0, 2, 2);
+
+    // Frame 1: image is visible in GPU UI layer.
+    r.assert_match("kitty_placed", TOL, FRAC);
+    assert!(r.gpu.gpu.as_ref().unwrap().pane_had_images(0));
+
+    // Delete all Kitty placements, then ask `render_terminal_only`: it MUST
+    // return `true` (need UI clear pass) instead of skipping UI upload and
+    // leaving the deleted image permanently ghosted over live text!
+    r.wm.active_pane_mut().terminal.image_store.clear();
+    let need_ui = r.gpu.render_terminal_only(
+        &r.wm,
+        r.area,
+        r.w as u32,
+        r.h as u32,
+        false,
+        SplitUiState::default(),
+    );
+    assert!(need_ui, "deleting Kitty image must trigger UI clear pass");
+    r.assert_match("kitty_deleted", TOL, FRAC);
+    assert!(!r.gpu.gpu.as_ref().unwrap().pane_had_images(0));
 }
 
 #[test]
@@ -410,12 +449,11 @@ fn dense_rows_grow_the_slot_capacity() {
     }
     r.feed(line.as_bytes());
     r.feed(b"\x1b[0m\x1b[3;1H");
-    let _ = r.gpu_frame(); // overflows its slot, asks for a rebuild
-    assert!(r.gpu.take_redraw_request(), "overflow must request another frame");
+    // Slot overflow synchronously rebuilds before present (zero 1-frame flash).
     let c = r.cpu_frame();
     let (g, _) = r.gpu_frame();
     let d = diff(&c, &g, r.w, TOL);
-    assert!(d.bad as f64 / d.total as f64 <= FRAC, "dense row differs after growing: {} px", d.bad);
+    assert!(d.bad as f64 / d.total as f64 <= FRAC, "dense row differs on first frame: {} px", d.bad);
     assert!(r.gpu.gpu.as_ref().unwrap().cap >= 4 * 40, "slot capacity grew");
 }
 

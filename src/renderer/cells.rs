@@ -39,6 +39,8 @@ pub(super) struct Cd {
     pub style: u8,
     pub deco: Deco,
     pub cursor: bool,
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    pub hollow_cursor: bool,
     pub glyph: bool,
     pub wide: bool,
     /// Nothing to draw for this cell (continuation, image, off the edge).
@@ -59,6 +61,7 @@ impl Cd {
             style: 0,
             deco: Deco::default(),
             cursor: false,
+            hollow_cursor: false,
             glyph: false,
             wide: false,
             skip: true,
@@ -109,15 +112,18 @@ impl Renderer {
         let accent = self.theme.cursor;
         let sel_span = self.sel_span(row);
         let sel_bg = self.sel_bg;
+        let rect_right = (rect.x + rect.width).min(buf_width);
+        let focused = self.window_focused;
         cds.clear();
         cds.reserve(cells.len());
         for (col, cell) in cells.iter().enumerate() {
             let x0 = rect.x + col * cw;
             let mut cd = Cd::skipped(x0);
-            if x0 + cw > rect.x + rect.width || x0 + cw > buf_width {
+            if x0 + cw > rect_right {
                 cds.push(cd);
                 continue;
             }
+            let max_cell_w = rect_right.saturating_sub(x0);
             if images_visible {
                 if let Some(ic) = terminal.image_store.get_cell(row, col) {
                     if let Some(img) = terminal.image_store.get_image(ic.image_id) {
@@ -134,10 +140,10 @@ impl Renderer {
                 std::mem::swap(&mut fg, &mut bg);
             }
             if cell.dim() {
-                fg = (fg.0 / 2, fg.1 / 2, fg.2 / 2);
+                fg = dim_rgb(fg, bg);
             }
             // Selection: background behind the glyph, text kept readable.
-            let selected = sel_span.map_or(false, |(a, b)| col >= a && col < b);
+            let selected = sel_span.is_some_and(|(a, b)| col >= a && col < b);
             if selected {
                 bg = sel_bg;
                 fg = self.theme.selection_text(fg, sel_bg);
@@ -147,16 +153,20 @@ impl Renderer {
                 continue;
             }
             let is_cursor = show_cursor && row == self.view_cursor_row && col == terminal.cursor_col;
-            let block = is_cursor && cursor_style == CursorStyle::Block;
+            let hollow_cursor = is_cursor && !focused;
+            let block = is_cursor && cursor_style == CursorStyle::Block && focused;
             let glyph = cell.c != ' ' && !cell.hidden();
             let wide = glyph && font::is_wide(cell.c);
             let deco = if cell.hidden() { Deco::default() } else { cell_deco(cell) };
-            let cursor_w = if is_cursor {
+            let raw_cursor_w = if is_cursor {
                 use unicode_width::UnicodeWidthChar;
                 cell.c.width().unwrap_or(1).max(1) * cw
             } else {
                 cw
             };
+            let cursor_w = raw_cursor_w.min(max_cell_w);
+            let raw_fill_w = if is_cursor { raw_cursor_w } else if wide { cw * 2 } else { cw };
+            let fill_w = raw_fill_w.min(max_cell_w);
             let is_url = url_ranges.iter().any(|&(s, e)| col >= s && col < e);
             let text = if block { theme_bg } else if is_url && glyph { accent } else { fg };
             let ul_rgb = match cell.underline_color() {
@@ -167,13 +177,14 @@ impl Renderer {
                 x0,
                 bg: if block { theme_cursor } else { bg },
                 fill: cell.bg != Color::Default || cell.reverse() || block || selected,
-                fill_w: if is_cursor { cursor_w } else if wide { cw * 2 } else { cw },
+                fill_w,
                 cursor_w,
                 text,
                 ul: ul_rgb,
                 style: font::style_bits(cell.bold(), cell.italic()),
                 deco,
                 cursor: is_cursor,
+                hollow_cursor,
                 glyph,
                 wide,
                 skip: false,

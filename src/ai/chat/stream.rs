@@ -26,6 +26,9 @@ use crate::ai::LlmConfig;
 pub enum StreamEvent {
     /// Next piece of assistant text.
     Delta(String),
+    /// Chain-of-thought reasoning chunk (e.g. `deepseek-reasoner` `reasoning_content`),
+    /// surfaced as thinking progress without polluting the final answer text.
+    Reasoning(String),
     /// The model finished normally.
     Done,
     /// The request or stream failed.
@@ -36,6 +39,9 @@ pub enum StreamEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Parsed {
     Delta(String),
+    /// Final chunk carrying both trailing text and completion (`done: true`).
+    DeltaAndDone(String),
+    Reasoning(String),
     Done,
     Error(String),
     /// Keep-alive, comment, role-only chunk, unknown event...
@@ -112,8 +118,21 @@ pub fn parse_sse_line(line: &str) -> Parsed {
         // Some servers stream whole `message`s instead of `delta`s.
         .or_else(|| choice.and_then(|c| c.get("message")).and_then(|m| m.get("content")).and_then(Json::as_str))
         .or_else(|| choice.and_then(|c| c.get("text")).and_then(Json::as_str));
-    match text {
-        Some(t) if !t.is_empty() => Parsed::Delta(t.to_string()),
+    if let Some(t) = text.filter(|t| !t.is_empty()) {
+        return Parsed::Delta(t.to_string());
+    }
+    let reasoning = choice
+        .and_then(|c| c.get("delta"))
+        .and_then(|d| d.get("reasoning_content").or_else(|| d.get("reasoning")))
+        .and_then(Json::as_str)
+        .or_else(|| {
+            choice
+                .and_then(|c| c.get("message"))
+                .and_then(|m| m.get("reasoning_content").or_else(|| m.get("reasoning")))
+                .and_then(Json::as_str)
+        });
+    match reasoning {
+        Some(r) if !r.is_empty() => Parsed::Reasoning(r.to_string()),
         _ => Parsed::Skip,
     }
 }
@@ -128,15 +147,25 @@ pub fn parse_ndjson_line(line: &str) -> Parsed {
     if let Some(err) = j.get("error") {
         return Parsed::Error(error_text(err));
     }
-    let text = j.get("message").and_then(|m| m.get("content")).and_then(Json::as_str).unwrap_or("");
+    let msg = j.get("message");
+    let text = msg.and_then(|m| m.get("content")).and_then(Json::as_str).unwrap_or("");
     if j.get("done").and_then(Json::as_bool) == Some(true) {
-        // The final object normally carries an empty content; keep any text anyway.
-        return if text.is_empty() { Parsed::Done } else { Parsed::Delta(text.to_string()) };
+        // The final object normally carries empty content, but single-chunk or
+        // buffered Ollama replies carry both text and `done: true`.
+        return if text.is_empty() {
+            Parsed::Done
+        } else {
+            Parsed::DeltaAndDone(text.to_string())
+        };
     }
-    if text.is_empty() {
-        Parsed::Skip
+    if !text.is_empty() {
+        return Parsed::Delta(text.to_string());
+    }
+    let thinking = msg.and_then(|m| m.get("thinking")).and_then(Json::as_str).unwrap_or("");
+    if !thinking.is_empty() {
+        Parsed::Reasoning(thinking.to_string())
     } else {
-        Parsed::Delta(text.to_string())
+        Parsed::Skip
     }
 }
 
@@ -406,6 +435,12 @@ pub fn spawn_with_wake(
             wake();
             ok
         };
+        if let Some(err) = config.unsupported_provider_error() {
+            if !flag.load(Ordering::Relaxed) {
+                emit(StreamEvent::Error(err));
+            }
+            return;
+        }
         let req = build_request(&config, &build());
         if flag.load(Ordering::Relaxed) {
             return;
@@ -477,7 +512,11 @@ enum Line {
 fn read_line_capped<R: BufRead>(r: &mut R) -> std::io::Result<Line> {
     let mut buf: Vec<u8> = Vec::new();
     loop {
-        let avail = r.fill_buf()?;
+        let avail = match r.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         if avail.is_empty() {
             return Ok(if buf.is_empty() { Line::Eof } else { Line::Text(String::from_utf8_lossy(&buf).into_owned()) });
         }
@@ -542,6 +581,20 @@ impl Engine {
                 self.deltas += 1;
                 if !emit(StreamEvent::Delta(d)) {
                     return Flow::Finished; // receiver dropped
+                }
+            }
+            Parsed::DeltaAndDone(d) => {
+                self.deltas += 1;
+                self.finish_seen = true;
+                if !emit(StreamEvent::Delta(d)) {
+                    return Flow::Finished;
+                }
+                emit(StreamEvent::Done);
+                return Flow::Finished;
+            }
+            Parsed::Reasoning(r) => {
+                if !emit(StreamEvent::Reasoning(r)) {
+                    return Flow::Finished;
                 }
             }
             Parsed::Done => {
@@ -714,7 +767,10 @@ data: [DONE]
         assert_eq!(parse_sse_line("event: ping"), Parsed::Skip);
         assert_eq!(parse_sse_line("data: not json"), Parsed::Skip);
         assert_eq!(parse_sse_line(r#"data: {"choices":[{"delta":{"content":null}}]}"#), Parsed::Skip);
-        assert_eq!(parse_sse_line(r#"data: {"choices":[{"delta":{"reasoning_content":"hm"}}]}"#), Parsed::Skip);
+        assert_eq!(
+            parse_sse_line(r#"data: {"choices":[{"delta":{"reasoning_content":"hm"}}]}"#),
+            Parsed::Reasoning("hm".into())
+        );
         assert_eq!(
             parse_sse_line(r#"data: {"error":{"message":"rate limited","type":"x"}}"#),
             Parsed::Error("rate limited".into())
@@ -910,5 +966,73 @@ data: [DONE]
         // Header waits and writes keep their configured budgets.
         assert_eq!(leashed(WireDuration::from_secs(45), ureq::Timeout::RecvResponse), WireDuration::from_secs(45));
         assert_eq!(leashed(WireDuration::from_secs(45), ureq::Timeout::SendBody), WireDuration::from_secs(45));
+    }
+
+    #[test]
+    fn ollama_content_bearing_done_chunk_completes_cleanly() {
+        let single = r#"{"model":"llama3.2","message":{"role":"assistant","content":"ls -la"},"done":true}"#;
+        assert_eq!(parse_ndjson_line(single), Parsed::DeltaAndDone("ls -la".into()));
+        let ev = collect(&format!("{single}\n"), true, false);
+        assert_eq!(ev, vec![StreamEvent::Delta("ls -la".into()), StreamEvent::Done]);
+
+        let multi = "{\"message\":{\"content\":\"hel\"},\"done\":false}\n{\"message\":{\"content\":\"lo\"},\"done\":true}\n";
+        let ev = collect(multi, true, false);
+        assert_eq!(
+            ev,
+            vec![StreamEvent::Delta("hel".into()), StreamEvent::Delta("lo".into()), StreamEvent::Done]
+        );
+    }
+
+    #[test]
+    fn deepseek_reasoner_emits_reasoning_without_polluting_answer_deltas() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"step 1 \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"step 2\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"final answer\"}}]}\n\n",
+            "data: [DONE]\n"
+        );
+        let ev = collect(sse, false, false);
+        assert_eq!(
+            ev,
+            vec![
+                StreamEvent::Reasoning("step 1 ".into()),
+                StreamEvent::Reasoning("step 2".into()),
+                StreamEvent::Delta("final answer".into()),
+                StreamEvent::Done,
+            ]
+        );
+        let deltas: String = ev
+            .iter()
+            .filter_map(|e| if let StreamEvent::Delta(t) = e { Some(t.as_str()) } else { None })
+            .collect();
+        assert_eq!(deltas, "final answer");
+    }
+
+    #[test]
+    fn read_line_capped_retries_eintr() {
+        struct EintrReader {
+            step: usize,
+        }
+        impl std::io::Read for EintrReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.step += 1;
+                match self.step {
+                    1 | 3 => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "EINTR")),
+                    2 => {
+                        let s = b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n";
+                        buf[..s.len()].copy_from_slice(s);
+                        Ok(s.len())
+                    }
+                    4 => {
+                        let s = b"data: [DONE]\n";
+                        buf[..s.len()].copy_from_slice(s);
+                        Ok(s.len())
+                    }
+                    _ => Ok(0),
+                }
+            }
+        }
+        let ev = collect_reader(BufReader::new(EintrReader { step: 0 }), false);
+        assert_eq!(ev, vec![StreamEvent::Delta("ok".into()), StreamEvent::Done]);
     }
 }

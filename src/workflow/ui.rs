@@ -237,7 +237,7 @@ impl Wizard {
                 v.push(Field::Test);
             }
             Strategy::WriteReview => {
-                v.extend([Field::Agent(0), Field::Agent(1), Field::Rounds, Field::Test, Field::Worktree]);
+                v.extend([Field::Agent(0), Field::Agent(1), Field::Rounds, Field::Worktree]);
             }
             Strategy::FixTests => v.extend([Field::Agent(0), Field::Test, Field::Rounds, Field::Worktree]),
             Strategy::Single => v.extend([Field::Agent(0), Field::Worktree]),
@@ -548,7 +548,8 @@ pub enum QueueAct {
     None,
     Close,
     Add(String),
-    Replace(usize, String),
+    /// Replace the task with the given stable task ID.
+    Replace(u64, String),
     Remove(usize),
     MoveUp(usize),
     MoveDown(usize),
@@ -562,8 +563,8 @@ pub struct QueueEditor {
     /// "Claude Code \u{b7} aurora/main".
     pub title: String,
     pub sel: usize,
-    /// Composer open: `Some(None)` adds, `Some(Some(i))` edits task `i`.
-    pub editing: Option<Option<usize>>,
+    /// Composer open: `Some(None)` adds, `Some(Some(id))` edits the task with stable `id`.
+    pub editing: Option<Option<u64>>,
     pub composer: Composer,
     confirm_clear: bool,
     pub ime: Option<Rect>,
@@ -611,7 +612,7 @@ impl QueueEditor {
                             self.sel = q.len();
                             QueueAct::Add(text)
                         }
-                        Some(i) => QueueAct::Replace(i, text),
+                        Some(id) => QueueAct::Replace(id, text),
                     }
                 }
                 WKey::ShiftEnter => {
@@ -641,8 +642,12 @@ impl QueueEditor {
                 QueueAct::None
             }
             WKey::Enter | WKey::Char('e') if n > 0 => {
-                self.editing = Some(Some(self.sel));
-                self.composer.set_text(&q.tasks[self.sel.min(n - 1)]);
+                let i = self.sel.min(n - 1);
+                self.sel = i;
+                if let Some(id) = q.id_at(i) {
+                    self.editing = Some(Some(id));
+                    self.composer.set_text(&q.tasks[i]);
+                }
                 QueueAct::None
             }
             WKey::Char('x') | WKey::Delete | WKey::Backspace if n > 0 => {
@@ -1244,6 +1249,8 @@ mod tests {
     fn writer_reviewer_wizard_fields() {
         let w = wiz(Strategy::WriteReview);
         assert_eq!(w.kinds.len(), 2);
+        assert_eq!(w.fields(), vec![Field::Task, Field::Agent(0), Field::Agent(1), Field::Rounds, Field::Worktree]);
+        assert!(!w.fields().contains(&Field::Test), "Write & Review does not run a test command");
         assert_eq!(w.label_of(Field::Agent(0)), "Writer");
         assert_eq!(w.label_of(Field::Agent(1)), "Reviewer");
         let mut w = w;
@@ -1286,12 +1293,13 @@ mod tests {
         }
         assert_eq!(e.handle_key(WKey::Enter, &q), QueueAct::Add("fix\nit".into()));
         assert!(!e.composing());
-        // Edit the selected one.
+        // Edit the selected one (keyed by stable task ID).
         e.sel = 0;
+        let id0 = q.id_at(0).unwrap();
         e.handle_key(WKey::Char('e'), &q);
         assert_eq!(e.composer.text(), "one");
         e.handle_key(WKey::Char('!'), &q);
-        assert_eq!(e.handle_key(WKey::Enter, &q), QueueAct::Replace(0, "one!".into()));
+        assert_eq!(e.handle_key(WKey::Enter, &q), QueueAct::Replace(id0, "one!".into()));
         // Escape while composing cancels only the composer.
         e.handle_key(WKey::Char('a'), &q);
         assert_eq!(e.handle_key(WKey::Escape, &q), QueueAct::None);
@@ -1313,6 +1321,48 @@ mod tests {
         e.handle_key(WKey::Char('a'), &empty);
         e.handle_key(WKey::Char(' '), &empty);
         assert_eq!(e.handle_key(WKey::Enter, &empty), QueueAct::None);
+    }
+
+    #[test]
+    fn queue_editor_uses_stable_task_id_across_countdown_pop_and_clamps_sel() {
+        let mut q = TaskQueue::default();
+        q.push("task zero");
+        q.push("task one");
+        let id0 = q.id_at(0).unwrap();
+        let id1 = q.id_at(1).unwrap();
+
+        let mut e = QueueEditor::new(7, "Claude Code".into());
+        // Out-of-bounds sel is clamped before editing begins.
+        e.sel = 99;
+        e.handle_key(WKey::Char('e'), &q);
+        assert_eq!(e.sel, 1);
+        assert_eq!(e.composer.text(), "task one");
+
+        // Suppose countdown pops item 0 mid-edit!
+        assert_eq!(q.pop_front().as_deref(), Some("task zero"));
+        e.handle_key(WKey::Char('!'), &q);
+        let act = e.handle_key(WKey::Enter, &q);
+        assert_eq!(act, QueueAct::Replace(id1, "task one!".into()));
+        // Applying the Replace by ID updates "task one" even though it shifted to index 0.
+        if let QueueAct::Replace(id, text) = act {
+            assert!(q.set_by_id(id, &text));
+        }
+        assert_eq!(q.tasks, ["task one!"]);
+
+        // Editing item 0 and then having item 0 popped before save must NOT overwrite item 1.
+        let mut q2 = TaskQueue::default();
+        q2.push("alpha");
+        q2.push("beta");
+        let a_id = q2.id_at(0).unwrap();
+        let _ = id0;
+        let mut e2 = QueueEditor::new(7, "Claude Code".into());
+        e2.sel = 0;
+        e2.handle_key(WKey::Char('e'), &q2);
+        assert_eq!(q2.pop_front().as_deref(), Some("alpha"));
+        e2.handle_key(WKey::Char('!'), &q2);
+        assert_eq!(e2.handle_key(WKey::Enter, &q2), QueueAct::Replace(a_id, "alpha!".into()));
+        assert!(!q2.set_by_id(a_id, "alpha!"), "popped task must not overwrite beta");
+        assert_eq!(q2.tasks, ["beta"]);
     }
 
     #[test]

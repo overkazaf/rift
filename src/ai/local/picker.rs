@@ -27,7 +27,7 @@ pub struct ModelOption {
 }
 
 fn same_model(a: &LlmConfig, c: &ModelChoice) -> bool {
-    a.model == c.model && a.api_url.trim_end_matches('/') == c.api_url.trim_end_matches('/')
+    a.model == c.model && super::routing::same_url(&a.api_url, &c.api_url)
 }
 
 /// Pure: rows for `active`, the discovered `servers` and an optional cloud model.
@@ -95,7 +95,7 @@ pub fn select(app: &mut App, choice: &ModelChoice) {
         return;
     }
     // Cloud: only with an existing cloud opt-in; otherwise ask first.
-    let Some(mut cfg) = app.llm.cloud_candidate().filter(|c| c.model == choice.model && c.api_url == choice.api_url) else {
+    let Some(mut cfg) = app.llm.cloud_candidate().filter(|c| c.model == choice.model && super::routing::same_url(&c.api_url, &choice.api_url)) else {
         return;
     };
     if consent::cloud_ok(&app.config) {
@@ -153,5 +153,15 @@ mod tests {
         let mut off = cloud.clone();
         off.enabled = false;
         assert!(options(&off, &[], Some(&cloud)).iter().all(|x| !x.active));
+    }
+
+    #[test]
+    fn localhost_config_matches_127_0_0_1_without_duplicating_rows() {
+        let active = cfg("http://localhost:11434", "ollama", "llama3.2");
+        let o = options(&active, &[ollama()], None);
+        let labels: Vec<_> = o.iter().map(|x| x.label.as_str()).collect();
+        assert_eq!(labels, ["qwen2.5-coder:7b", "llama3.2"]);
+        assert_eq!(o.iter().filter(|x| x.active).count(), 1);
+        assert!(o[1].active);
     }
 }

@@ -77,7 +77,7 @@ fn streaming_openai_and_ollama() {
     let (ev, d, to) = run_stream(&m.cfg("sse_ok", false), Duration::from_secs(10));
     s.check("sse_ok_deltas_in_order", deltas(&ev) == "Use `ls 中` and\nmore done" && ev.last() == Some(&StreamEvent::Done) && !to, format!("{ev:?} in {d:?}"));
     let req = m.log("req_sse_ok.log");
-    s.check("sse_request_headers", req.contains("Bearer sk-test-123") && req.contains("text/event-stream"), req.trim().to_string());
+    s.check("sse_request_headers", req.contains("Bearer sk-test-123") && req.contains("text/event-stream"), req.trim());
     let body = m.log("lastbody_sse_ok.json");
     s.check("request_body_has_stream_true", body.contains("\"stream\":true") && body.contains("\"model\":\"mock\""), body.chars().take(200).collect::<String>());
 
@@ -97,13 +97,13 @@ fn streaming_openai_and_ollama() {
         s.check(&format!("http_error_{scn}"), matches!(ev.last(), Some(StreamEvent::Error(e)) if e.contains(want)), format!("{ev:?}"));
     }
     let (ev, _, _) = run_stream(&m.cfg("sse_cut", false), Duration::from_secs(10));
-    s.check("connection_reset_mid_stream_is_error", ev.last().map_or(false, |e| matches!(e, StreamEvent::Error(_))), format!("{ev:?} (truncated stream should not look like success)"));
+    s.check("connection_reset_mid_stream_is_error", ev.last().is_some_and(|e| matches!(e, StreamEvent::Error(_))), format!("{ev:?} (truncated stream should not look like success)"));
 
     // Ollama NDJSON
     let (ev, _, _) = run_stream(&m.cfg("nd_ok", true), Duration::from_secs(10));
     s.check("ndjson_ok", deltas(&ev) == "Hello 世界" && ev.last() == Some(&StreamEvent::Done), format!("{ev:?}"));
     let req = m.log("req_nd_ok.log");
-    s.check("ollama_no_bearer_sent", req.contains("\"auth\": null"), req.trim().to_string());
+    s.check("ollama_no_bearer_sent", req.contains("\"auth\": null"), req.trim());
     let (ev, _, _) = run_stream(&m.cfg("nd_error", true), Duration::from_secs(10));
     s.check("ndjson_error_line", ev.last() == Some(&StreamEvent::Error("model runner crashed".into())) && deltas(&ev) == "partial", format!("{ev:?}"));
     let (ev, _, _) = run_stream(&m.cfg("nd_trunc", true), Duration::from_secs(10));
@@ -189,7 +189,7 @@ fn non_streaming_backend_json_handling() {
     let mut s = Soft::new("ai");
     let cfg = m.cfg("echo", false);
     let r = crate::ai::backend::complete_simple(&cfg, "plain prompt with \"quotes\" and \\ backslash and\nnewline");
-    s.check("complete_simple_plain_ok", r.as_deref().map_or(false, |t| t.starts_with("echo:")), format!("{r:?}"));
+    s.check("complete_simple_plain_ok", r.as_deref().is_ok_and(|t| t.starts_with("echo:")), format!("{r:?}"));
     // terminal output routinely contains ESC / BEL / other C0 controls (colors, progress bars)
     let r = crate::ai::backend::complete_simple(&cfg, "error output: \x1b[31mfailed\x1b[0m \x07 \x08 \x0c");
     s.check("complete_simple_with_ansi_control_chars_ok", r.is_ok(), format!("{r:?}; server saw: {}", m.log("badjson_echo.log").trim()));
@@ -234,7 +234,7 @@ fn prompt_builders_and_context() {
     let m4 = ContextModel { selection: None, selected_block: None, hovered_block: None, last_block: None, screen: "scr".into() };
     s.check("cmdk_screen_fallback", matches!(resolve(&m4), Resolved::Screen(_)), "");
     let r = resolve(&m).to_request("");
-    s.check("cmdk_request_includes_selected_text", r.map_or(false, |r| r.prompt().contains("sel text")), "");
+    s.check("cmdk_request_includes_selected_text", r.is_some_and(|r| r.prompt().contains("sel text")), "");
     // fix / nl prompt builders
     let fp = crate::ai::inline::fix::fix_prompt("cargo build", 101, &"e\n".repeat(500), "/w", "macOS", "zsh");
     s.check("fix_prompt_has_context", fp.contains("Failed command: cargo build") && fp.contains("Exit code: 101") && fp.contains("Working directory: /w") && fp.contains("OS: macOS"), "");
@@ -265,16 +265,20 @@ fn env_key_enables_ai_h10() {
     c.resolve_api_key();
     s.info("env_key_with_default_config", format!("enabled={} provider={} api_url={} llm_ready={}", c.enabled, c.provider, c.api_url, crate::ai::inline::llm_ready(&c)));
     s.check("env_key_alone_does_not_enable_ai_without_config", !c.enabled, "OPENAI_API_KEY in the environment flips enabled=true even though the user never configured [llm] (config/mod.rs resolve_api_key); target stays localhost:11434 (Ollama) because provider/url default, so no cloud traffic in this exact case");
-    let mut c = LlmConfig::default();
-    c.provider = "openai".into();
-    c.api_url = "https://api.deepseek.com".into();
+    let mut c = LlmConfig {
+        provider: "openai".into(),
+        api_url: "https://api.deepseek.com".into(),
+        ..LlmConfig::default()
+    };
     c.resolve_api_key();
     s.info("env_key_with_cloud_url_in_config", format!("enabled={} key_present={} llm_ready={} -> auto_fix (default ON) will send last lines of every failed command's output to {}", c.enabled, c.api_key.is_some(), crate::ai::inline::llm_ready(&c), c.api_url));
     // Harness fix: this check was hard-coded `false`. It now asserts the property it describes: with a cloud
     // URL + env key and no consent, auto_fix is off by default and the consent policy denies AI.
     let dflt = crate::config::Config::default();
-    let mut with_llm = crate::config::Config::default();
-    with_llm.llm = c.clone();
+    let with_llm = crate::config::Config {
+        llm: c.clone(),
+        ..crate::config::Config::default()
+    };
     s.check("cloud_ai_requires_explicit_opt_in_beyond_url_and_env_key", !dflt.ai_auto_fix && !crate::ai::consent::allowed_config(&dflt, &dflt.llm) && !c.enabled && !crate::ai::consent::allowed_config(&with_llm, &c), format!("auto_fix_default={} enabled={} allowed={}", dflt.ai_auto_fix, c.enabled, crate::ai::consent::allowed_config(&with_llm, &c)));
     for (k, v) in saved {
         match v { Some(v) => std::env::set_var(k, v), None => std::env::remove_var(k) }

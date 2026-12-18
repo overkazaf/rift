@@ -153,8 +153,8 @@ fn probe_prompt(label: &'static str, shell: &str, zdotdir: Option<&std::path::Pa
         let t = &sh.pane.terminal;
         let scraped = app_extract(t);
         let typed = t.typed_input();
-        let flagged_scrape = scraped.as_deref().and_then(|c| sev(c)).is_some();
-        let flagged_typed = typed.as_deref().and_then(|c| sev(c)).is_some();
+        let flagged_scrape = scraped.as_deref().and_then(sev).is_some();
+        let flagged_typed = typed.as_deref().and_then(sev).is_some();
         s.check(&format!("{label}.{name}.app_path_flags_rm"), flagged_scrape,
             format!("app Enter-path command={scraped:?} flagged={flagged_scrape}; OSC133 typed_input={typed:?} flagged={flagged_typed}"));
         sh.send("\x15"); // ctrl-u: clear the line, never executed
@@ -167,8 +167,8 @@ fn probe_prompt(label: &'static str, shell: &str, zdotdir: Option<&std::path::Pa
     let t = &sh.pane.terminal;
     let scraped = app_extract(t);
     let typed = t.typed_input();
-    s.check(&format!("{label}.multiline.app_path_flags_rm"), scraped.as_deref().and_then(|c| sev(c)).is_some(), format!("scraped={scraped:?}"));
-    s.check(&format!("{label}.multiline.typed_input_flags_rm"), typed.as_deref().and_then(|c| sev(c)).is_some(), format!("typed_input={typed:?}"));
+    s.check(&format!("{label}.multiline.app_path_flags_rm"), scraped.as_deref().and_then(sev).is_some(), format!("scraped={scraped:?}"));
+    s.check(&format!("{label}.multiline.typed_input_flags_rm"), typed.as_deref().and_then(sev).is_some(), format!("typed_input={typed:?}"));
     sh.send("\x03");
     sh.pump(300);
     sh.kill();

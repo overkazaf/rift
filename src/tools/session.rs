@@ -94,7 +94,7 @@ pub fn save_windows(windows: Vec<WindowSession>, focused: usize) -> Result<(), S
 
 fn write_session_file(file: &SessionFile) -> Result<(), String> {
     let path = session_path();
-    write_atomic(&path, file.to_json().as_bytes())
+    write_atomic_mode(&path, file.to_json().as_bytes(), 0o600)
         .map_err(|e| format!("write {}: {e}", path.display()))?;
     let tabs: usize = file.windows.iter().map(|w| w.state.tabs.len()).sum();
     log::info!("Session saved: {} window(s), {tabs} tab(s) -> {}", file.windows.len(), path.display());
@@ -104,10 +104,16 @@ fn write_session_file(file: &SessionFile) -> Result<(), String> {
 /// Capture one window manager (`queues[tab]` = task queues by in-order pane index).
 pub fn snapshot(wm: &WindowManager, queues: &[Vec<(usize, TaskQueue)>]) -> SessionState {
     let tabs: Vec<TabState> = wm.tabs.iter().enumerate().map(|(ti, tab)| {
-        let terminal = &tab.active_pane().terminal;
+        let active = tab.active_pane();
+        let terminal = &active.terminal;
+        // A remote SSH shell's cwd means nothing locally; never persist it.
+        let working_dir = match active.pty {
+            PtyKind::Ssh(_) => "~".to_string(),
+            _ => detect_working_dir(terminal),
+        };
         TabState {
             title: tab.title.clone(),
-            working_dir: detect_working_dir(terminal),
+            working_dir,
             scrollback: extract_scrollback(terminal, MAX_SCROLLBACK_LINES),
             layout: (tab.pane_count() > 1).then(|| {
                 tab.root.map_leaves(&mut |pane| match pane.pty {
@@ -188,11 +194,14 @@ pub fn restore_window(wm: &mut WindowManager, window: &WindowSession) -> Vec<(us
         (terminal.cols, terminal.rows)
     };
 
-    restore_tab(wm, 0, &state.tabs[0]);
+    restore_tab(wm, 0, &state.tabs[0], false);
     for tab_state in state.tabs.iter().skip(1) {
-        wm.new_tab(cols, rows);
+        // Spawn new tabs directly in their validated, tilde-expanded CWD
+        // (avoids unsafe PTY `cd` injection for tabs 1..N).
+        let init_cwd = initial_tab_cwd(tab_state);
+        wm.new_tab_in(cols, rows, init_cwd.as_deref(), None);
         let idx = wm.tabs.len() - 1;
-        restore_tab(wm, idx, tab_state);
+        restore_tab(wm, idx, tab_state, init_cwd.is_some());
     }
 
     let last = wm.tabs.len() - 1;
@@ -210,20 +219,72 @@ pub fn queues_to_panes(wm: &WindowManager, tab_idx: usize, state: &TabState) -> 
     state.queues.iter().filter_map(|(leaf, q)| panes.get(*leaf).map(|p| (p.id, q.clone()))).collect()
 }
 
+/// Resolve a saved tab's initial leaf-0 working directory (sanitized, tilde-
+/// expanded, and verified to be an existing local directory). Useful both when
+/// spawning tabs with CWD directly and for Phase-3 initial-window creation.
+pub fn initial_tab_cwd(state: &TabState) -> Option<String> {
+    if let Some(layout) = state.layout.as_ref().filter(|l| count_leaves(l) > 1) {
+        return first_leaf(layout).and_then(sanitize_existing_cwd);
+    }
+    sanitize_existing_cwd(&state.working_dir)
+}
+
+/// Resolve the validated initial CWD for window 0's first tab, so callers
+/// creating a [`WindowManager`] can spawn the first pane directly in its CWD
+/// without needing a fallback PTY `cd`.
+pub fn initial_window_cwd(window: &WindowSession) -> Option<String> {
+    window.state.tabs.first().and_then(initial_tab_cwd)
+}
+
+/// Reject control characters (e.g. `\x03` / `\n` from untrusted OSC 7), expand
+/// leading `~`, and verify the path exists as a local directory.
+pub fn sanitize_existing_cwd(raw: &str) -> Option<String> {
+    let clean = sanitize_cwd_string(raw)?;
+    if clean == "~" {
+        return None;
+    }
+    let expanded = expand_tilde(&clean);
+    if expanded.chars().any(char::is_control) {
+        return None;
+    }
+    Path::new(&expanded).is_dir().then_some(expanded)
+}
+
+/// Validate that a raw CWD string contains no ASCII/Unicode control chars.
+fn sanitize_cwd_string(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.chars().any(char::is_control) {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
+/// Build a safe POSIX `cd` command for an already-spawned shell, returning
+/// `None` if `raw` contains control chars or does not point to an existing dir.
+fn safe_cd_command(raw: &str) -> Option<String> {
+    let dir = sanitize_existing_cwd(raw)?;
+    Some(format!("cd {} 2>/dev/null\n", shell_quote(&dir)))
+}
+
 /// Rebuild one tab: the split layout first (spawning extra panes in their
 /// saved directories), then title / scrollback / cwd on the focused pane.
-fn restore_tab(wm: &mut WindowManager, idx: usize, state: &TabState) {
+fn restore_tab(wm: &mut WindowManager, idx: usize, state: &TabState, leaf0_spawned_in_cwd: bool) {
     let Some(layout) = state.layout.as_ref().filter(|l| count_leaves(l) > 1) else {
-        apply_tab_state(&mut wm.tabs[idx], state, true);
+        apply_tab_state(&mut wm.tabs[idx], state, !leaf0_spawned_in_cwd);
         return;
     };
-    let expanded = layout.map_leaves(&mut |cwd: &Option<String>| cwd.as_deref().map(expand_tilde));
+    let expanded = layout.map_leaves(&mut |cwd: &Option<String>| {
+        cwd.as_deref().and_then(sanitize_existing_cwd)
+    });
     wm.restore_layout(idx, &expanded, state.active_pane);
     // The pre-existing pane became leaf 0; spawned panes already start in
-    // their cwd, so only leaf 0 needs a `cd`.
-    if let Some(dir) = first_leaf(&expanded) {
-        if let Some(pane) = wm.tabs[idx].pane_mut(0) {
-            pane.write(format!("cd {} 2>/dev/null\n", shell_quote(dir)).as_bytes());
+    // their cwd, so leaf 0 only needs a validated `cd` if it wasn't spawned there.
+    if !leaf0_spawned_in_cwd {
+        if let Some(dir) = first_leaf(&expanded) {
+            if let Some(cmd) = safe_cd_command(dir) {
+                if let Some(pane) = wm.tabs[idx].pane_mut(0) {
+                    pane.write(cmd.as_bytes());
+                }
+            }
         }
     }
     apply_tab_state(&mut wm.tabs[idx], state, false);
@@ -266,10 +327,12 @@ fn apply_tab_state(tab: &mut Tab, state: &TabState, change_dir: bool) {
         pane.terminal.scrollback.push_back(text_to_row(line, cols));
     }
 
-    // Best-effort: return the shell to its previous working directory.
-    if change_dir && !state.working_dir.is_empty() && state.working_dir != "~" {
-        let cmd = format!("cd {} 2>/dev/null\n", shell_quote(&state.working_dir));
-        pane.write(cmd.as_bytes());
+    // Best-effort: return the shell to its previous working directory (with
+    // tilde expansion, control-char rejection, and existence check).
+    if change_dir {
+        if let Some(cmd) = safe_cd_command(&state.working_dir) {
+            pane.write(cmd.as_bytes());
+        }
     }
 }
 
@@ -284,9 +347,10 @@ fn apply_tab_state(tab: &mut Tab, state: &TabState, change_dir: bool) {
 // particular shell or pane internals.
 
 fn detect_working_dir(terminal: &Terminal) -> String {
-    // Exact path reported by the shell (OSC 7) beats scraping the prompt.
-    if let Some(cwd) = terminal.cwd.as_ref().filter(|c| !c.is_empty()) {
-        return cwd.clone();
+    // Exact path reported by the shell (OSC 7) beats scraping the prompt,
+    // provided it contains no control characters from untrusted escape output.
+    if let Some(cwd) = terminal.cwd.as_deref().and_then(sanitize_cwd_string) {
+        return cwd;
     }
     for row in terminal.grid.iter().rev() {
         let line = row_to_string(row);
@@ -360,10 +424,10 @@ fn row_to_string(row: &[Cell]) -> String {
 fn extract_scrollback(terminal: &Terminal, max_lines: usize) -> Vec<String> {
     let mut lines = Vec::with_capacity(max_lines.min(terminal.scrollback.len() + terminal.grid.len()));
     for row in &terminal.scrollback {
-        lines.push(row_to_string(row));
+        lines.push(crate::tools::secret_mask::redact(&row_to_string(row)).0);
     }
     for row in &terminal.grid {
-        lines.push(row_to_string(row));
+        lines.push(crate::tools::secret_mask::redact(&row_to_string(row)).0);
     }
     if lines.len() > max_lines {
         let skip = lines.len() - max_lines;
@@ -404,7 +468,6 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// Like [`write_atomic`], setting Unix file permissions (`mode`, e.g. `0o600`)
 /// before renaming into place.
-#[allow(dead_code)]
 pub(crate) fn write_atomic_mode(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
     write_atomic_inner(path, bytes, Some(mode))
 }
@@ -1217,5 +1280,41 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_cwd_rejects_control_chars_and_nonexistent_dirs_and_expands_tilde() {
+        // OSC 7 command injection payload with Ctrl-C (\x03) and newline (\n)
+        assert!(sanitize_existing_cwd("/tmp/\x03id\n").is_none());
+        assert!(safe_cd_command("/tmp/\x03id\n").is_none());
+        assert!(safe_cd_command("/tmp/\r\nid").is_none());
+        // Non-existent path must be rejected (no PTY cd injection)
+        assert!(sanitize_existing_cwd("/definitely/does/not/exist/rift-99999").is_none());
+        assert!(safe_cd_command("/definitely/does/not/exist/rift-99999").is_none());
+        // Existing directory succeeds and produces safely quoted cd command
+        let tmp = std::env::temp_dir();
+        let tmp_str = tmp.display().to_string();
+        let cmd = safe_cd_command(&tmp_str).expect("existing temp dir must pass");
+        assert!(cmd.starts_with("cd '") && cmd.ends_with(" 2>/dev/null\n"));
+
+        // detect_working_dir ignores poisoned OSC 7 control chars
+        let mut t = Terminal::new(80, 24);
+        t.cwd = Some("/tmp/\x03evil\n".into());
+        assert_eq!(detect_working_dir(&t), "~");
+    }
+
+    #[test]
+    fn extract_scrollback_redacts_secrets_before_saving() {
+        let mut t = Terminal::new(80, 4);
+        let mut p = vte::Parser::new();
+        let mut h = crate::terminal::AnsiHandler::new(&mut t);
+        for b in b"Authorization: Bearer sk-1234567890abcdefghijklmnop\r\n" {
+            p.advance(&mut h, *b);
+        }
+        let lines = extract_scrollback(&t, 100);
+        assert!(
+            !lines.iter().any(|l| l.contains("sk-1234567890")),
+            "scrollback must redact secrets before saving: {lines:?}"
+        );
     }
 }

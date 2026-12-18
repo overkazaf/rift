@@ -28,7 +28,7 @@ fn random_text(mb: usize, seed: u64) -> Vec<u8> {
         let n = (r.next() % 100) as usize + 10;
         for _ in 0..n {
             let x = r.next();
-            v.push(if x % 9 == 0 { b' ' } else { b'!' + (x >> 8) as u8 % 90 });
+            v.push(if x.is_multiple_of(9) { b' ' } else { b'!' + (x >> 8) as u8 % 90 });
         }
         v.extend_from_slice(b"\r\n");
     }
@@ -42,7 +42,7 @@ fn ansi_heavy(mb: usize, seed: u64) -> Vec<u8> {
         for _ in 0..12 {
             let x = r.next();
             v.extend_from_slice(format!("\x1b[38;2;{};{};{}m\x1b[48;5;{}m", x & 255, (x >> 8) & 255, (x >> 16) & 255, (x >> 24) & 255).as_bytes());
-            if x % 5 == 0 { v.extend_from_slice(b"\x1b[1m"); }
+            if x.is_multiple_of(5) { v.extend_from_slice(b"\x1b[1m"); }
             for k in 0..8 { v.push(b'a' + ((x >> (k * 3)) as u8 % 26)); }
         }
         v.extend_from_slice(b"\x1b[0m\r\n");
@@ -118,7 +118,7 @@ fn throughput_quick() {
     let only = std::env::var("QUICK_CASE").ok();
     let reps: usize = std::env::var("QUICK_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
     for (name, cols, rows, data) in cases {
-        if only.as_deref().map_or(false, |o| o != name) {
+        if only.as_deref().is_some_and(|o| o != name) {
             continue;
         }
         let mb = data.len() as f64 / (1 << 20) as f64;

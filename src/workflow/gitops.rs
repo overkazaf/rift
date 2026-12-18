@@ -13,6 +13,8 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -96,6 +98,7 @@ pub fn tree_diff_text(repo: &Path, a: &str, b: &str) -> Result<String, String> {
 
 /// Run the test command in `dir` through the user's login shell. Output is
 /// merged and the tail kept; the process is killed after `timeout`.
+#[allow(dead_code)]
 pub fn run_tests(dir: &Path, cmd: &str, timeout: Duration) -> TestStatus {
     match run_shell(dir, cmd, timeout) {
         Ok((true, _)) => TestStatus::Passed,
@@ -104,14 +107,80 @@ pub fn run_tests(dir: &Path, cmd: &str, timeout: Duration) -> TestStatus {
     }
 }
 
+/// Like [`run_tests`], but aborts and kills the process group when `cancel` becomes true.
+pub fn run_tests_cancellable(dir: &Path, cmd: &str, timeout: Duration, cancel: &AtomicBool) -> TestStatus {
+    match run_shell_cancellable(dir, cmd, timeout, Some(cancel)) {
+        Ok((true, _)) => TestStatus::Passed,
+        Ok((false, out)) => TestStatus::Failed(super::fixtests::tail_lines(&out, super::fixtests::MAX_OUTPUT_LINES)),
+        Err(e) => TestStatus::Failed(e),
+    }
+}
+
+/// Build `(program, args)` for running `cmd` in a login shell.
+///
+/// POSIX shells (`sh`, `bash`, `zsh`, `dash`, `ksh`, `mksh`, `ash`) and `fish`
+/// run `-l -c <cmd>` directly (never wrapping in POSIX-only `({cmd}) 2>&1`
+/// which breaks `fish` and trailing comments); other shells fall back to
+/// `/bin/sh -l -c <cmd>`. Stdout and stderr are piped and merged in Rust so
+/// shell syntax errors and stderr output are never dropped.
+pub(crate) fn shell_invocation(shell: &str, cmd: &str) -> (String, Vec<String>) {
+    let name = Path::new(shell).file_name().and_then(|n| n.to_str()).unwrap_or("");
+    match name {
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "mksh" | "ash" | "fish" => {
+            (shell.to_string(), vec!["-l".into(), "-c".into(), cmd.to_string()])
+        }
+        _ => ("/bin/sh".into(), vec!["-l".into(), "-c".into(), cmd.to_string()]),
+    }
+}
+
+fn spawn_output_drain<R: Read + Send + 'static>(mut r: R, shared: Arc<Mutex<Vec<u8>>>) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 16 * 1024];
+        while let Ok(n) = r.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            if let Ok(mut keep) = shared.lock() {
+                keep.extend_from_slice(&buf[..n]);
+                if keep.len() > 512 * 1024 {
+                    let cut = keep.len() - 256 * 1024;
+                    keep.drain(..cut);
+                }
+            }
+        }
+    })
+}
+
+fn join_bounded(handle: std::thread::JoinHandle<()>, limit: Duration) {
+    let deadline = Instant::now() + limit;
+    loop {
+        if handle.is_finished() {
+            let _ = handle.join();
+            return;
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// `(success, combined output)`.
+#[allow(dead_code)]
 pub fn run_shell(dir: &Path, cmd: &str, timeout: Duration) -> Result<(bool, String), String> {
+    run_shell_cancellable(dir, cmd, timeout, None)
+}
+
+/// `(success, combined stdout+stderr)` with optional cooperative cancellation.
+pub fn run_shell_cancellable(dir: &Path, cmd: &str, timeout: Duration, cancel: Option<&AtomicBool>) -> Result<(bool, String), String> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err("cancelled".into());
+    }
     let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty() && Path::new(s).exists()).unwrap_or_else(|| "/bin/sh".into());
-    let mut command = Command::new(&shell);
+    let (prog, args) = shell_invocation(&shell, cmd);
+    let mut command = Command::new(&prog);
     command
-        .arg("-l")
-        .arg("-c")
-        .arg(format!("({cmd}) 2>&1"))
+        .args(&args)
         .current_dir(dir)
         .env("CI", "1")
         .env("NO_COLOR", "1")
@@ -119,42 +188,40 @@ pub fn run_shell(dir: &Path, cmd: &str, timeout: Duration) -> Result<(bool, Stri
         .env("TERM", "dumb")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    // Own process group, so a timeout tears down the whole tree (see
-    // platform::spawn::kill_group).
+        .stderr(Stdio::piped());
+    // Own process group, so a timeout or cancellation tears down the whole tree
+    // (see platform::spawn::kill_group).
     #[cfg(unix)]
     command.process_group(0);
     let mut child = command.spawn().map_err(|e| format!("cannot run `{cmd}`: {e}"))?;
-    let mut stdout = child.stdout.take().ok_or("no stdout")?;
-    let reader = std::thread::spawn(move || {
-        // Keep the last 256 KB: failures are at the end.
-        let mut keep: Vec<u8> = Vec::new();
-        let mut buf = [0u8; 16 * 1024];
-        while let Ok(n) = stdout.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            keep.extend_from_slice(&buf[..n]);
-            if keep.len() > 512 * 1024 {
-                let cut = keep.len() - 256 * 1024;
-                keep.drain(..cut);
-            }
-        }
-        keep
-    });
+    let stdout = child.stdout.take().ok_or("no stdout")?;
+    let stderr = child.stderr.take().ok_or("no stderr")?;
+    let shared_out = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let out_reader = spawn_output_drain(stdout, shared_out.clone());
+    let err_reader = spawn_output_drain(stderr, shared_out.clone());
     let start = Instant::now();
     let status = loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            crate::platform::spawn::kill_group(&mut child, Duration::from_secs(2));
+            join_bounded(out_reader, Duration::from_secs(2));
+            join_bounded(err_reader, Duration::from_secs(2));
+            return Err("cancelled".into());
+        }
         match child.try_wait() {
             Ok(Some(s)) => break s,
             Ok(None) if start.elapsed() > timeout => {
                 crate::platform::spawn::kill_group(&mut child, Duration::from_secs(2));
+                join_bounded(out_reader, Duration::from_secs(2));
+                join_bounded(err_reader, Duration::from_secs(2));
                 return Err(format!("`{cmd}` timed out after {} minutes", timeout.as_secs() / 60));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
             Err(e) => return Err(format!("wait failed: {e}")),
         }
     };
-    let out = reader.join().unwrap_or_default();
+    let _ = out_reader.join();
+    let _ = err_reader.join();
+    let out = shared_out.lock().map(|g| g.clone()).unwrap_or_default();
     Ok((status.success(), String::from_utf8_lossy(&out).into_owned()))
 }
 
@@ -362,6 +429,28 @@ pub fn execute_discard(repo: &Path, items: &[DiscardItem]) -> Vec<(String, Resul
             (it.label.clone(), res)
         })
         .collect()
+}
+
+/// Roll back freshly created workflow worktrees/branches (e.g. when `open_grid`
+/// returns fewer panes than requested). Only removes sibling directories and
+/// `agent/` branches that are not checked out in the main repository.
+pub fn rollback_worktrees(plans: &[crate::agents::launch::WorktreePlan]) {
+    for p in plans.iter().rev() {
+        if p.path == p.repo_root || p.repo_root.starts_with(&p.path) {
+            continue;
+        }
+        let current = git_quick(&p.repo_root, &["rev-parse", "--abbrev-ref", "HEAD"]).ok();
+        if current.as_deref() == Some(p.branch.as_str()) {
+            continue;
+        }
+        let _ = git(&p.repo_root, &["worktree", "remove", "--force", &p.path.to_string_lossy()]);
+        if !p.path.exists() {
+            let _ = git(&p.repo_root, &["worktree", "prune"]);
+        }
+        if p.branch.starts_with("agent/") {
+            let _ = git(&p.repo_root, &["branch", "-D", &p.branch]);
+        }
+    }
 }
 
 // ───────────────────────────── tests ─────────────────────────────
@@ -600,10 +689,67 @@ mod tests {
             TestStatus::Failed(out) => assert!(out.contains("boom") && out.contains("FAILED x"), "{out}"),
             other => panic!("{other:?}"),
         }
+        // Stderr and shell syntax errors must be captured (never empty Failed("")).
+        match run_tests(&dir, "echo stderr_marker >&2; exit 2", Duration::from_secs(20)) {
+            TestStatus::Failed(out) => assert!(out.contains("stderr_marker"), "{out}"),
+            other => panic!("{other:?}"),
+        }
+        match run_tests(&dir, "echo 'unterminated", Duration::from_secs(20)) {
+            TestStatus::Failed(out) => assert!(!out.trim().is_empty(), "syntax error stderr must not be swallowed"),
+            other => panic!("{other:?}"),
+        }
         match run_tests(&dir, "sleep 5", Duration::from_millis(300)) {
             TestStatus::Failed(out) => assert!(out.contains("timed out"), "{out}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn shell_invocation_supports_fish_and_non_posix_shells() {
+        let (prog, args) = shell_invocation("/opt/homebrew/bin/fish", "cargo test");
+        assert_eq!(prog, "/opt/homebrew/bin/fish");
+        assert_eq!(args, vec!["-l", "-c", "cargo test"]);
+        assert!(!args[2].contains("({") && !args[2].contains("2>&1"), "must not wrap fish in POSIX subshell syntax");
+
+        let (prog, args) = shell_invocation("/bin/zsh", "echo hi # comment");
+        assert_eq!(prog, "/bin/zsh");
+        assert_eq!(args, vec!["-l", "-c", "echo hi # comment"]);
+
+        let (prog, args) = shell_invocation("/bin/tcsh", "cargo test");
+        assert_eq!(prog, "/bin/sh");
+        assert_eq!(args, vec!["-l", "-c", "cargo test"]);
+    }
+
+    #[test]
+    fn run_shell_cancel_kills_process_group_promptly() {
+        let dir = std::env::temp_dir();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c2 = cancel.clone();
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            c2.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let err = run_shell_cancellable(&dir, "sleep 30", Duration::from_secs(30), Some(&cancel)).unwrap_err();
+        trigger.join().unwrap();
+        assert!(err.contains("cancelled"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5), "cancel must kill promptly: {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn rollback_worktrees_removes_orphan_worktree_and_agent_branch() {
+        if !git_ok() {
+            return;
+        }
+        let f = fixture(2);
+        assert!(f.wts[1].path.exists());
+        rollback_worktrees(&f.wts[1..]);
+        assert!(!f.wts[1].path.exists());
+        assert!(f.wts[0].path.exists());
+        let branches = f.main.git(&["branch", "--list"]);
+        assert!(branches.contains(&f.wts[0].branch));
+        assert!(!branches.contains(&f.wts[1].branch));
+        f.cleanup();
     }
 
     #[test]

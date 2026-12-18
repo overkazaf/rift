@@ -507,9 +507,15 @@ impl Control {
             Mode::ConfirmSend { targets } => {
                 let ok = matches!(key, DockKey::Enter | DockKey::Char('y') | DockKey::Char('Y'));
                 if ok {
-                    let text = self.composer.text();
+                    // Re-filter targets right before sending: an agent may have opened an
+                    // approval prompt while the confirmation banner was visible.
+                    let (still_ok, _) = broadcast_targets(&targets, env);
+                    if still_ok.is_empty() {
+                        return Action::Notice("No agent can take that message right now".into());
+                    }
+                    let text = self.composer.text().trim_end().to_string();
                     self.composer.clear();
-                    Action::Send { uids: targets, text }
+                    Action::Send { uids: still_ok, text }
                 } else {
                     self.mode = Mode::Compose { broadcast: true };
                     Action::None
@@ -838,8 +844,13 @@ impl Control {
         }
     }
 
-    /// Answer `option` by mouse (same safety rules as the digit keys).
+    /// Answer `option` by mouse (same safety rules as the digit keys; a second
+    /// click on the relabeled `"Confirm"` button completes `Mode::ConfirmRisk`).
     pub fn click_answer(&mut self, uid: usize, option: usize, env: &dyn Env) -> Action {
+        if self.mode == (Mode::ConfirmRisk { uid, option }) {
+            self.mode = Mode::Browse;
+            return Action::Answer { uid, option };
+        }
         self.answer(uid, option, env)
     }
 
@@ -1295,5 +1306,26 @@ mod tests {
         c.set_text("x\ny");
         assert_eq!(c.text(), "x\ny");
         assert_eq!(c.line_col(), (1, 1));
+    }
+
+    #[test]
+    fn mouse_second_click_confirms_critical_and_confirm_send_refilters_targets() {
+        // 1. Clicking a critical Approve button enters ConfirmRisk; clicking it again sends Answer.
+        let w = World::new(&[1]).with_prompt(1, Risk::Critical(vec!["rm -rf /".into()]));
+        let mut c = Control::default();
+        assert_eq!(c.click_answer(1, 0, &w), Action::None);
+        assert_eq!(c.mode, Mode::ConfirmRisk { uid: 1, option: 0 });
+        assert_eq!(c.click_answer(1, 0, &w), Action::Answer { uid: 1, option: 0 });
+        assert!(c.is_browsing());
+
+        // 2. Mode::ConfirmSend re-filters targets so a newly-prompted agent is excluded.
+        let mut w = World::new(&[1, 2]);
+        let (mut c, mut sel) = (Control::default(), Some(1));
+        c.marked = vec![1, 2];
+        press(&mut c, &mut sel, &w, &[DockKey::Char('b'), DockKey::Char('y'), DockKey::Enter]);
+        assert_eq!(c.mode, Mode::ConfirmSend { targets: vec![1, 2] });
+        // Agent 2 opens an approval prompt before confirmation!
+        w = w.with_prompt(2, Risk::Safe);
+        assert_eq!(press(&mut c, &mut sel, &w, &[DockKey::Enter]), Action::Send { uids: vec![1], text: "y".into() });
     }
 }

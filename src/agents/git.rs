@@ -2,7 +2,22 @@
 //! current branch. Reads `.git/HEAD` directly (no process spawn), so it is safe
 //! to call from the UI thread.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+/// Lexically normalize `.` and `..` components without requiring the path to exist.
+fn normalize_path(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RepoInfo {
@@ -26,7 +41,8 @@ pub fn repo_info(dir: &Path) -> Option<RepoInfo> {
                 // Linked worktree / submodule: `.git` is a file "gitdir: <path>".
                 let text = std::fs::read_to_string(&dot_git).ok()?;
                 let target = text.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim();
-                let gd = if Path::new(target).is_absolute() { PathBuf::from(target) } else { d.join(target) };
+                let raw_gd = if Path::new(target).is_absolute() { PathBuf::from(target) } else { d.join(target) };
+                let gd = std::fs::canonicalize(&raw_gd).unwrap_or_else(|_| normalize_path(&raw_gd));
                 // <main>/.git/worktrees/<name>  ->  <main>
                 let main = gd
                     .ancestors()
@@ -53,7 +69,7 @@ fn read_head(git_dir: &Path) -> Option<String> {
             let r = r.trim();
             Some(r.strip_prefix("refs/heads/").unwrap_or(r).to_string())
         }
-        None if head.len() >= 7 => Some(head[..7].to_string()),
+        None if head.chars().count() >= 7 => Some(head.chars().take(7).collect()),
         None => None,
     }
 }
@@ -102,5 +118,22 @@ mod tests {
         assert_eq!(i.root, wt);
         assert_eq!(i.name, "rift");
         assert_eq!(i.branch.as_deref(), Some("agent/claude-1"));
+    }
+
+    #[test]
+    fn non_ascii_head_does_not_panic_and_relative_gitdir_resolves_name() {
+        let base = tmp("rel-utf8");
+        let main = base.join("aurora");
+        let wt = base.join("aurora-claude-1");
+        std::fs::create_dir_all(main.join(".git/worktrees/aurora-claude-1")).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        // Relative gitdir with `..` must still resolve main repo name `aurora`.
+        std::fs::write(wt.join(".git"), "gitdir: ../aurora/.git/worktrees/aurora-claude-1\n").unwrap();
+        // Multi-byte UTF-8 in HEAD (where byte 7 is inside a 3-byte char) must not panic.
+        std::fs::write(main.join(".git/worktrees/aurora-claude-1/HEAD"), "日本語テスト文字長い\n").unwrap();
+        let i = repo_info(&wt).unwrap();
+        assert_eq!(i.name, "aurora");
+        assert_eq!(i.branch.as_deref(), Some("日本語テスト文"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

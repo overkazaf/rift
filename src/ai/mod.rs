@@ -37,16 +37,67 @@ impl Default for LlmConfig {
 
 impl LlmConfig {
     /// Chat-completions endpoint for this config. OpenAI-compatible hosts take
-    /// `/v1/chat/completions`; Ollama `/api/chat`; Zhipu GLM serves the
+    /// `/v1/chat/completions` (normalizing bases that already end with `/v1` or
+    /// `/chat/completions`); Ollama takes `/api/chat`; Zhipu GLM serves the
     /// OpenAI schema under `/v4` (`…/api/paas/v4`, `…/api/coding/paas/v4`),
     /// so a base that already carries the version segment is kept as-is.
     pub fn chat_url(&self) -> String {
         let base = self.api_url.trim_end_matches('/');
         match self.provider.as_str() {
-            "ollama" => format!("{base}/api/chat"),
-            "glm" if base.ends_with("/v4") => format!("{base}/chat/completions"),
-            "glm" => format!("{base}/api/paas/v4/chat/completions"),
-            _ => format!("{base}/v1/chat/completions"),
+            "ollama" => {
+                if base.ends_with("/api/chat") {
+                    base.to_string()
+                } else {
+                    format!("{base}/api/chat")
+                }
+            }
+            "glm" => {
+                if base.ends_with("/chat/completions") {
+                    base.to_string()
+                } else if base.ends_with("/v4") {
+                    format!("{base}/chat/completions")
+                } else {
+                    format!("{base}/api/paas/v4/chat/completions")
+                }
+            }
+            _ => {
+                if base.ends_with("/chat/completions") {
+                    base.to_string()
+                } else if base.ends_with("/v1") {
+                    format!("{base}/chat/completions")
+                } else {
+                    format!("{base}/v1/chat/completions")
+                }
+            }
+        }
+    }
+
+    /// True when this config targets Anthropic's native Messages API
+    /// (`/v1/messages`), which is not wire-compatible with OpenAI
+    /// `/v1/chat/completions`.
+    pub fn is_unsupported_anthropic(&self) -> bool {
+        let provider = self.provider.trim().to_ascii_lowercase();
+        let host = local::usage::host_of(&self.api_url)
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        provider == "anthropic" || host == "api.anthropic.com" || host.ends_with(".anthropic.com")
+    }
+
+    /// Clear user-facing error if the configured provider protocol is not
+    /// supported directly (instead of silently sending broken OpenAI payloads).
+    pub fn unsupported_provider_error(&self) -> Option<String> {
+        if self.is_unsupported_anthropic() {
+            Some(
+                "Anthropic native API (/v1/messages) is not supported directly: \
+                 configure an OpenAI-compatible gateway (e.g. OpenRouter/LiteLLM) \
+                 or another OpenAI-compatible / Ollama provider in [llm]."
+                    .into(),
+            )
+        } else {
+            None
         }
     }
 
@@ -57,6 +108,12 @@ impl LlmConfig {
     /// it never sets `enabled`, and does nothing while AI is disabled, so a
     /// key lying around in the environment cannot switch cloud AI on.
     pub fn resolve_api_key(&mut self) {
+        if self.is_unsupported_anthropic() && self.enabled {
+            log::warn!(
+                "LLM: Anthropic native API ({}) is not supported directly; use an OpenAI-compatible gateway or provider",
+                self.api_url
+            );
+        }
         if self.api_key.is_some() || !self.enabled { return; }
 
         let env_keys: &[&str] = if self.provider == "glm" || self.api_url.contains("bigmodel") || self.api_url.contains("z.ai") {
@@ -146,5 +203,57 @@ impl LlmManager {
 
     pub fn track_command(&mut self, cmd: &str) {
         self.profile.track(cmd);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(provider: &str, url: &str) -> LlmConfig {
+        LlmConfig {
+            provider: provider.into(),
+            model: "m".into(),
+            api_url: url.into(),
+            api_key: Some("k".into()),
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn chat_url_normalizes_v1_and_chat_completions() {
+        assert_eq!(cfg("openai", "https://api.openai.com").chat_url(), "https://api.openai.com/v1/chat/completions");
+        assert_eq!(cfg("openai", "https://api.openai.com/v1").chat_url(), "https://api.openai.com/v1/chat/completions");
+        assert_eq!(cfg("openai", "https://api.openai.com/v1/").chat_url(), "https://api.openai.com/v1/chat/completions");
+        assert_eq!(
+            cfg("openai", "https://api.openai.com/v1/chat/completions").chat_url(),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(cfg("deepseek", "https://api.deepseek.com/v1").chat_url(), "https://api.deepseek.com/v1/chat/completions");
+        assert_eq!(
+            cfg("openai-compatible-local", "http://localhost:1234/v1").chat_url(),
+            "http://localhost:1234/v1/chat/completions"
+        );
+        assert_eq!(cfg("ollama", "http://localhost:11434").chat_url(), "http://localhost:11434/api/chat");
+        assert_eq!(cfg("ollama", "http://localhost:11434/api/chat/").chat_url(), "http://localhost:11434/api/chat");
+        assert_eq!(
+            cfg("glm", "https://open.bigmodel.cn/api/paas/v4/chat/completions").chat_url(),
+            "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+        );
+    }
+
+    #[test]
+    fn anthropic_native_config_reports_explicit_unsupported_error() {
+        let a1 = cfg("anthropic", "https://api.anthropic.com");
+        assert!(a1.is_unsupported_anthropic());
+        assert!(a1.unsupported_provider_error().unwrap().contains("Anthropic"));
+
+        let a2 = cfg("openai", "https://api.anthropic.com/v1");
+        assert!(a2.is_unsupported_anthropic());
+
+        // OpenAI-compatible gateway (not api.anthropic.com) stays allowed.
+        let gw = cfg("openai", "https://openrouter.ai/api/v1");
+        assert!(!gw.is_unsupported_anthropic());
+        assert!(gw.unsupported_provider_error().is_none());
     }
 }

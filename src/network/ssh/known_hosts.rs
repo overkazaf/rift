@@ -22,24 +22,41 @@ pub enum HostKeyStatus {
     Unreadable(String),
 }
 
-pub fn known_hosts_path() -> PathBuf {
-    dirs::home_dir().unwrap_or_default().join(".ssh").join("known_hosts")
+/// Return `~/.ssh/known_hosts`, or `None` when the user's home directory
+/// cannot be resolved (never falls back to a relative `.ssh/known_hosts`).
+pub fn known_hosts_path() -> Option<PathBuf> {
+    known_hosts_path_from_home(dirs::home_dir())
 }
 
-/// Pure decision: compare `presented` with the recorded `(line, key)` pairs
-/// that matched the host.
+fn known_hosts_path_from_home(home: Option<PathBuf>) -> Option<PathBuf> {
+    home.filter(|h| !h.as_os_str().is_empty())
+        .map(|h| h.join(".ssh").join("known_hosts"))
+}
+
+/// Pure decision: compare `presented` with ALL recorded `(line, key)` pairs
+/// that matched the host. A matching key anywhere wins (supporting rotated /
+/// load-balanced multi-key hosts); `Mismatch` is returned only when at least
+/// one key of the same algorithm existed and none matched.
 pub fn classify(recorded: &[(usize, PublicKey)], presented: &PublicKey) -> HostKeyStatus {
+    let mut first_mismatch: Option<usize> = None;
     let mut other = false;
     for (line, key) in recorded {
         if key.algorithm() == presented.algorithm() {
             if key == presented {
                 return HostKeyStatus::Known;
             }
-            return HostKeyStatus::Mismatch { line: *line };
+            if first_mismatch.is_none() {
+                first_mismatch = Some(*line);
+            }
+        } else {
+            other = true;
         }
-        other = true;
     }
-    HostKeyStatus::Unknown { other_keys: other }
+    if let Some(line) = first_mismatch {
+        HostKeyStatus::Mismatch { line }
+    } else {
+        HostKeyStatus::Unknown { other_keys: other }
+    }
 }
 
 pub fn check(host: &str, port: u16, key: &PublicKey, path: &Path) -> HostKeyStatus {
@@ -91,6 +108,25 @@ mod tests {
         assert_eq!(classify(&[(1, e.clone())], &a), HostKeyStatus::Unknown { other_keys: true });
         // A matching key anywhere wins over unrelated entries.
         assert_eq!(classify(&[(1, e), (2, a.clone())], &a), HostKeyStatus::Known);
+    }
+
+    #[test]
+    fn classify_multi_key_same_algorithm_matches_second_entry() {
+        let (a, b) = (key(ED_A), key(ED_B));
+        // Load-balanced / rotated host with two ed25519 keys recorded:
+        // presenting the second recorded key must NOT trigger false MITM Mismatch.
+        assert_eq!(classify(&[(1, a.clone()), (2, b.clone())], &b), HostKeyStatus::Known);
+        assert_eq!(classify(&[(1, a.clone()), (2, b.clone())], &a), HostKeyStatus::Known);
+    }
+
+    #[test]
+    fn known_hosts_path_never_falls_back_to_relative_when_home_unset() {
+        assert_eq!(known_hosts_path_from_home(None), None);
+        assert_eq!(known_hosts_path_from_home(Some(PathBuf::new())), None);
+        assert_eq!(
+            known_hosts_path_from_home(Some(PathBuf::from("/Users/alice"))),
+            Some(PathBuf::from("/Users/alice/.ssh/known_hosts"))
+        );
     }
 
     #[test]

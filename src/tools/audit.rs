@@ -1,4 +1,4 @@
-#[allow(dead_code)]
+#![allow(dead_code)]
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -116,15 +116,29 @@ impl AuditLog {
     }
 
     pub fn log_output(&mut self, output: &[u8], pane_id: usize) {
-        if !self.enabled { return; }
+        if !self.enabled || output.is_empty() {
+            return;
+        }
         let ts = unix_ts();
         let text = String::from_utf8_lossy(output);
-        let first_line = text.lines().next().unwrap_or("").trim();
-        if !first_line.is_empty() {
-            let clean = self.sanitize(first_line);
+        let stripped = strip_ansi_escapes(&text);
+        // Log up to 8 non-empty lines per chunk so large output bursts stay
+        // readable and bounded while preserving meaningful command output.
+        for line in stripped.lines().filter(|l| !l.trim().is_empty()).take(8) {
+            let clean = self.sanitize(line.trim());
             let entry = format!("[{ts}] pane={pane_id} out={clean}\n");
             self.write_entry(&entry, false);
         }
+    }
+
+    /// Convenience alias for Phase-3 pane-keyed command logging with real `pane_id`.
+    pub fn log_pane_command(&mut self, pane_id: usize, command: &str) {
+        self.log_command(command, pane_id);
+    }
+
+    /// Convenience alias for Phase-3 pane-keyed PTY output logging with real `pane_id`.
+    pub fn log_pane_output(&mut self, pane_id: usize, output: &[u8]) {
+        self.log_output(output, pane_id);
     }
 
     pub fn path(&self) -> &Path {
@@ -160,6 +174,44 @@ fn unix_ts() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+/// Strip common CSI/OSC ANSI escape sequences so logged output stays readable.
+fn strip_ansi_escapes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for ch in chars.by_ref() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(ch) = chars.next() {
+                        if ch == '\x07' || (ch == '\x1b' && chars.peek() == Some(&'\\')) {
+                            if ch == '\x1b' {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+        } else if !c.is_control() || c == '\n' || c == '\t' {
+            out.push(c);
+        }
+    }
+    out
 }
 
 #[cfg(test)]

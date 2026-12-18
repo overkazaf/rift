@@ -10,9 +10,8 @@ pub struct Welcome {
 
 impl Welcome {
     pub fn new_auto() -> Self {
-        let marker = dirs::config_dir()
-            .unwrap_or_else(|| std::path::PathBuf::from("."))
-            .join("rift")
+        let marker = crate::config::rift_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from(".").join("rift"))
             .join(".welcome_shown");
         let is_first = !marker.exists();
         if is_first {
@@ -125,7 +124,12 @@ impl Welcome {
                     (lbl(Action::SplitDown, "Cmd+Shift+D"), "Split down"),
                     (lbl(Action::Search, "Cmd+F"), "Find in scrollback"),
                 ];
-                Self::page_shortcuts(&mut cx, content, &items, &["Active pane has accent border. Cmd+1..9 jumps to tabs."]);
+                let tab_tip = if cfg!(target_os = "macos") {
+                    "Active pane has accent border. Cmd+1..9 jumps to tabs."
+                } else {
+                    "Active pane has accent border. Alt+1..9 jumps to tabs."
+                };
+                Self::page_shortcuts(&mut cx, content, &items, &[tab_tip]);
             }
             2 => {
                 let items: Vec<(String, &str)> = vec![
@@ -158,24 +162,30 @@ impl Welcome {
     fn page_welcome(cx: &mut super::kit::Ctx, r: super::kit::Rect, keymap: &Keymap) {
         let tk = cx.tk;
         let mut y = r.y;
-        cx.line(r.x, y, "rift", tk.accent);
+        if y + tk.row_h > r.bottom() { return; }
+        cx.line_fit(r.x, y, r.w, "rift", tk.accent);
         y += tk.row_h;
+        if y + tk.row_h > r.bottom() { return; }
         let ver = format!("Rust Terminal Workbench v{}", crate::config::VERSION);
         cx.line_fit(r.x, y, r.w, &ver, tk.text_muted);
         y += tk.row_h + tk.row_h / 2;
-        cx.line(r.x, y, "Welcome!", tk.text);
+        if y + tk.row_h > r.bottom() { return; }
+        cx.line_fit(r.x, y, r.w, "Welcome!", tk.text);
         y += tk.row_h;
         for line in [
             "Fast terminal with command blocks,",
             "AI agent supervision, SSH, browser,",
             "GPU shaders, and developer tools.",
         ] {
+            if y + tk.row_h > r.bottom() { return; }
             cx.line_fit(r.x, y, r.w, line, tk.text_muted);
             y += tk.row_h;
         }
         y += tk.row_h / 2;
+        if y + tk.row_h > r.bottom() { return; }
         cx.line_fit(r.x, y, r.w, "Watch it first: Help > Tutorials\u{2026}", tk.accent);
         y += tk.row_h;
+        if y + tk.row_h > r.bottom() { return; }
         let reopen = keymap.label_for(Action::Welcome);
         let hint = format!("{reopen} reopens this guide.");
         cx.line_fit(r.x, y, r.w, &hint, tk.text_faint);
@@ -216,11 +226,17 @@ impl Welcome {
         let desc_x = r.x + key_w + tk.sp.lg;
         let mut y = r.y;
         for (key, desc) in &items {
+            if y + tk.row_h > r.bottom() {
+                return;
+            }
             cx.kbd_chip(r.x, y, tk.row_h, key);
             cx.line_fit(desc_x, y, r.right().saturating_sub(desc_x), desc, tk.text);
             y += tk.row_h;
         }
         y += tk.row_h / 2;
+        if y + tk.row_h > r.bottom() {
+            return;
+        }
         cx.section(r.x, y, r.w, "Built-in");
         y += tk.row_h;
         for line in [
@@ -231,11 +247,15 @@ impl Welcome {
             if y + tk.row_h > r.bottom() {
                 break;
             }
-            cx.line_fit(r.x + tk.sp.xs, y, r.w, line, tk.text_muted);
+            cx.line_fit(r.x + tk.sp.xs, y, r.w.saturating_sub(tk.sp.xs), line, tk.text_muted);
             y += tk.row_h;
         }
-        if y + tk.row_h <= r.bottom() {
-            cx.line_fit(r.x, y + tk.row_h / 2, r.w, "~/.config/rift/config.toml", tk.text_faint);
+        let cfg_y = y + tk.row_h / 2;
+        if cfg_y + tk.row_h <= r.bottom() {
+            let cfg_path = crate::config::rift_dir()
+                .map(|d| d.join("config.toml").display().to_string())
+                .unwrap_or_else(|| "~/.config/rift/config.toml".into());
+            cx.line_fit(r.x, cfg_y, r.w, &cfg_path, tk.text_faint);
         }
     }
 }

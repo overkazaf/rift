@@ -169,6 +169,29 @@ pub enum NlState {
     Ghost(NlGhost),
 }
 
+impl NlState {
+    /// Pane id that owns the active `#` request/ghost, if any.
+    pub fn pane_id(&self) -> Option<usize> {
+        match self {
+            NlState::Idle => None,
+            NlState::Pending(p) => Some(p.pane_id),
+            NlState::Ghost(g) => Some(g.pane_id),
+        }
+    }
+
+    pub fn matches_pane(&self, pane_id: usize) -> bool {
+        self.pane_id() == Some(pane_id)
+    }
+
+    pub fn is_ghost_for(&self, pane_id: usize) -> bool {
+        matches!(self, NlState::Ghost(g) if g.pane_id == pane_id)
+    }
+
+    pub fn is_pending_for(&self, pane_id: usize) -> bool {
+        matches!(self, NlState::Pending(p) if p.pane_id == pane_id)
+    }
+}
+
 /// Clickable areas from the last frame.
 #[derive(Default, Clone, Debug)]
 pub struct Hits {
@@ -253,13 +276,18 @@ impl Default for InlineAi {
 /// Any modal overlay that should keep AI hotkeys out of the way. (The
 /// docked chat is deliberately not listed: it can stay open while you work.)
 pub fn overlay_open(app: &App) -> bool {
-    app.win.exec_preview.visible
+    app.win.confirm.visible()
+        || app.win.exec_preview.visible
         || app.win.timewarp_browser.active
         || app.win.mui.menu.visible
+        || app.win.tab_menu.visible
         || app.win.mui.tabs.editor.is_some()
         || app.win.browser.editing
         || app.win.observer_summary.is_some()
         || app.win.welcome.visible
+        || app.win.tutorial.visible()
+        || app.workflows.overlay_visible()
+        || app.review.ui.visible
         || app.win.prefs.visible
         || app.win.ssh_dialog.visible
         || app.win.webview_dialog.visible
@@ -435,7 +463,8 @@ pub fn open(app: &mut App) {
         app.request_redraw();
         return;
     }
-    if matches!(app.win.inline_ai.nl, NlState::Ghost(_)) {
+    let active_pane_id = app.win.wm.active_pane().id;
+    if app.win.inline_ai.nl.is_ghost_for(active_pane_id) {
         if let NlState::Ghost(g) = std::mem::take(&mut app.win.inline_ai.nl) {
             app.win.inline_ai.popover = Some(Popover {
                 edit: LineEdit::with_text(&g.query),
@@ -551,7 +580,8 @@ pub fn insert_text(app: &mut App, text: &str) -> bool {
         app.request_redraw();
         return true;
     }
-    if matches!(app.win.inline_ai.nl, NlState::Ghost(_)) {
+    let active_pane_id = app.win.wm.active_pane().id;
+    if app.win.inline_ai.nl.is_ghost_for(active_pane_id) {
         app.win.inline_ai.nl = NlState::Idle;
         app.request_redraw();
     }
@@ -594,8 +624,10 @@ pub fn on_key(app: &mut App, event: &KeyEvent) -> bool {
         Key::Named(NamedKey::Escape) if plain && escape(app) => return true,
         _ => {}
     }
-    // Typing anything else edits the generated command: retire its hint.
-    if matches!(app.win.inline_ai.nl, NlState::Ghost(_))
+    // Typing anything else edits the generated command: retire its hint
+    // only if we are still in the pane that owns the ghost.
+    let active_pane_id = app.win.wm.active_pane().id;
+    if app.win.inline_ai.nl.is_ghost_for(active_pane_id)
         && !is_modifier_key(&event.logical_key)
         && !matches!(event.logical_key, Key::Named(NamedKey::Enter | NamedKey::Escape))
     {
@@ -606,27 +638,30 @@ pub fn on_key(app: &mut App, event: &KeyEvent) -> bool {
 }
 
 fn escape(app: &mut App) -> bool {
-    match std::mem::take(&mut app.win.inline_ai.nl) {
-        NlState::Pending(p) => {
-            // Cancel: put back what the user typed.
-            if let Some(pane) = find_pane_mut(app, p.pane_id) {
-                if prompt_is_empty(&pane.terminal) {
-                    paste_into_prompt(pane, &p.restore);
+    let active_pane_id = app.win.wm.active_pane().id;
+    if app.win.inline_ai.nl.matches_pane(active_pane_id) {
+        match std::mem::take(&mut app.win.inline_ai.nl) {
+            NlState::Pending(p) => {
+                // Cancel: put back what the user typed.
+                if let Some(pane) = find_pane_mut(app, p.pane_id) {
+                    if prompt_is_empty(&pane.terminal) {
+                        paste_into_prompt(pane, &p.restore);
+                    }
                 }
+                app.request_redraw();
+                return true;
             }
-            app.request_redraw();
-            return true;
-        }
-        NlState::Ghost(g) => {
-            if let Some(pane) = find_pane_mut(app, g.pane_id) {
-                if pane.terminal.at_shell_prompt() {
-                    pane.write(ERASE_LINE);
+            NlState::Ghost(g) => {
+                if let Some(pane) = find_pane_mut(app, g.pane_id) {
+                    if pane.terminal.at_shell_prompt() && !pane.terminal.is_alt_screen() {
+                        pane.write(ERASE_LINE);
+                    }
                 }
+                app.request_redraw();
+                return true;
             }
-            app.request_redraw();
-            return true;
+            NlState::Idle => {}
         }
-        NlState::Idle => {}
     }
     if active_fix(app).is_some() {
         app.win.inline_ai.fix.current = None;
@@ -670,15 +705,18 @@ fn ask_more(app: &mut App) {
 /// Enter pressed with a plain `\r` bound for the shell. Returns true when
 /// intercepted (a `# ...` line at the prompt).
 pub fn on_enter(app: &mut App) -> bool {
-    match &app.win.inline_ai.nl {
-        NlState::Ghost(_) => {
-            // Running the generated command: the hint has served its purpose.
-            app.win.inline_ai.nl = NlState::Idle;
-            app.request_redraw();
-            return false;
+    let active_pane_id = app.win.wm.active_pane().id;
+    if app.win.inline_ai.nl.matches_pane(active_pane_id) {
+        match &app.win.inline_ai.nl {
+            NlState::Ghost(_) => {
+                // Running the generated command: the hint has served its purpose.
+                app.win.inline_ai.nl = NlState::Idle;
+                app.request_redraw();
+                return false;
+            }
+            NlState::Pending(_) => return true, // swallow: the prompt is empty while we generate
+            NlState::Idle => {}
         }
-        NlState::Pending(_) => return true, // swallow: the prompt is empty while we generate
-        NlState::Idle => {}
     }
     if !app.config.ai_nl_hash || app.win.broadcast {
         return false;
@@ -707,6 +745,25 @@ fn spawn_request(config: LlmConfig, prompt: String, feature: Feature) -> Receive
 fn start_nl(app: &mut App, query: String, restore: String, previous: Option<String>) {
     // Strict: never fall back to the default model when routing says no.
     let Some(config) = crate::ai::local::routed(app, Feature::Nl) else { return };
+    // Refuse to emit ERASE_LINE unless the active pane is genuinely sitting at
+    // an editable shell prompt outside the alternate screen.
+    {
+        let t = &app.win.wm.active_pane().terminal;
+        if !t.at_shell_prompt() || t.is_alt_screen() {
+            app.win.inline_ai.set_toast("AI command requires an idle shell prompt");
+            app.request_redraw();
+            return;
+        }
+    }
+    // If another pane still had a pending NL request, restore its prompt text
+    // before replacing `nl` so it isn't left blank.
+    if let NlState::Pending(old) = std::mem::take(&mut app.win.inline_ai.nl) {
+        if let Some(old_pane) = find_pane_mut(app, old.pane_id) {
+            if prompt_is_empty(&old_pane.terminal) {
+                paste_into_prompt(old_pane, &old.restore);
+            }
+        }
+    }
     let (os, shell) = env_os_shell();
     let pane = app.win.wm.active_pane_mut();
     let prompt = nl::nl_prompt(&query, previous.as_deref(), &cwd_of(&pane.terminal), &os, &shell);
@@ -1021,5 +1078,39 @@ mod tests {
         assert!(!ai.cache.contains_key(&fix::fix_key("c", 0, "")));
         // a cached miss is a cached value
         assert_eq!(ai.cache.get(&fix::fix_key("c", 20, "")), Some(&None));
+    }
+
+    #[test]
+    fn nl_state_pane_gating_isolates_other_panes() {
+        let (_tx, rx) = mpsc::channel();
+        let pending = NlState::Pending(NlPending {
+            query: "list files".into(),
+            restore: "# list files".into(),
+            rx,
+            started: Instant::now(),
+            pane_id: 1,
+        });
+        assert_eq!(pending.pane_id(), Some(1));
+        assert!(pending.matches_pane(1));
+        assert!(pending.is_pending_for(1));
+        assert!(!pending.is_ghost_for(1));
+        assert!(!pending.matches_pane(2), "another pane must never swallow Enter or steal Esc");
+        assert!(!pending.is_pending_for(2));
+
+        let ghost = NlState::Ghost(NlGhost {
+            query: "list files".into(),
+            command: "ls -la".into(),
+            dangerous: false,
+            pane_id: 1,
+        });
+        assert_eq!(ghost.pane_id(), Some(1));
+        assert!(ghost.matches_pane(1));
+        assert!(ghost.is_ghost_for(1));
+        assert!(!ghost.matches_pane(2), "another pane must not hijack Ghost into RefineNl or clear it");
+        assert!(!ghost.is_ghost_for(2));
+
+        let idle = NlState::Idle;
+        assert_eq!(idle.pane_id(), None);
+        assert!(!idle.matches_pane(1));
     }
 }

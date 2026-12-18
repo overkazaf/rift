@@ -263,6 +263,25 @@ pub fn detect_from_command(cmd: &str) -> Option<AgentKind> {
     split_segments(cmd).iter().find_map(|s| detect_segment(s))
 }
 
+fn quote_segment_word(w: &str) -> String {
+    if !w.is_empty() && w.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '=' | '@' | '+' | '~')) {
+        w.to_string()
+    } else {
+        format!("'{}'", w.replace('\'', "'\\''"))
+    }
+}
+
+/// Like [`detect_from_command`], but also returns only the reconstructed command segment
+/// that launches the agent (stripping leading `cd x && setup && ...` chains so
+/// Restart re-runs only the agent itself).
+pub fn agent_command_segment(cmd: &str) -> Option<(AgentKind, String)> {
+    split_segments(cmd).into_iter().find_map(|words| {
+        let kind = detect_segment(&words)?;
+        let seg = words.iter().map(|w| quote_segment_word(w)).collect::<Vec<_>>().join(" ");
+        (!seg.is_empty()).then_some((kind, seg))
+    })
+}
+
 // ───────────────────────────── process ─────────────────────────────
 
 /// What the OS reports about a process.
@@ -285,16 +304,17 @@ impl ProcInfo {
 pub fn detect_from_process(p: &ProcInfo) -> Option<AgentKind> {
     let name = p.name().to_ascii_lowercase();
     let argv0 = p.args.first().map(|a| basename(a).to_ascii_lowercase()).unwrap_or_default();
+    let tail = p.args.get(1..).unwrap_or(&[]);
     // Direct binaries (`claude`, `codex`, `aider` ...), by exe name or argv[0].
     if let Some(k) = kind_of_binary(&name).or_else(|| kind_of_binary(&argv0)) {
-        return Some(k);
+        return (!is_non_interactive(k, tail)).then_some(k);
     }
     // Native installers put the real binary in a versioned dir, e.g.
     // `~/.local/share/claude/versions/2.0.5`.
     let lower = p.path.to_ascii_lowercase();
     for &(k, sp) in BUILTINS {
         if sp.script_needles.iter().any(|n| lower.contains(n)) {
-            return Some(k);
+            return (!is_non_interactive(k, tail)).then_some(k);
         }
     }
     // Runtimes: node / bun / python running a known script.
@@ -308,7 +328,8 @@ pub fn detect_from_process(p: &ProcInfo) -> Option<AgentKind> {
             if a == "-m" {
                 if let Some(m) = p.args.get(idx + 1) {
                     if let Some(k) = kind_of_python_module(m) {
-                        return Some(k);
+                        let rest = p.args.get(idx + 2..).unwrap_or(&[]);
+                        return (!is_non_interactive(k, rest)).then_some(k);
                     }
                 }
                 skip_next = true;
@@ -317,7 +338,9 @@ pub fn detect_from_process(p: &ProcInfo) -> Option<AgentKind> {
             if a.starts_with('-') {
                 continue;
             }
-            return kind_of_script(a);
+            let k = kind_of_script(a)?;
+            let rest = p.args.get(idx + 1..).unwrap_or(&[]);
+            return (!is_non_interactive(k, rest)).then_some(k);
         }
     }
     None
@@ -703,5 +726,26 @@ mod tests {
         assert_eq!(detect_from_title("agy - rift"), Some(Agy));
         assert_eq!(detect_from_title("vim pi.rs"), None);
         assert_eq!(detect_from_title("vim agy.toml"), None);
+    }
+
+    #[test]
+    fn detect_from_process_respects_non_interactive_and_extracts_clean_segment() {
+        assert_eq!(detect_from_process(&proc("/usr/local/bin/claude", &["claude", "doctor"])), None);
+        assert_eq!(detect_from_process(&proc("/usr/local/bin/codex", &["codex", "login"])), None);
+        assert_eq!(detect_from_process(&proc("/usr/local/bin/claude", &["claude", "--version"])), None);
+        assert_eq!(
+            detect_from_process(&proc("/usr/local/bin/node", &["node", "/opt/pi-coding-agent/cli.js", "--help"])),
+            None
+        );
+        assert_eq!(
+            detect_from_process(&proc("/usr/bin/python3", &["python3", "-m", "aider", "--version"])),
+            None
+        );
+        assert_eq!(detect_from_process(&proc("/usr/local/bin/claude", &["claude", "--resume"])), Some(ClaudeCode));
+
+        assert_eq!(
+            agent_command_segment("cd /work/repo && git pull && claude --resume"),
+            Some((ClaudeCode, "claude --resume".into()))
+        );
     }
 }

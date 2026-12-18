@@ -13,10 +13,10 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::protocol::{self, Session};
-use super::{Activity, Backend, Outcome, Shared, MAX_CLIENTS, MAX_LINE_BYTES, RATE_PER_SEC};
+use super::{Activity, Backend, Outcome, Shared, MAX_LINE_BYTES, RATE_PER_SEC};
 use crate::ai::chat::json::Json;
 
 /// Token bucket: `rate` tokens/second, bursts up to `rate`.
@@ -124,6 +124,18 @@ fn dir_is_private_to_us(dir: &Path) -> bool {
     md.is_dir() && md.uid() == euid && (md.permissions().mode() & 0o077) == 0
 }
 
+/// Decide what to do with an existing socket file based on a probe `connect` result:
+/// - `Ok(())` => another live server is listening (`AddrInUse`),
+/// - `Err(ConnectionRefused)` => stale socket left by a dead process (`Ok(true)` -> unlink),
+/// - any other error (e.g. `PermissionDenied`, transient error) => propagate without unlinking.
+fn classify_existing_socket(connect: io::Result<()>) -> io::Result<bool> {
+    match connect {
+        Ok(()) => Err(io::Error::new(io::ErrorKind::AddrInUse, "another Rift instance is already serving MCP")),
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
 /// Bind `path` as a private (0600) socket, reclaiming a stale one, without
 /// mutating process-global `umask` (which would race with other threads).
 pub fn bind_private(path: &Path) -> io::Result<UnixListener> {
@@ -135,10 +147,9 @@ pub fn bind_private(path: &Path) -> io::Result<UnixListener> {
     }
     match std::fs::symlink_metadata(path) {
         Ok(md) if md.file_type().is_socket() => {
-            if UnixStream::connect(path).is_ok() {
-                return Err(io::Error::new(io::ErrorKind::AddrInUse, "another Rift instance is already serving MCP"));
+            if classify_existing_socket(UnixStream::connect(path).map(|_| ()))? {
+                std::fs::remove_file(path)?; // stale socket from a crashed run
             }
-            std::fs::remove_file(path)?; // stale socket from a crashed run
         }
         Ok(_) => {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} exists and is not a socket", path.display())));
@@ -207,20 +218,30 @@ fn accept_loop(listener: UnixListener, backend: Arc<dyn Backend>, shared: Arc<Sh
             log::warn!("mcp: rejected a connection from another user");
             continue;
         }
-        if shared.clients() >= MAX_CLIENTS {
+        if let Some(client) = shared.try_connect_client() {
+            let (b, s) = (backend.clone(), shared.clone());
+            crate::wake::wake(); // repaint the "MCP · n clients" indicator
+            let spawned = std::thread::Builder::new().name(format!("mcp-client-{client}")).spawn(move || {
+                serve_client(stream, client, &*b, &s);
+                s.client_gone();
+                crate::wake::wake();
+            });
+            if spawned.is_err() {
+                shared.client_gone();
+            }
+        } else if let Some(client) = shared.try_connect_hook() {
+            // All long-lived MCP slots are full: still allow short-lived
+            // `rift/agent_event` hook connections so Mission Control is never starved.
+            let (b, s) = (backend.clone(), shared.clone());
+            let spawned = std::thread::Builder::new().name(format!("mcp-hook-{client}")).spawn(move || {
+                serve_hook_only(stream, client, &*b, &s);
+                s.hook_gone();
+            });
+            if spawned.is_err() {
+                shared.hook_gone();
+            }
+        } else {
             log::warn!("mcp: too many clients, rejecting");
-            continue;
-        }
-        let (b, s) = (backend.clone(), shared.clone());
-        let client = s.client_connected();
-        crate::wake::wake(); // repaint the "MCP · n clients" indicator
-        let spawned = std::thread::Builder::new().name(format!("mcp-client-{client}")).spawn(move || {
-            serve_client(stream, client, &*b, &s);
-            s.client_gone();
-            crate::wake::wake();
-        });
-        if spawned.is_err() {
-            shared.client_gone();
         }
     }
 }
@@ -231,13 +252,78 @@ fn write_line(w: &mut impl Write, s: &str) -> io::Result<()> {
     w.flush()
 }
 
+/// Non-blocking check whether the peer has closed/dropped the socket.
+fn socket_disconnected(fd: std::os::unix::io::RawFd) -> bool {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `pfd` is a valid `pollfd` struct and timeout 0 never blocks.
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    if rc < 0 {
+        return io::Error::last_os_error().kind() != io::ErrorKind::Interrupted;
+    }
+    if rc == 0 {
+        return false;
+    }
+    if (pfd.revents & (libc::POLLERR | libc::POLLNVAL | libc::POLLHUP)) != 0 {
+        return true;
+    }
+    if (pfd.revents & libc::POLLIN) != 0 {
+        let mut byte = 0u8;
+        // SAFETY: valid 1-byte stack buffer; MSG_PEEK | MSG_DONTWAIT does not consume data or block.
+        let n = unsafe {
+            libc::recv(
+                fd,
+                &mut byte as *mut u8 as *mut libc::c_void,
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        if n == 0 {
+            return true;
+        }
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            return !matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted);
+        }
+    }
+    false
+}
+
+/// Serve a single short-lived `rift/agent_event` hook request when long-lived
+/// `MAX_CLIENTS` slots are full. Any other method is rejected immediately.
+pub(crate) fn serve_hook_only(stream: UnixStream, client: u64, backend: &dyn Backend, shared: &Shared) {
+    let timeout = Some(Duration::from_secs(2));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    let Ok(read_half) = stream.try_clone() else { return };
+    let mut reader = BufReader::new(read_half);
+    let mut writer = stream;
+    let line = match read_line_capped(&mut reader, MAX_LINE_BYTES) {
+        Ok(Line::Text(l)) if !l.trim().is_empty() => l,
+        _ => return,
+    };
+    if !protocol::is_agent_event(&line) {
+        log::warn!("mcp: too many clients, rejecting non-hook connection");
+        return;
+    }
+    let mut sess = Session::new(client);
+    if let Some(reply) = protocol::handle_line(&mut sess, &line, backend, shared) {
+        let _ = write_line(&mut writer, &reply);
+    }
+}
+
 /// Serve one connection until EOF. Public for tests.
 pub fn serve_client(stream: UnixStream, client: u64, backend: &dyn Backend, shared: &Shared) {
     let Ok(read_half) = stream.try_clone() else { return };
+    let fd = read_half.as_raw_fd();
     let mut reader = BufReader::new(read_half);
     let mut writer = stream;
     let mut sess = Session::new(client);
     let mut limiter = RateLimiter::new(RATE_PER_SEC, Instant::now());
+    let disconnected = || socket_disconnected(fd);
     loop {
         let line = match read_line_capped(&mut reader, MAX_LINE_BYTES) {
             Ok(Line::Text(l)) => l,
@@ -251,7 +337,7 @@ pub fn serve_client(stream: UnixStream, client: u64, backend: &dyn Backend, shar
             continue;
         }
         let reply = if limiter.allow(Instant::now()) {
-            protocol::handle_line(&mut sess, &line, backend, shared)
+            protocol::handle_line_cancellable(&mut sess, &line, backend, shared, &disconnected)
         } else {
             rate_limited(&line, client, shared)
         };
@@ -478,5 +564,84 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(!dir_is_private_to_us(&dir));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bind_private_only_unlinks_on_connection_refused() {
+        assert_eq!(classify_existing_socket(Ok(())).unwrap_err().kind(), io::ErrorKind::AddrInUse);
+        assert!(classify_existing_socket(Err(io::Error::new(io::ErrorKind::ConnectionRefused, "refused"))).unwrap());
+        assert_eq!(
+            classify_existing_socket(Err(io::Error::new(io::ErrorKind::PermissionDenied, "eperm"))).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            classify_existing_socket(Err(io::Error::new(io::ErrorKind::WouldBlock, "busy"))).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn serve_client_abandons_pending_approval_promptly_on_disconnect() {
+        use crate::mcp::host::ChannelBackend;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let backend = Arc::new(ChannelBackend::new(tx));
+        let shared = Arc::new(Shared::new(AllowRun::Ask));
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let b2 = backend.clone();
+        let s2 = shared.clone();
+        let server_thread = std::thread::spawn(move || serve_client(server, 1, &*b2, &s2));
+
+        // Send a run_command request that will wait on approval (300s timeout normally).
+        write_line(
+            &mut client,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_command","arguments":{"pane_id":0,"command":"echo hi"}}}"#,
+        )
+        .unwrap();
+        let job = rx.recv_timeout(Duration::from_secs(2)).expect("job queued");
+        let cell = job.approval.clone().expect("approval cell present");
+        assert!(cell.is_pending());
+
+        // Client disconnects without waiting 300s!
+        let dropped_at = Instant::now();
+        drop(client);
+        server_thread.join().unwrap();
+        assert!(dropped_at.elapsed() < Duration::from_secs(3), "serve_client must exit promptly on disconnect");
+        assert!(cell.is_abandoned(), "approval cell must be abandoned immediately on client disconnect");
+        assert!(!cell.decide(true), "late Run click after disconnect must not succeed");
+    }
+
+    #[test]
+    fn hook_only_connection_accepts_agent_event_and_rejects_mcp_tools() {
+        let shared = Arc::new(Shared::new(AllowRun::Ask));
+        // Fill all MAX_CLIENTS long-lived slots.
+        for _ in 0..crate::mcp::MAX_CLIENTS {
+            assert!(shared.try_connect_client().is_some());
+        }
+        assert!(shared.try_connect_client().is_none(), "long-lived slots are full");
+        let hook_id = shared.try_connect_hook().expect("hook slot remains available");
+
+        let b = fake();
+        // 1. An agent hook still succeeds even when MAX_CLIENTS long-lived MCP clients are connected.
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let b2 = b.clone();
+        let s2 = shared.clone();
+        let t = std::thread::spawn(move || serve_hook_only(server, hook_id, &*b2, &s2));
+        write_line(&mut client, r#"{"jsonrpc":"2.0","id":1,"method":"rift/agent_event","params":{"state":"done","pane_id":4000999}}"#).unwrap();
+        let mut reply = String::new();
+        BufReader::new(client).read_line(&mut reply).unwrap();
+        assert!(reply.contains(r#""result":{}"#), "{reply}");
+        t.join().unwrap();
+        shared.hook_gone();
+
+        // 2. A 9th regular MCP client is rejected on the hook-only path.
+        let (mut client2, server2) = UnixStream::pair().unwrap();
+        let b3 = b.clone();
+        let s3 = shared.clone();
+        let t2 = std::thread::spawn(move || serve_hook_only(server2, 99, &*b3, &s3));
+        write_line(&mut client2, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#).unwrap();
+        let mut reply2 = String::new();
+        BufReader::new(client2).read_line(&mut reply2).unwrap();
+        assert!(reply2.is_empty(), "non-hook MCP client must be rejected: {reply2:?}");
+        t2.join().unwrap();
     }
 }

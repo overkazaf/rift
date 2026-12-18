@@ -17,9 +17,8 @@ pub struct Sh {
 impl Sh {
     /// `shell`: value for $SHELL (None = keep the user's). `no_si`: set RIFT_NO_SHELL_INTEGRATION.
     pub fn spawn(shell: Option<&str>, no_si: bool, cwd: &str, cols: u16, rows: u16) -> Sh {
-        match shell {
-            Some(s) => std::env::set_var("SHELL", s),
-            None => {}
+        if let Some(s) = shell {
+            std::env::set_var("SHELL", s);
         }
         if no_si {
             std::env::set_var("RIFT_NO_SHELL_INTEGRATION", "1");
@@ -65,7 +64,7 @@ impl Sh {
             any = true;
         }
         // Answer terminal queries (CPR, DA) like the app's flush_responses does.
-        let resp: Vec<Vec<u8>> = self.pane.terminal.response_queue.drain(..).collect();
+        let resp = std::mem::take(&mut self.pane.terminal.response_queue);
         for r in resp {
             self.pane.pty.write(&r);
         }
@@ -176,7 +175,7 @@ fn exercise_in(label: &'static str, shell: Option<&str>, no_si: bool, zdotdir: O
         // it can be expected to stay silent.
         let user_rc_emits_osc133 = zdotdir.is_none()
             && label.starts_with("zsh")
-            && std::env::var("HOME").ok().and_then(|h| std::fs::read_to_string(format!("{h}/.zshrc")).ok()).map_or(false, |rc| rc.contains("iterm2_shell_integration"));
+            && std::env::var("HOME").ok().and_then(|h| std::fs::read_to_string(format!("{h}/.zshrc")).ok()).is_some_and(|rc| rc.contains("iterm2_shell_integration"));
         if user_rc_emits_osc133 {
             s.info(&id("no_osc133"), format!("skipped: ~/.zshrc sources iTerm2 integration, which emits OSC 133 itself (osc_seen={} marks={})", t.blocks.osc_seen(), t.marks.len()));
         } else {
@@ -218,8 +217,8 @@ fn exercise_in(label: &'static str, shell: Option<&str>, no_si: bool, zdotdir: O
     {
         let t = &sh.pane.terminal;
         let b = t.blocks.blocks().last();
-        s.check(&id("simple_cmd_text"), b.map_or(false, |b| b.command == "echo hi; echo there"), format!("command={:?}", b.map(|b| b.command.clone())));
-        s.check(&id("simple_exit0"), b.map_or(false, |b| b.exit_code == Some(0)), format!("exit={:?}", b.map(|b| b.exit_code)));
+        s.check(&id("simple_cmd_text"), b.is_some_and(|b| b.command == "echo hi; echo there"), format!("command={:?}", b.map(|b| b.command.clone())));
+        s.check(&id("simple_exit0"), b.is_some_and(|b| b.exit_code == Some(0)), format!("exit={:?}", b.map(|b| b.exit_code)));
         let out = sh.last_block_output();
         s.check(&id("simple_output"), out == "hi\nthere", format!("output={out:?}"));
     }
@@ -233,12 +232,12 @@ fn exercise_in(label: &'static str, shell: Option<&str>, no_si: bool, zdotdir: O
     sh.run("nonexistent_cmd_xyz", 15);
     {
         let b = sh.pane.terminal.blocks.blocks().last().map(|b| (b.command.clone(), b.exit_code));
-        s.check(&id("notfound_127"), b.as_ref().map_or(false, |b| b.1 == Some(127)), format!("{b:?}"));
+        s.check(&id("notfound_127"), b.as_ref().is_some_and(|b| b.1 == Some(127)), format!("{b:?}"));
     }
     sh.run("(exit 42)", 15);
     {
         let b = sh.pane.terminal.blocks.blocks().last().map(|b| (b.command.clone(), b.exit_code));
-        s.check(&id("exit42"), b.as_ref().map_or(false, |b| b.1 == Some(42)), format!("{b:?}"));
+        s.check(&id("exit42"), b.as_ref().is_some_and(|b| b.1 == Some(42)), format!("{b:?}"));
     }
     // 5) cd /tmp -> cwd via OSC 7
     sh.run("cd /tmp", 15);
@@ -263,7 +262,7 @@ fn exercise_in(label: &'static str, shell: Option<&str>, no_si: bool, zdotdir: O
         let t = &sh.pane.terminal;
         let b = t.blocks.blocks().last();
         s.info(&id("multiline_cmd"), format!("command={:?} exit={:?} output={:?}", b.map(|b| b.command.clone()), b.map(|b| b.exit_code), sh.last_block_output()));
-        s.check(&id("multiline_cmd_text"), b.map_or(false, |b| b.command.contains("echo one") && b.command.contains("two") && !b.command.contains("> ")),
+        s.check(&id("multiline_cmd_text"), b.is_some_and(|b| b.command.contains("echo one") && b.command.contains("two") && !b.command.contains("> ")),
             format!("command={:?}", b.map(|b| b.command.clone())));
         s.check(&id("multiline_output"), sh.last_block_output() == "one two", format!("output={:?}", sh.last_block_output()));
     }
@@ -279,7 +278,7 @@ fn exercise_in(label: &'static str, shell: Option<&str>, no_si: bool, zdotdir: O
         let b = t.blocks.blocks().last();
         s.info(&id("forloop_cmd"), format!("command={:?} output={:?}", b.map(|b| b.command.clone()), sh.last_block_output()));
         s.check(&id("forloop_output"), sh.last_block_output() == "loop1\nloop2", format!("output={:?}", sh.last_block_output()));
-        s.check(&id("forloop_cmd_text"), b.map_or(false, |b| b.command.contains("for i in 1 2") && b.command.contains("done")), format!("command={:?}", b.map(|b| b.command.clone())));
+        s.check(&id("forloop_cmd_text"), b.is_some_and(|b| b.command.contains("for i in 1 2") && b.command.contains("done")), format!("command={:?}", b.map(|b| b.command.clone())));
     }
     // 7) long-running sleep 2 -> duration ~2000ms, running state visible
     let n0 = sh.pane.terminal.blocks.blocks().len();
@@ -289,7 +288,7 @@ fn exercise_in(label: &'static str, shell: Option<&str>, no_si: bool, zdotdir: O
     sh.wait_until(15, |t| t.blocks.blocks().len() > n0 && t.at_shell_prompt());
     {
         let b = sh.pane.terminal.blocks.blocks().last().map(|b| (b.command.clone(), b.exit_code, b.duration_ms));
-        s.check(&id("sleep2_duration"), b.as_ref().map_or(false, |b| b.1 == Some(0) && (1900..=3200).contains(&b.2)), format!("{b:?}"));
+        s.check(&id("sleep2_duration"), b.as_ref().is_some_and(|b| b.1 == Some(0) && (1900..=3200).contains(&b.2)), format!("{b:?}"));
     }
     // 8) Ctrl+C a running sleep
     let n0 = sh.pane.terminal.blocks.blocks().len();
@@ -301,7 +300,7 @@ fn exercise_in(label: &'static str, shell: Option<&str>, no_si: bool, zdotdir: O
     s.check(&id("ctrl_c_prompt_back"), back, "prompt returns after ^C");
     {
         let b = sh.pane.terminal.blocks.blocks().last().map(|b| (b.command.clone(), b.exit_code, b.duration_ms));
-        s.check(&id("ctrl_c_exit130"), b.as_ref().map_or(false, |b| b.1 == Some(130) && b.2 < 5000), format!("{b:?}"));
+        s.check(&id("ctrl_c_exit130"), b.as_ref().is_some_and(|b| b.1 == Some(130) && b.2 < 5000), format!("{b:?}"));
     }
     // 9) ^C at an empty prompt must not create a bogus block
     let n0 = sh.pane.terminal.blocks.blocks().len();
@@ -319,7 +318,7 @@ fn exercise_in(label: &'static str, shell: Option<&str>, no_si: bool, zdotdir: O
     sh.run("seq 1 3000", 20);
     {
         let b = sh.pane.terminal.blocks.blocks().last().map(|b| (b.command.clone(), b.exit_code, b.output_end.saturating_sub(b.output_start) + 1));
-        s.check(&id("seq3000_lines"), b.as_ref().map_or(false, |b| b.1 == Some(0) && b.2 == 3000), format!("{b:?}"));
+        s.check(&id("seq3000_lines"), b.as_ref().is_some_and(|b| b.1 == Some(0) && b.2 == 3000), format!("{b:?}"));
     }
     // 12) alt-screen program (less) -> no bogus prompt, returns cleanly
     sh.run("printf 'a\\nb\\n' | less", 5); // less exits immediately on short input with -F? not necessarily

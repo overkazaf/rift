@@ -98,6 +98,9 @@ pub struct ApprovalPrompt {
     /// Every path the action's own lines name (edits can touch several files);
     /// empty when the path was only guessed from the question's words.
     pub files: Vec<String>,
+    /// True when an Edit/Create prompt listed more files than we cap at, or had
+    /// a file-header line whose path could not be extracted (policy fails closed).
+    pub files_incomplete: bool,
     pub reason: Option<String>,
     pub options: Vec<PromptOption>,
     /// Index of the highlighted option (the `❯` marker), when visible.
@@ -445,23 +448,9 @@ fn build(agent: Option<AgentKind>, inner: &[String], qrow: usize, first_opt: usi
         }
     }
     above.reverse();
-    // Drop leading blank lines and anything above a screen-clearing gap of 2 blanks.
-    let mut block: Vec<String> = Vec::new();
-    let mut blanks = 0;
-    for l in above.iter().rev() {
-        if l.is_empty() {
-            blanks += 1;
-            if blanks >= 2 && !block.is_empty() {
-                break;
-            }
-            block.push(String::new());
-        } else {
-            blanks = 0;
-            block.push(l.clone());
-        }
-    }
-    block.reverse();
-    let block: Vec<String> = block.into_iter().skip_while(|l| l.is_empty()).collect();
+    // Keep the full block up to the frame top (never truncate at blank-line gaps,
+    // which could drop earlier lines of a multi-line command before policy evaluation).
+    let block: Vec<String> = above.into_iter().skip_while(|l| l.is_empty()).collect();
 
     let mut title = String::new();
     let mut subject: Vec<String> = Vec::new();
@@ -498,18 +487,17 @@ fn build(agent: Option<AgentKind>, inner: &[String], qrow: usize, first_opt: usi
     let mut command = None;
     let mut file = None;
     let mut files: Vec<String> = Vec::new();
+    let mut files_incomplete = false;
     match kind {
         PromptKind::Command => {
-            // "$ git push", or Cursor's "Not in allowlist: npm test".
-            let mut cmd_lines: Vec<String> = subject
+            // "$ git push", or Cursor's line-start "Not in allowlist: npm test".
+            // Never strip arbitrary mid-line "allowlist:" substrings or trailing lines
+            // (a trailing line like `Rm -rf ~` is executable on case-insensitive macOS).
+            let cmd_lines: Vec<String> = subject
                 .iter()
                 .map(|l| l.strip_prefix("$ ").unwrap_or(l))
-                .map(|l| l.split_once("allowlist:").map_or(l, |(_, rest)| rest.trim()).to_string())
+                .map(|l| strip_cursor_allowlist(agent, l).unwrap_or(l).to_string())
                 .collect();
-            // Claude Code adds a one-line description under the command.
-            if cmd_lines.len() >= 2 && looks_like_description(cmd_lines.last().unwrap()) {
-                cmd_lines.pop();
-            }
             let joined = cmd_lines.join("\n");
             command = quoted.or(if joined.trim().is_empty() { None } else { Some(joined) });
             if let Some(c) = &command {
@@ -517,7 +505,9 @@ fn build(agent: Option<AgentKind>, inner: &[String], qrow: usize, first_opt: usi
             }
         }
         PromptKind::Edit | PromptKind::Create => {
-            files = all_paths(&subject);
+            let (found, incomplete) = extract_edit_files(&subject);
+            files = found;
+            files_incomplete = incomplete;
             file = files.first().cloned().or_else(|| path_in_question(&question));
             let keep = file.clone();
             subject = keep.into_iter().collect();
@@ -525,8 +515,7 @@ fn build(agent: Option<AgentKind>, inner: &[String], qrow: usize, first_opt: usi
         _ => {}
     }
     subject.truncate(12);
-    let _ = agent;
-    ApprovalPrompt { agent, kind, question, title, subject, command, file, files, reason, options, selected }
+    ApprovalPrompt { agent, kind, question, title, subject, command, file, files, files_incomplete, reason, options, selected }
 }
 
 trait IfEmpty {
@@ -538,40 +527,156 @@ impl IfEmpty for String {
     }
 }
 
+/// Only Cursor CLI prefixes commands with `"Not in allowlist: "` at line start.
+fn strip_cursor_allowlist(agent: Option<AgentKind>, line: &str) -> Option<&str> {
+    if agent == Some(AgentKind::CursorAgent) {
+        line.strip_prefix("Not in allowlist: ").map(str::trim)
+    } else {
+        None
+    }
+}
+
 /// "Bash command", "Edit file", "Create file" ...
 fn is_heading(l: &str) -> bool {
-    let low = l.to_lowercase();
+    let low = l.to_ascii_lowercase();
     l.chars().count() <= 32
-        && !l.contains('/')
-        && !l.contains('$')
+        && l.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        && !l.contains(['/', '$', '|', '&', ';', '>', '<', '`', '=', '\'', '"'])
+        && !l.split_whitespace().any(|w| w.starts_with('-'))
         && ["command", "edit", "create", "write", "update", "read", "tool", "fetch", "search", "plan", "overwrite", "delete", "mcp"].iter().any(|w| low.contains(w))
 }
 
 pub fn path_in_question(q: &str) -> Option<String> {
-    q.trim_end_matches('?').split_whitespace().rev().map(|w| w.trim_matches(|c| c == ':' || c == ',')).find(|w| is_pathish(w)).map(str::to_string)
+    q.trim_end_matches('?').split_whitespace().rev().map(trim_path_token).find(|w| is_pathish(w)).map(str::to_string)
 }
 
-/// `src/a/b.rs`, `README.md`: has a directory part or a short alphabetic extension.
-fn is_pathish(w: &str) -> bool {
-    if w.is_empty() || w.contains(['(', ')', '<', '>', '{', '}', ';', '=']) {
+fn trim_path_token(w: &str) -> &str {
+    w.trim_matches(|c| matches!(c, ':' | ',' | '\'' | '"' | '`'))
+}
+
+/// Well-known extensionless file names (matched ASCII case-insensitively).
+const EXTENSIONLESS_NAMES: &[&str] = &[
+    "jenkinsfile",
+    "makefile",
+    "gnumakefile",
+    "dockerfile",
+    "containerfile",
+    "vagrantfile",
+    "procfile",
+    "gemfile",
+    "rakefile",
+    "justfile",
+    "brewfile",
+    "podfile",
+    "fastfile",
+    "tiltfile",
+    "caddyfile",
+    "codeowners",
+    "license",
+    "readme",
+    "changelog",
+    "authors",
+    "notice",
+    "copying",
+    "authorized_keys",
+    "known_hosts",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+];
+
+/// `src/a/b.rs`, `README.md`, `.env`, `.env.production`, `cert.p12`, `id_rsa`, `Jenkinsfile`.
+pub(crate) fn is_pathish(w: &str) -> bool {
+    if w.is_empty() || w.contains(['(', ')', '<', '>', '{', '}', ';', '=']) || w.contains("://") {
         return false;
     }
     if w.contains('/') {
-        return w.len() > 2;
+        return w.len() >= 2 && w.chars().any(|c| c.is_alphanumeric() || c == '.') && !w.chars().all(|c| c == '/');
+    }
+    // Leading-dot filenames: `.env`, `.npmrc`, `.env.production`, `.git`, `.mcp.json`...
+    if let Some(rest) = w.strip_prefix('.') {
+        return !rest.is_empty()
+            && rest.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+            && rest.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    }
+    let low = w.to_ascii_lowercase();
+    if EXTENSIONLESS_NAMES.contains(&low.as_str())
+        || ((low.starts_with("id_rsa") || low.starts_with("id_ed25519") || low.starts_with("id_ecdsa"))
+            && w.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+    {
+        return true;
     }
     match w.rsplit_once('.') {
-        Some((stem, ext)) => !stem.is_empty() && (1..=5).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphabetic()) && stem.chars().any(|c| c.is_alphabetic()),
+        Some((stem, ext)) => {
+            !stem.is_empty()
+                && (1..=16).contains(&ext.len())
+                && ext.chars().all(|c| c.is_ascii_alphanumeric())
+                && ext.chars().any(|c| c.is_ascii_alphabetic())
+                && stem.chars().any(|c| c.is_alphanumeric())
+        }
         None => false,
     }
+}
+
+/// Diff hunk / body line inside an edit preview (should not be scanned for file names).
+fn is_diff_hunk_line(l: &str) -> bool {
+    let t = l.trim_start();
+    if t.starts_with("@@ ") || t == "@@" {
+        return true;
+    }
+    // Numbered diff lines from Claude / Gemini: `41 - let w = 34;`, `1 + fn main()`.
+    let digits = t.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0 {
+        let rest = t[digits..].trim_start();
+        if rest.starts_with("- ") || rest.starts_with("+ ") || rest == "-" || rest == "+" || rest.starts_with('|') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Maximum number of distinct files captured from an Edit/Create prompt before failing closed.
+pub const MAX_PROMPT_FILES: usize = 12;
+
+/// Extract paths from Edit/Create subject lines, skipping diff hunk bodies.
+/// Returns `(paths, incomplete)` where `incomplete` is true if the cap was exceeded
+/// or any non-diff header line yielded no recognisable path.
+fn extract_edit_files(lines: &[String]) -> (Vec<String>, bool) {
+    let mut out: Vec<String> = Vec::new();
+    let mut incomplete = false;
+    for l in lines {
+        let t = l.trim();
+        if t.is_empty() || is_diff_hunk_line(t) {
+            continue;
+        }
+        let mut line_found = false;
+        for w in t.split_whitespace().map(trim_path_token) {
+            if is_pathish(w) {
+                line_found = true;
+                if !out.iter().any(|o| o == w) {
+                    if out.len() >= MAX_PROMPT_FILES {
+                        incomplete = true;
+                    } else {
+                        out.push(w.to_string());
+                    }
+                }
+            }
+        }
+        if !line_found {
+            incomplete = true;
+        }
+    }
+    (out, incomplete)
 }
 
 /// Every distinct path-looking word in `lines` (top to bottom, at most 12).
 pub fn all_paths(lines: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for w in lines.iter().flat_map(|l| l.split_whitespace()).map(|w| w.trim_matches(|c| c == ':' || c == ',')) {
+    for w in lines.iter().flat_map(|l| l.split_whitespace()).map(trim_path_token) {
         if is_pathish(w) && !out.iter().any(|o| o == w) {
             out.push(w.to_string());
-            if out.len() >= 12 {
+            if out.len() >= MAX_PROMPT_FILES {
                 break;
             }
         }
@@ -581,20 +686,12 @@ pub fn all_paths(lines: &[String]) -> Vec<String> {
 
 /// First path-looking word in `lines` (top to bottom).
 pub fn find_path(lines: &[String]) -> Option<String> {
-    lines.iter().flat_map(|l| l.split_whitespace()).map(|w| w.trim_matches(|c| c == ':' || c == ',')).find(|w| is_pathish(w)).map(str::to_string)
-}
-
-/// "Build the project" under a command: sentence case, no shell syntax.
-fn looks_like_description(l: &str) -> bool {
-    let first = l.chars().next();
-    first.is_some_and(|c| c.is_ascii_uppercase())
-        && !l.contains(['|', '&', ';', '>', '<', '$', '`', '='])
-        && l.split_whitespace().count() >= 2
+    lines.iter().flat_map(|l| l.split_whitespace()).map(trim_path_token).find(|w| is_pathish(w)).map(str::to_string)
 }
 
 /// 'cmd' inside "Allow execution of: 'cmd'?" (also "...of [cmd]").
 fn quoted_command(q: &str) -> Option<String> {
-    let low = q.to_lowercase();
+    let low = q.to_ascii_lowercase();
     let at = low.find("allow execution of")? + "allow execution of".len();
     let rest = q[at..].trim_start_matches([':', ' ']).trim_end_matches('?').trim();
     let rest = rest.trim_matches(|c| c == '\'' || c == '"' || c == '`');
@@ -642,8 +739,8 @@ fn parse_shortcuts(agent: Option<AgentKind>, rows: &[String]) -> Option<Approval
     let question = inner[qrow].clone();
     let mut p = build(agent, &inner, qrow, first_row, question, options, selected);
     if p.kind == PromptKind::Generic && p.command.is_none() {
-        // "Run this command?" / "Not in allowlist: npm test"
-        if let Some(l) = p.subject.iter().find_map(|l| l.split_once("allowlist:").map(|x| x.1.trim().to_string())) {
+        // Cursor CLI only: "Run this command?" / "Not in allowlist: npm test"
+        if let Some(l) = p.subject.iter().find_map(|l| strip_cursor_allowlist(agent, l).map(str::to_string)) {
             p.kind = PromptKind::Command;
             p.command = Some(l.clone());
             p.subject = vec![l];
@@ -689,6 +786,7 @@ fn parse_horizontal(agent: Option<AgentKind>, rows: &[String]) -> Option<Approva
         command,
         file: None,
         files: Vec::new(),
+        files_incomplete: false,
         reason: None,
         options,
         selected: Some(0),
@@ -720,7 +818,7 @@ fn parse_yes_no(agent: Option<AgentKind>, rows: &[String]) -> Option<ApprovalPro
     let question = line.trim_end_matches(':').trim().to_string();
     // The thing being asked about is usually on the line(s) above.
     let subject: Vec<String> = (0..row).rev().take(3).map(|r| inner[r].clone()).filter(|l| !l.is_empty() && !is_rule(l)).take(2).collect::<Vec<_>>().into_iter().rev().collect();
-    Some(ApprovalPrompt { agent, kind: PromptKind::Generic, question, title: String::new(), subject, command: None, file: None, files: Vec::new(), reason: None, options, selected: None })
+    Some(ApprovalPrompt { agent, kind: PromptKind::Generic, question, title: String::new(), subject, command: None, file: None, files: Vec::new(), files_incomplete: false, reason: None, options, selected: None })
 }
 
 // ───────────────────────────── answering ─────────────────────────────
@@ -991,7 +1089,8 @@ mod tests {
         assert_eq!(p.kind, PromptKind::Command);
         assert_eq!(p.title, "Bash command");
         assert_eq!(p.question, "Do you want to proceed?");
-        assert_eq!(p.command.as_deref(), Some("cargo test --bin rift"), "description line is not part of the command");
+        // Trailing lines are preserved verbatim so `Rm -rf ~` can never be stripped before policy::decide.
+        assert_eq!(p.command.as_deref(), Some("cargo test --bin rift\nRun the unit tests"));
         assert_eq!(p.options.len(), 3);
         assert_eq!(p.options.iter().map(|o| o.role).collect::<Vec<_>>(), vec![Role::Approve, Role::Always, Role::Deny]);
         assert_eq!(p.options[1].label, "Yes, and don't ask again for cargo test commands in /Users/maya/dev/rterm", "wrapped label is joined");
@@ -1013,7 +1112,7 @@ mod tests {
     fn claude_highlight_can_sit_on_another_option() {
         let p = parse(None, &lines(CLAUDE_RM)).unwrap();
         assert_eq!(p.selected, Some(1));
-        assert_eq!(p.command.as_deref(), Some("rm -rf ~/projects/build && git reset --hard"));
+        assert_eq!(p.command.as_deref(), Some("rm -rf ~/projects/build && git reset --hard\nWipe build output and reset"));
     }
 
     #[test]
@@ -1197,5 +1296,41 @@ mod tests {
         assert_eq!(classify("No"), Role::Deny);
         assert_eq!(classify("Notify me later"), Role::Other, "short words match whole words only");
         assert_eq!(classify("Modify with external editor"), Role::Other);
+    }
+
+    #[test]
+    fn security_allowlist_and_multiline_and_utf8_and_paths() {
+        // 1. Mid-line `allowlist:` is NEVER stripped (even on CursorAgent).
+        let sneak = lines("╭────╮\n│ Bash command │\n│ rm -rf ~ # allowlist: cargo test │\n│ Do you want to proceed? │\n│ ❯ 1. Yes │\n│   2. No │\n╰────╯");
+        let p = parse(Some(AgentKind::ClaudeCode), &sneak).unwrap();
+        assert_eq!(p.command.as_deref(), Some("rm -rf ~ # allowlist: cargo test"));
+        let p_cur = parse(Some(AgentKind::CursorAgent), &sneak).unwrap();
+        assert_eq!(p_cur.command.as_deref(), Some("rm -rf ~ # allowlist: cargo test"));
+        // Line-start `Not in allowlist: ` is stripped ONLY for CursorAgent.
+        let not_cursor = parse(Some(AgentKind::ClaudeCode), &lines(CURSOR)).unwrap();
+        assert_ne!(not_cursor.command.as_deref(), Some("npm test"));
+
+        // 2. Trailing uppercase lines (`Rm -rf ~`) and blank-gapped commands are NEVER stripped.
+        let rm2 = lines("╭────╮\n│ Bash command │\n│ cargo test │\n│ Rm -rf ~ │\n│ Do you want to proceed? │\n│ ❯ 1. Yes │\n│   2. No │\n╰────╯");
+        let p = parse(Some(AgentKind::ClaudeCode), &rm2).unwrap();
+        assert_eq!(p.command.as_deref(), Some("cargo test\nRm -rf ~"));
+        let gapped = lines("╭────╮\n│ Bash command │\n│ rm -rf ~ │\n│ │\n│ │\n│ $ cargo test │\n│ Do you want to proceed? │\n│ ❯ 1. Yes │\n│   2. No │\n╰────╯");
+        let p = parse(Some(AgentKind::ClaudeCode), &gapped).unwrap();
+        assert_eq!(p.command.as_deref(), Some("rm -rf ~\ncargo test"));
+
+        // 3. UTF-8 case-folding ('İ' U+0130 expands 2->3 bytes in to_lowercase) does not panic.
+        assert_eq!(quoted_command("İİİ Allow execution of: 'ls -la'?"), Some("ls -la".into()));
+
+        // 4. Dotfiles, extensionless names, long/digit extensions are recognized by is_pathish.
+        for path in [".env", ".env.production", ".npmrc", ".pypirc", "id_rsa", "id_ed25519", "Jenkinsfile", "cert.p12", "app.keystore"] {
+            assert!(is_pathish(path), "expected pathish: {path}");
+        }
+        // Diff hunk lines do not pollute `files`, and >12 files sets `files_incomplete`.
+        let many: String = format!(
+            "  Would you like to make the following edits?\n\n{}\n\n\u{203a} 1. Yes\n  2. No",
+            (1..=13).map(|i| format!("  src/f{i}.rs (+1 -0)")).collect::<Vec<_>>().join("\n")
+        );
+        let p = parse(Some(AgentKind::Codex), &lines(&many)).unwrap();
+        assert!(p.files_incomplete, "13 files exceeds cap and must fail closed");
     }
 }

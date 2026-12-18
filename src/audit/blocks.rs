@@ -56,7 +56,7 @@ fn fold_view_and_navigation_offsets() {
     loop {
         let v = view::build_view(total, t.rows, off, &folds);
         for r in &v {
-            match r { view::ViewRow::Line(l) => seen[*l] += 1, view::ViewRow::Folded { start, hidden, .. } => for l in *start..*start + *hidden { seen[l] += 1 } }
+            match r { view::ViewRow::Line(l) => seen[*l] += 1, view::ViewRow::Folded { start, hidden, .. } => for cell in &mut seen[*start..*start + *hidden] { *cell += 1 } }
         }
         if v.first().map(|r| r.abs()) == Some(0) { break; }
         off += 1;

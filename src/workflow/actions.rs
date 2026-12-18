@@ -2,7 +2,9 @@
 //! ask the AI to judge. Every destructive step goes through `ui/confirm.rs`
 //! first and the git work runs on background threads.
 
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use super::bestof::{self, CandState, Cmd, Phase, TestStatus};
 use super::gitops::{self, DiscardItem, MergePlan};
@@ -199,10 +201,34 @@ pub(crate) fn run_best_cmds(app: &mut App, id: u64, cmds: Vec<Cmd>) {
                 });
             }
             Cmd::Tests(i) => {
-                let Some((dir, cmd)) = best_mut(app, id).and_then(|b| b.sm.cands.get(i).map(|c| (c.dir.clone(), b.sm.test_cmd.clone()))) else { continue };
+                let Some((dir, cmd, cancel, running)) = best_mut(app, id).and_then(|b| {
+                    let dir = b.sm.cands.get(i)?.dir.clone();
+                    let cmd = b.sm.test_cmd.clone();
+                    if b.test_cancels.len() <= i {
+                        b.test_cancels.resize_with(i + 1, || Arc::new(AtomicBool::new(false)));
+                    }
+                    if b.test_running.len() <= i {
+                        b.test_running.resize_with(i + 1, || Arc::new(AtomicBool::new(false)));
+                    }
+                    b.test_cancels[i].store(true, Ordering::Relaxed);
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    b.test_cancels[i] = cancel.clone();
+                    let running = Arc::new(AtomicBool::new(true));
+                    b.test_running[i] = running.clone();
+                    Some((dir, cmd, cancel, running))
+                }) else {
+                    continue;
+                };
                 let tx = app.workflows.tx.clone();
                 std::thread::spawn(move || {
-                    let status = gitops::run_tests(&dir, &cmd, Duration::from_secs(20 * 60));
+                    struct RunningGuard(Arc<AtomicBool>);
+                    impl Drop for RunningGuard {
+                        fn drop(&mut self) {
+                            self.0.store(false, Ordering::Release);
+                        }
+                    }
+                    let _guard = RunningGuard(running);
+                    let status = gitops::run_tests_cancellable(&dir, &cmd, Duration::from_secs(20 * 60), &cancel);
                     let _ = tx.send(JobMsg::CandTests { run: id, idx: i, status });
                     crate::wake::wake();
                 });
@@ -351,10 +377,19 @@ pub fn resolve_confirm(app: &mut App, wf: WfConfirm, choice: Option<usize>) {
                 say(app, run, Tone::Neutral, "Nothing was removed");
                 return;
             }
-            let Some((repo, panes)) = best_mut(app, run).map(|b| {
+            let Some((repo, panes, active_tests)) = best_mut(app, run).map(|b| {
                 b.busy = Some("Removing candidates".into());
+                let mut active_tests = Vec::new();
+                for (i, _) in &items {
+                    if let Some(c) = b.test_cancels.get(*i) {
+                        c.store(true, Ordering::Relaxed);
+                    }
+                    if let Some(r) = b.test_running.get(*i) {
+                        active_tests.push(r.clone());
+                    }
+                }
                 let panes: Vec<usize> = items.iter().filter_map(|(i, _)| b.sm.cands.get(*i).and_then(|c| c.pane)).collect();
-                (b.sm.repo.clone(), panes)
+                (b.sm.repo.clone(), panes, active_tests)
             }) else {
                 return;
             };
@@ -366,6 +401,11 @@ pub fn resolve_confirm(app: &mut App, wf: WfConfirm, choice: Option<usize>) {
             }
             let tx = app.workflows.tx.clone();
             std::thread::spawn(move || {
+                // Wait briefly for cancelled test subprocesses to exit before deleting their worktrees.
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while active_tests.iter().any(|r| r.load(Ordering::Acquire)) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
                 let list: Vec<DiscardItem> = items.iter().map(|(_, it)| it.clone()).collect();
                 let outcome = gitops::execute_discard(&repo, &list);
                 let results = items.iter().zip(outcome).map(|((i, _), (label, r))| (*i, label, r)).collect();

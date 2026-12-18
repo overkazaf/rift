@@ -14,7 +14,22 @@ pub struct Preferences {
     copy_on_select: bool,
     scroll_on_input: bool,
     cursor_blink: bool,
+    dirty: bool,
+    hover_tab: Option<usize>,
+    hover_row: Option<usize>,
+    hover_btn: Option<(usize, i32)>,
     layout: RefCell<PrefsLayout>,
+}
+
+#[allow(dead_code)]
+#[derive(Default, Clone)]
+struct PrefsRowRect {
+    idx: usize,
+    row: Rect,
+    dec: Option<Rect>,
+    inc: Option<Rect>,
+    val: Option<Rect>,
+    editable: bool,
 }
 
 #[allow(dead_code)]
@@ -22,7 +37,7 @@ pub struct Preferences {
 struct PrefsLayout {
     panel: Rect,
     tab_rects: Vec<Rect>,
-    row_rects: Vec<(usize, Rect)>,
+    row_rects: Vec<PrefsRowRect>,
 }
 
 struct Section {
@@ -111,6 +126,10 @@ impl Preferences {
             copy_on_select: !cfg!(target_os = "macos"),
             scroll_on_input: true,
             cursor_blink: false,
+            dirty: false,
+            hover_tab: None,
+            hover_row: None,
+            hover_btn: None,
             layout: RefCell::new(PrefsLayout::default()),
         };
         p.sync_from_config(config, &Keymap::default(), "softbuffer (CPU)");
@@ -268,11 +287,17 @@ impl Preferences {
                     PrefItem::Info { label: "Renderer", value: renderer_label.to_string() },
                     PrefItem::Info { label: "Font", value: font_label },
                     PrefItem::Info { label: "Language", value: "Rust".into() },
-                    PrefItem::Info { label: "Config", value: "~/.config/rift/config.toml".into() },
+                    PrefItem::Info {
+                        label: "Config",
+                        value: crate::config::rift_dir()
+                            .map(|d| d.join("config.toml").display().to_string())
+                            .unwrap_or_else(|| "~/.config/rift/config.toml".into()),
+                    },
                 ],
             },
         ];
 
+        self.dirty = false;
         if self.active_section >= self.sections.len() {
             self.active_section = 0;
         }
@@ -334,8 +359,68 @@ impl Preferences {
                 self.active_item = 0;
                 None
             }
-            PrefsKey::Save => Some(PrefsChange::SaveConfig),
+            PrefsKey::ShiftTab => {
+                let n = self.sections.len();
+                self.active_section = if self.active_section == 0 { n - 1 } else { self.active_section - 1 };
+                self.active_item = 0;
+                None
+            }
+            PrefsKey::Save => {
+                self.dirty = false;
+                Some(PrefsChange::SaveConfig)
+            }
         }
+    }
+
+    /// Last rendered panel rectangle (for accurate backdrop hit-testing).
+    #[allow(dead_code)]
+    pub fn panel_rect(&self) -> Rect {
+        self.layout.borrow().panel
+    }
+
+    /// Whether any setting has been modified since the last save / sync.
+    #[allow(dead_code)]
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Mark settings clean after saving externally.
+    #[allow(dead_code)]
+    pub fn mark_saved(&mut self) {
+        self.dirty = false;
+    }
+
+    /// Update hover state from mouse coordinates. Returns `(changed, over_interactive)`
+    /// so callers can redraw on change and show a `Pointer` cursor over controls.
+    #[allow(dead_code)]
+    pub fn handle_mouse_move(&mut self, x: usize, y: usize) -> (bool, bool) {
+        if !self.visible {
+            return (false, false);
+        }
+        let l = self.layout.borrow().clone();
+        let next_tab = l.tab_rects.iter().position(|r| r.w > 0 && r.contains(x, y));
+        let mut next_row = None;
+        let mut next_btn = None;
+        let mut interactive = next_tab.is_some();
+        for rr in &l.row_rects {
+            if rr.row.contains(x, y) {
+                next_row = Some(rr.idx);
+                if rr.editable {
+                    interactive = true;
+                    if rr.dec.is_some_and(|r| r.contains(x, y)) {
+                        next_btn = Some((rr.idx, -1));
+                    } else if rr.inc.is_some_and(|r| r.contains(x, y)) {
+                        next_btn = Some((rr.idx, 1));
+                    }
+                }
+                break;
+            }
+        }
+        let changed = next_tab != self.hover_tab || next_row != self.hover_row || next_btn != self.hover_btn;
+        self.hover_tab = next_tab;
+        self.hover_row = next_row;
+        self.hover_btn = next_btn;
+        (changed, interactive)
     }
 
     /// Mouse wheel scrolling inside the active section list.
@@ -371,20 +456,27 @@ impl Preferences {
             return Some(PrefsChange::Closed);
         }
         for (i, r) in l.tab_rects.iter().enumerate() {
-            if r.contains(x, y) && i < self.sections.len() {
+            if r.w > 0 && r.contains(x, y) && i < self.sections.len() {
                 self.active_section = i;
                 self.active_item = 0;
                 return None;
             }
         }
-        for (idx, r) in &l.row_rects {
-            if r.contains(x, y) {
-                let was_selected = self.active_item == *idx;
-                self.active_item = *idx;
-                if was_selected || x >= r.x + r.w * 45 / 100 {
-                    let mid = r.x + r.w * 72 / 100;
-                    let delta = if x < mid && x >= r.x + r.w * 45 / 100 { -1 } else { 1 };
-                    return self.adjust_current(delta);
+        for rr in &l.row_rects {
+            if rr.row.contains(x, y) {
+                let was_selected = self.active_item == rr.idx;
+                self.active_item = rr.idx;
+                if !rr.editable {
+                    return None;
+                }
+                if rr.dec.is_some_and(|r| r.contains(x, y)) {
+                    return self.adjust_current(-1);
+                }
+                if rr.inc.is_some_and(|r| r.contains(x, y)) {
+                    return self.adjust_current(1);
+                }
+                if was_selected || rr.val.is_some_and(|r| r.contains(x, y)) {
+                    return self.adjust_current(1);
                 }
                 return None;
             }
@@ -394,7 +486,7 @@ impl Preferences {
 
     fn adjust_current(&mut self, delta: i32) -> Option<PrefsChange> {
         let item = &mut self.sections[self.active_section].items[self.active_item];
-        match item {
+        let change = match item {
             PrefItem::ThemeSelect { current, options, .. } => {
                 let idx = options.iter().position(|&o| o == current.as_str()).unwrap_or(0);
                 let new_idx = (idx as i32 + delta).rem_euclid(options.len() as i32) as usize;
@@ -455,7 +547,11 @@ impl Preferences {
                 Some(PrefsChange::ShiftEnterChanged(*current))
             }
             PrefItem::Info { .. } => None,
+        };
+        if change.is_some() {
+            self.dirty = true;
         }
+        change
     }
 
     pub fn render(
@@ -479,21 +575,22 @@ impl Preferences {
         let want = cx.title_h() + cx.footer_h() + 2 * tk.sp.md + (max_rows + 1) * tk.row_h + tk.sp.sm;
         let rect = cx.centered_cols(76, want);
         let section = &self.sections[self.active_section];
-        let spec = PanelSpec::new("Preferences")
-            .sub(section.name)
-            .hints(&[("Up/Down", "select"), ("Left/Right", "change"), ("Tab", "section"), ("S", "save"), ("Esc", "close")]);
+        let read_only = section.items.iter().all(|it| matches!(it, PrefItem::Info { .. }));
+        let hints: &[(&str, &str)] = if read_only {
+            &[("Up/Down", "scroll"), ("Tab", "section"), ("S", "save"), ("Esc", "close")]
+        } else {
+            &[("Up/Down", "select"), ("Left/Right", "change"), ("Tab", "section"), ("S", "save"), ("Esc", "close")]
+        };
+        let mut spec = PanelSpec::new("Preferences").sub(section.name).hints(hints);
+        if self.dirty {
+            spec = spec.badge("UNSAVED", Tone::Warning);
+        } else if read_only {
+            spec = spec.badge("INFO", Tone::Neutral);
+        }
         let body = cx.panel(rect, &spec);
 
         let names: Vec<&str> = self.sections.iter().map(|s| s.name).collect();
-        cx.tabs(body.x, body.y, body.w, &names, self.active_section);
-        // Compute clickable tab rects matching `Ctx::tabs` spacing.
-        let mut tab_rects = Vec::with_capacity(names.len());
-        let mut tx = body.x;
-        for name in &names {
-            let tw = cx.tw(name) + 2 * tk.sp.md;
-            tab_rects.push(Rect::new(tx, body.y, tw, tk.row_h));
-            tx += tw + tk.sp.xs;
-        }
+        let tab_rects = cx.tabs_with_rects(body.x, body.y, body.w, &names, self.active_section, self.hover_tab);
         cx.divider(body.x, body.y + tk.row_h, body.w);
 
         let list = Rect::new(body.x, body.y + tk.row_h + tk.sp.sm, body.w, body.h.saturating_sub(tk.row_h + tk.sp.sm));
@@ -504,12 +601,64 @@ impl Preferences {
         let value_x = list.x + rw * 45 / 100;
         let mut row_rects = Vec::with_capacity(vis);
 
+        // Draw a `< value >` stepper and return `(dec_rect, inc_rect, full_val_rect)`.
+        let draw_stepper = |cx: &mut Ctx<'_>,
+                            row_idx: usize,
+                            x: usize,
+                            y: usize,
+                            max_w: usize,
+                            val_text: &str,
+                            selected: bool,
+                            hover_btn: Option<(usize, i32)>|
+         -> (Option<Rect>, Option<Rect>, Option<Rect>) {
+            let tk = cx.tk;
+            let btn_w = tk.cw + 2 * tk.sp.xs;
+            let gap = tk.sp.xs;
+            let val_max_w = max_w.saturating_sub(2 * btn_w + 2 * gap);
+            let shown = super::kit::ellipsize(val_text, cx.cols(val_max_w));
+            let shown_w = cx.tw(&shown);
+
+            let dec_r = Rect::new(x, y, btn_w.min(max_w), tk.row_h);
+            let dec_hot = hover_btn == Some((row_idx, -1));
+            if dec_hot {
+                cx.fill_rrect(dec_r.inset(0, tk.scale), tk.radius_sm, tk.elevated);
+            }
+            cx.text_center(dec_r.x, cx.text_y(y, tk.row_h), dec_r.w, "<", if dec_hot || selected { tk.accent } else { tk.text_muted });
+
+            let vx = dec_r.right() + gap;
+            let vc = if selected { tk.accent } else { tk.text };
+            if vx < x + max_w {
+                cx.line_fit(vx, y, (x + max_w).saturating_sub(vx), &shown, vc);
+            }
+
+            let ix = vx + shown_w + gap;
+            let inc_r = if ix + tk.cw <= x + max_w {
+                let r = Rect::new(ix, y, btn_w.min((x + max_w).saturating_sub(ix)), tk.row_h);
+                let inc_hot = hover_btn == Some((row_idx, 1));
+                if inc_hot {
+                    cx.fill_rrect(r.inset(0, tk.scale), tk.radius_sm, tk.elevated);
+                }
+                cx.text_center(r.x, cx.text_y(y, tk.row_h), r.w, ">", if inc_hot || selected { tk.accent } else { tk.text_muted });
+                Some(r)
+            } else {
+                None
+            };
+            let full_end = inc_r.map_or(vx + shown_w, |r| r.right());
+            (Some(dec_r), inc_r, Some(Rect::new(x, y, full_end.saturating_sub(x), tk.row_h)))
+        };
+
         for (n, item) in section.items.iter().skip(scroll).take(vis).enumerate() {
             let i = scroll + n;
             let row = Rect::new(list.x, list.y + n * tk.row_h, rw, tk.row_h);
-            row_rects.push((i, row));
+            let editable = !matches!(item, PrefItem::Info { .. });
             let selected = i == self.active_item;
-            cx.row_bg(row, selected, false);
+            let hovered = self.hover_row == Some(i);
+            if editable {
+                cx.row_bg(row, selected, hovered);
+            } else if selected || hovered {
+                // Subtler highlight on read-only Info rows so they look distinct from editable rows.
+                cx.fill_rrect(row, tk.radius_sm, tk.surface_alt);
+            }
 
             let label_x = row.x + tk.sp.md + 2 * tk.scale;
             let value_w = row.right().saturating_sub(value_x + tk.sp.md);
@@ -522,39 +671,45 @@ impl Preferences {
                 | PrefItem::ShiftEnterMode { label, .. }
                 | PrefItem::Info { label, .. } => *label,
             };
-            let label_color = if selected { tk.text } else { tk.text_muted };
+            let label_color = if selected && editable {
+                tk.text
+            } else {
+                tk.text_muted
+            };
             cx.line_fit(label_x, row.y, value_x.saturating_sub(label_x + tk.sp.md), label, label_color);
 
-            let adj_color = if selected { tk.accent } else { tk.text };
-            match item {
+            let (dec, inc, val) = match item {
                 PrefItem::ThemeSelect { current, .. } => {
-                    cx.line_fit(value_x, row.y, value_w, &format!("< {} >", current), adj_color);
+                    draw_stepper(&mut cx, i, value_x, row.y, value_w, current, selected, self.hover_btn)
                 }
                 PrefItem::FontSize { label, current, .. } => {
-                    let val = if *label == "Opacity" {
-                        format!("< {:.0}% >", current * 100.0)
+                    let v = if *label == "Opacity" {
+                        format!("{:.0}%", current * 100.0)
                     } else {
-                        format!("< {:.0}px >", current)
+                        format!("{:.0}px", current)
                     };
-                    cx.line_fit(value_x, row.y, value_w, &val, adj_color);
+                    draw_stepper(&mut cx, i, value_x, row.y, value_w, &v, selected, self.hover_btn)
                 }
                 PrefItem::Number { current, .. } => {
-                    cx.line_fit(value_x, row.y, value_w, &format!("< {} >", current), adj_color);
+                    draw_stepper(&mut cx, i, value_x, row.y, value_w, &current.to_string(), selected, self.hover_btn)
                 }
                 PrefItem::Toggle { current, .. } => {
                     let (t, tone) = if *current { ("ON", Tone::Success) } else { ("OFF", Tone::Neutral) };
-                    cx.badge_line(value_x, row.y, t, tone);
+                    let bw = cx.badge_line(value_x, row.y, t, tone);
+                    (None, None, Some(Rect::new(value_x, row.y, bw, tk.row_h)))
                 }
                 PrefItem::OptionMeta { current, .. } => {
-                    cx.line_fit(value_x, row.y, value_w, &format!("< {} >", option_meta_label(*current)), adj_color);
+                    draw_stepper(&mut cx, i, value_x, row.y, value_w, option_meta_label(*current), selected, self.hover_btn)
                 }
                 PrefItem::ShiftEnterMode { current, .. } => {
-                    cx.line_fit(value_x, row.y, value_w, &format!("< {} >", shift_enter_label(*current)), adj_color);
+                    draw_stepper(&mut cx, i, value_x, row.y, value_w, shift_enter_label(*current), selected, self.hover_btn)
                 }
                 PrefItem::Info { value, .. } => {
-                    cx.line_fit(value_x, row.y, value_w, value, tk.text_muted);
+                    cx.line_fit(value_x, row.y, value_w, value, tk.text_faint);
+                    (None, None, None)
                 }
-            }
+            };
+            row_rects.push(PrefsRowRect { idx: i, row, dec, inc, val, editable });
         }
         cx.scrollbar(list, section.items.len(), vis, scroll);
         *self.layout.borrow_mut() = PrefsLayout { panel: rect, tab_rects, row_rects };
@@ -569,6 +724,8 @@ pub enum PrefsKey {
     Enter,
     Escape,
     Tab,
+    #[allow(dead_code)]
+    ShiftTab,
     Save,
 }
 
@@ -644,5 +801,54 @@ mod tests {
         assert_eq!(p.handle_key_ex(PrefsKey::Right), Some(PrefsChange::OptionAsMetaChanged(OptionAsMeta::Right)));
         p.handle_key_ex(PrefsKey::Down); // Shift+Enter
         assert_eq!(p.handle_key_ex(PrefsKey::Right), Some(PrefsChange::ShiftEnterChanged(ShiftEnter::CsiU)));
+        assert!(p.is_dirty());
+        assert_eq!(p.handle_key_ex(PrefsKey::Save), Some(PrefsChange::SaveConfig));
+        assert!(!p.is_dirty());
+        // Shift+Tab cycles sections backward.
+        p.handle_key_ex(PrefsKey::ShiftTab);
+        assert_eq!(p.active_section, 0);
+        p.handle_key_ex(PrefsKey::ShiftTab);
+        assert_eq!(p.active_section, p.sections.len() - 1);
+    }
+
+    #[test]
+    fn tab_and_stepper_hit_testing_match_rendered_geometry() {
+        let cfg = Config { font_size: 15.0, ..Default::default() };
+        let mut p = Preferences::new(&cfg);
+        p.visible = true;
+        let mut font = FontManager::new(&crate::config::find_font_path(), 14.0);
+        let theme = Theme::catppuccin_mocha();
+        let (w, h) = (1000usize, 700usize);
+        let mut buf = vec![0u32; w * h];
+        p.render(&mut buf, w, h, &mut font, &theme);
+
+        let layout = p.layout.borrow().clone();
+        assert_eq!(layout.tab_rects.len(), p.sections.len());
+        // Clicking the center of every rendered tab selects that exact section (no +12*scale drift).
+        for (i, tr) in layout.tab_rects.iter().enumerate() {
+            assert!(tr.w > 0 && tr.h > 0, "tab {i} has empty rect");
+            let res = p.handle_click(tr.x + tr.w / 2, tr.y + tr.h / 2);
+            assert_eq!(res, None);
+            assert_eq!(p.active_section, i, "clicking tab {i} opened wrong section {}", p.active_section);
+        }
+
+        // Switch back to Look (0), re-render, and test Font Size `<` vs `>` buttons.
+        p.active_section = 0;
+        p.render(&mut buf, w, h, &mut font, &theme);
+        let layout = p.layout.borrow().clone();
+        let font_row = layout.row_rects.iter().find(|r| r.idx == 1).expect("font size row");
+        let dec = font_row.dec.expect("< button rect");
+        let inc = font_row.inc.expect("> button rect");
+        assert!(inc.x > dec.right());
+        // Clicking directly on `>` MUST increment (was previously decrementing).
+        assert_eq!(
+            p.handle_click(inc.x + inc.w / 2, inc.y + inc.h / 2),
+            Some(PrefsChange::FontSizeChanged(16.0))
+        );
+        // Clicking directly on `<` MUST decrement.
+        assert_eq!(
+            p.handle_click(dec.x + dec.w / 2, dec.y + dec.h / 2),
+            Some(PrefsChange::FontSizeChanged(15.0))
+        );
     }
 }

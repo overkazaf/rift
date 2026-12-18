@@ -111,22 +111,65 @@ impl Advisor {
         self.rx = Some(rx);
     }
 
+    /// Kick off a background safety review of `cmd`, collecting terminal
+    /// context (`git -C <cwd>` + project files) on the worker thread so the UI
+    /// thread never blocks on subprocess or filesystem I/O.
+    pub fn review_command_in(&mut self, cmd: &str, cwd: Option<String>, config: &LlmConfig) {
+        if !self.enabled {
+            return;
+        }
+        let cmd = cmd.trim().to_string();
+        if cmd.is_empty() {
+            return;
+        }
+
+        self.review = None;
+        self.error = None;
+
+        let config = config.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let ctx = super::context::TermContext::collect_in(cwd.as_deref());
+            let context = format!(
+                "OS: {}, Shell: {}, CWD: {}{}{}",
+                ctx.os,
+                ctx.shell,
+                ctx.cwd,
+                ctx.git_branch.map(|b| format!(", git branch: {b}")).unwrap_or_default(),
+                ctx.project_type.map(|p| format!(", project: {p}")).unwrap_or_default(),
+            );
+            let result = request_review(&config, &cmd, &context);
+            let _ = tx.send(result);
+            crate::wake::wake();
+        });
+        self.rx = Some(rx);
+    }
+
     /// Check for a completed review. Call once per event-loop tick.
     pub fn poll(&mut self) {
         let Some(rx) = &self.rx else { return };
-        if let Ok(result) = rx.try_recv() {
-            match result {
-                Ok(review) => {
-                    self.review = Some(review);
-                    self.error = None;
+        match rx.try_recv() {
+            Ok(result) => {
+                match result {
+                    Ok(review) => {
+                        self.review = Some(review);
+                        self.error = None;
+                    }
+                    Err(e) => {
+                        log::warn!("Advisor: review failed: {e}");
+                        self.error = Some(e);
+                        self.review = None;
+                    }
                 }
-                Err(e) => {
-                    log::warn!("Advisor: review failed: {e}");
-                    self.error = Some(e);
-                    self.review = None;
-                }
+                self.rx = None;
             }
-            self.rx = None;
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                log::warn!("Advisor: review worker disconnected unexpectedly");
+                self.error = Some("Advisor review failed unexpectedly".into());
+                self.review = None;
+                self.rx = None;
+            }
         }
     }
 }
@@ -161,8 +204,54 @@ fn build_prompt(cmd: &str, context: &str) -> String {
     )
 }
 
+fn clean_suggestion(raw: Option<&str>) -> Option<String> {
+    raw.map(|s| s.trim().to_string()).filter(|s| {
+        let lower = s.to_lowercase();
+        !s.is_empty() && lower != "null" && lower != "none" && lower != "n/a"
+    })
+}
+
 fn parse_review(text: &str) -> Result<AdvisorReview, String> {
-    let json = extract_json_object(text)
+    use super::chat::json::Json;
+
+    // Prefer the first valid JSON object parsed by `Json::parse` so prose
+    // placeholders like `{path}` before the JSON never downgrade a `DANGER`
+    // verdict to an empty `CAUTION`.
+    if let Some(obj) = parse_first_valid_json_object(text) {
+        let risk_level = obj
+            .get("risk")
+            .and_then(Json::as_str)
+            .map(RiskLevel::from_label)
+            .unwrap_or(RiskLevel::Caution);
+        let safe = obj
+            .get("safe")
+            .and_then(Json::as_bool)
+            .unwrap_or(matches!(risk_level, RiskLevel::Safe));
+        let notes = obj
+            .get("notes")
+            .and_then(Json::as_arr)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|j| j.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let suggestion = clean_suggestion(obj.get("suggestion").and_then(Json::as_str));
+        return Ok(AdvisorReview {
+            safe,
+            notes,
+            suggestion,
+            risk_level,
+        });
+    }
+
+    // Lenient fallback for slightly malformed JSON (e.g. trailing commas) from
+    // small local models: look for a balanced `{...}` that carries review keys.
+    let json = find_balanced_objects(text)
+        .into_iter()
+        .find(|cand| cand.contains("\"risk\"") || cand.contains("\"safe\""))
+        .or_else(|| extract_json_object(text))
         .ok_or_else(|| format!("Advisor: no JSON object in response: {}", trunc(text, 150)))?;
 
     let risk_level = super::backend::extract_json_string(json, "risk")
@@ -170,12 +259,7 @@ fn parse_review(text: &str) -> Result<AdvisorReview, String> {
         .unwrap_or(RiskLevel::Caution);
     let safe = extract_bool(json, "safe").unwrap_or(matches!(risk_level, RiskLevel::Safe));
     let notes = extract_string_array(json, "notes");
-    let suggestion = super::backend::extract_json_string(json, "suggestion")
-        .map(|s| s.trim().to_string())
-        .filter(|s| {
-            let lower = s.to_lowercase();
-            !s.is_empty() && lower != "null" && lower != "none" && lower != "n/a"
-        });
+    let suggestion = clean_suggestion(super::backend::extract_json_string(json, "suggestion").as_deref());
 
     Ok(AdvisorReview {
         safe,
@@ -185,12 +269,50 @@ fn parse_review(text: &str) -> Result<AdvisorReview, String> {
     })
 }
 
+/// Find the first valid JSON object in `text` via `Json::parse`, preferring an
+/// object that actually contains `"risk"` or `"safe"` over stray `{}` prose.
+fn parse_first_valid_json_object(text: &str) -> Option<super::chat::json::Json> {
+    use super::chat::json::Json;
+    let mut fallback: Option<Json> = None;
+    for cand in find_balanced_objects(text) {
+        if let Some(j @ Json::Obj(_)) = Json::parse(cand) {
+            if j.get("risk").is_some() || j.get("safe").is_some() {
+                return Some(j);
+            }
+            if fallback.is_none() {
+                fallback = Some(j);
+            }
+        }
+    }
+    fallback
+}
+
+/// Yield every balanced `{...}` slice starting at each `{` in `text`,
+/// respecting JSON string literals.
+fn find_balanced_objects(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for (start, ch) in text.char_indices() {
+        if ch != '{' {
+            continue;
+        }
+        if let Some(obj) = extract_json_object_at(&text[start..]) {
+            out.push(obj);
+        }
+    }
+    out
+}
+
 /// Find the first balanced `{...}` object in `text`, ignoring braces inside
-/// string literals. Tolerates markdown fences or stray commentary around
-/// the JSON since it only pays attention to the braces themselves.
+/// string literals.
 fn extract_json_object(text: &str) -> Option<&str> {
     let start = text.find('{')?;
-    let rest = &text[start..];
+    extract_json_object_at(&text[start..])
+}
+
+fn extract_json_object_at(rest: &str) -> Option<&str> {
+    if !rest.starts_with('{') {
+        return None;
+    }
     let mut depth = 0i32;
     let mut in_string = false;
     let mut escape = false;
@@ -224,32 +346,41 @@ fn extract_json_object(text: &str) -> Option<&str> {
 
 fn extract_bool(json: &str, key: &str) -> Option<bool> {
     let pat = format!("\"{key}\"");
-    let pos = json.find(&pat)?;
-    let after = json[pos + pat.len()..]
-        .trim_start()
-        .strip_prefix(':')?
-        .trim_start();
-    if after.starts_with("true") {
-        Some(true)
-    } else if after.starts_with("false") {
-        Some(false)
-    } else {
-        None
+    let mut from = 0;
+    while let Some(pos) = json[from..].find(&pat) {
+        let next = from + pos + pat.len();
+        from = next;
+        let Some(after) = json[next..].trim_start().strip_prefix(':') else {
+            continue;
+        };
+        let after = after.trim_start();
+        if after.starts_with("true") {
+            return Some(true);
+        } else if after.starts_with("false") {
+            return Some(false);
+        }
+        return None;
     }
+    None
 }
 
 fn extract_string_array(json: &str, key: &str) -> Vec<String> {
     let pat = format!("\"{key}\"");
-    let Some(pos) = json.find(&pat) else {
-        return Vec::new();
+    let mut from = 0;
+    let after = loop {
+        let Some(pos) = json[from..].find(&pat) else {
+            return Vec::new();
+        };
+        let next = from + pos + pat.len();
+        from = next;
+        let Some(after) = json[next..].trim_start().strip_prefix(':') else {
+            continue;
+        };
+        let after = after.trim_start();
+        if after.starts_with('[') {
+            break after;
+        }
     };
-    let Some(after) = json[pos + pat.len()..].trim_start().strip_prefix(':') else {
-        return Vec::new();
-    };
-    let after = after.trim_start();
-    if !after.starts_with('[') {
-        return Vec::new();
-    }
 
     // Find the matching closing bracket, respecting string literals, so we
     // don't get tripped up by `]` characters inside note text.
@@ -340,5 +471,43 @@ mod hygiene_tests {
         assert_eq!(r.notes, vec!["危险 😀 ]".to_string()]);
         assert_eq!(r.suggestion.as_deref(), Some("ls 中"));
         assert!(!r.safe);
+    }
+
+    #[test]
+    fn prose_braces_do_not_downgrade_danger_verdict() {
+        let raw = "Warning: running `rm -rf {path}` deletes everything under {dir}!\n\
+                   ```json\n\
+                   {\"safe\": false, \"risk\": \"danger\", \"notes\": [\"deletes root filesystem\"], \"suggestion\": \"rm -ri ./target\"}\n\
+                   ```";
+        let r = parse_review(raw).unwrap();
+        assert_eq!(r.risk_level, RiskLevel::Danger);
+        assert!(!r.safe);
+        assert_eq!(r.notes, vec!["deletes root filesystem".to_string()]);
+        assert_eq!(r.suggestion.as_deref(), Some("rm -ri ./target"));
+    }
+
+    #[test]
+    fn extract_bool_and_array_skip_non_key_occurrences() {
+        // Malformed trailing comma forces lenient fallback; earlier mentions of
+        // `"safe"` and `"notes"` in prose strings must not break extraction.
+        let malformed = r#"{"comment": "not \"safe\" and no \"notes\"", "safe": false, "risk": "danger", "notes": ["destructive",],}"#;
+        let r = parse_review(malformed).unwrap();
+        assert_eq!(r.risk_level, RiskLevel::Danger);
+        assert!(!r.safe);
+        assert_eq!(r.notes, vec!["destructive".to_string()]);
+    }
+
+    #[test]
+    fn poll_handles_disconnected_worker_and_stops_loading() {
+        let mut adv = Advisor::new();
+        adv.enabled = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        adv.rx = Some(rx);
+        assert!(adv.is_loading());
+        drop(tx);
+        adv.poll();
+        assert!(!adv.is_loading(), "disconnected worker must clear rx so UI stops spinning");
+        assert!(adv.error.is_some(), "disconnect must surface an error");
+        assert!(adv.review.is_none());
     }
 }

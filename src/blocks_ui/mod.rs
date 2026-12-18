@@ -75,6 +75,36 @@ impl BlocksUi {
     pub fn active_toast(&self) -> Option<&str> {
         self.toasts.active().map(|t| t.message.as_str())
     }
+
+    /// Clear selection/hover state (e.g. on tab close, pane close, or tab switch).
+    #[allow(dead_code)]
+    pub fn clear_interaction(&mut self) {
+        self.selected = None;
+        self.hover = None;
+    }
+
+    /// Remap stored tab indices after closing tab `closed`.
+    #[allow(dead_code)]
+    pub fn on_tab_closed(&mut self, closed: usize) {
+        if let Some((t, p, b)) = self.selected {
+            self.selected = crate::ui::tabbar::remap_after_close(t, closed).map(|nt| (nt, p, b));
+        }
+        if let Some(h) = self.hover {
+            self.hover = crate::ui::tabbar::remap_after_close(h.tab, closed)
+                .map(|nt| Hover { tab: nt, ..h });
+        }
+    }
+
+    /// Remap stored tab indices after moving a tab from `from` to `to`.
+    #[allow(dead_code)]
+    pub fn on_tab_moved(&mut self, from: usize, to: usize) {
+        if let Some((t, p, b)) = self.selected {
+            self.selected = Some((crate::ui::tabbar::remap_after_move(t, from, to), p, b));
+        }
+        if let Some(h) = self.hover {
+            self.hover = Some(Hover { tab: crate::ui::tabbar::remap_after_move(h.tab, from, to), ..h });
+        }
+    }
 }
 
 /// Block geometry of one pane for the current frame.
@@ -194,90 +224,144 @@ pub fn on_click(app: &mut App) -> bool {
     false
 }
 
+/// Pure key decision for a selected command block (unit-testable without an `App`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectedKeyDecision {
+    /// Deselect block and consume the key (Esc).
+    Dismiss,
+    /// Run a block action (requires primary modifier so bare typing is never hijacked).
+    Action(Button),
+    /// Normal typing key while a block is selected: deselect and pass key through to PTY.
+    DeselectAndPass,
+    /// Unrelated modifier / non-typing key: leave selection alone and pass through.
+    PassThrough,
+}
+
+fn decide_selected_key(
+    key: &Key,
+    super_key: bool,
+    ctrl_key: bool,
+    alt_key: bool,
+    shift_key: bool,
+    is_mac: bool,
+    has_selection: bool,
+) -> SelectedKeyDecision {
+    let no_mod = !super_key && !ctrl_key && !alt_key && !shift_key;
+    if no_mod && matches!(key, Key::Named(NamedKey::Escape)) {
+        return SelectedKeyDecision::Dismiss;
+    }
+    let primary = if is_mac {
+        super_key && !ctrl_key && !alt_key
+    } else {
+        ctrl_key && shift_key && !alt_key && !super_key
+    };
+    if primary {
+        match key {
+            Key::Named(NamedKey::Enter) if !is_mac || !shift_key => {
+                return SelectedKeyDecision::Action(Button::Rerun);
+            }
+            Key::Character(s) if s.eq_ignore_ascii_case("c") && !has_selection => {
+                if is_mac && shift_key {
+                    return SelectedKeyDecision::Action(Button::CopyCmd);
+                }
+                return SelectedKeyDecision::Action(Button::CopyOutput);
+            }
+            _ => {}
+        }
+    }
+    // Any bare typing / editing / whitespace key (including bare r, Enter, Space, f, c, y)
+    // MUST NEVER be hijacked into executing Rerun or folding mid-command: immediately
+    // deselect the block and pass the key straight through to the shell!
+    let plain_typing = !super_key && !ctrl_key && !alt_key;
+    if plain_typing
+        && matches!(
+            key,
+            Key::Character(_)
+                | Key::Named(
+                    NamedKey::Enter
+                        | NamedKey::Space
+                        | NamedKey::Backspace
+                        | NamedKey::Delete
+                        | NamedKey::Tab
+                )
+        )
+    {
+        return SelectedKeyDecision::DeselectAndPass;
+    }
+    SelectedKeyDecision::PassThrough
+}
+
 /// Keyboard shortcuts. Call before the generic Cmd+C handling.
 pub fn on_key(app: &mut App, event: &KeyEvent) -> bool {
     if modal_open(app) {
         return false;
     }
-    let m = app.win.modifiers;
-    let no_mod = !m.super_key() && !m.control_key() && !m.alt_key() && !m.shift_key();
-
-    // Esc deselects a selected block; while a block is explicitly selected via
-    // its gutter bar, single-key block actions (fold / rerun / copy-cmd / copy-out)
-    // operate on it directly.
-    if let Some((tab, pane, block)) = app.win.blocks_ui.selected {
-        if no_mod && matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
-            app.win.blocks_ui.selected = None;
+    // Never intercept keys inside full-screen alt-screen TUI apps (vim, tmux, htop).
+    if app.win.wm.active_pane().terminal.is_alt_screen() {
+        if app.win.blocks_ui.selected.take().is_some() {
             app.request_redraw();
-            return true;
         }
-        if tab == app.win.wm.active_tab && !app.win.selection.active && no_mod {
-            match &event.logical_key {
-                Key::Named(NamedKey::Space) => {
-                    run_button(app, pane, block, Button::Collapse);
-                    app.request_redraw();
-                    return true;
-                }
-                Key::Named(NamedKey::Enter) => {
-                    run_button(app, pane, block, Button::Rerun);
-                    app.request_redraw();
-                    return true;
-                }
-                Key::Character(s) => match s.to_ascii_lowercase().as_str() {
-                    "f" => {
-                        run_button(app, pane, block, Button::Collapse);
-                        app.request_redraw();
-                        return true;
-                    }
-                    "r" => {
-                        run_button(app, pane, block, Button::Rerun);
-                        app.request_redraw();
-                        return true;
-                    }
-                    "c" => {
-                        run_button(app, pane, block, Button::CopyCmd);
-                        app.request_redraw();
-                        return true;
-                    }
-                    "y" => {
-                        copy_output(app, pane, block);
-                        return true;
-                    }
-                    _ => {}
-                },
-                _ => {}
-            }
-        }
-    }
-
-    if !m.super_key() || m.control_key() || m.alt_key() {
         return false;
     }
-    match &event.logical_key {
-        Key::Named(NamedKey::ArrowUp) if m.shift_key() => jump_block(app, -1),
-        Key::Named(NamedKey::ArrowDown) if m.shift_key() => jump_block(app, 1),
-        Key::Character(s) if s.eq_ignore_ascii_case("c") => {
-            if m.shift_key() {
-                match target_block(app) {
-                    Some((pane, block)) => {
-                        copy_output(app, pane, block);
-                        true
-                    }
-                    None => false,
-                }
-            } else if let (Some((tab, pane, block)), false) = (app.win.blocks_ui.selected, app.win.selection.active) {
-                if tab == app.win.wm.active_tab {
+    let m = app.win.modifiers;
+    let active_tab = app.win.wm.active_tab;
+    let active_pane = app.win.wm.active_tab().active;
+
+    if let Some((tab, pane, block)) = app.win.blocks_ui.selected {
+        // Stale selection on another tab/pane: clear and pass through.
+        if tab != active_tab || pane != active_pane {
+            app.win.blocks_ui.selected = None;
+            app.request_redraw();
+            return false;
+        }
+        match decide_selected_key(
+            &event.logical_key,
+            m.super_key(),
+            m.control_key(),
+            m.alt_key(),
+            m.shift_key(),
+            cfg!(target_os = "macos"),
+            app.win.selection.active,
+        ) {
+            SelectedKeyDecision::Dismiss => {
+                app.win.blocks_ui.selected = None;
+                app.request_redraw();
+                return true;
+            }
+            SelectedKeyDecision::Action(btn) => {
+                run_button(app, pane, block, btn);
+                app.request_redraw();
+                return true;
+            }
+            SelectedKeyDecision::DeselectAndPass => {
+                app.win.blocks_ui.selected = None;
+                app.request_redraw();
+                return false;
+            }
+            SelectedKeyDecision::PassThrough => {}
+        }
+    }
+
+    // Block output copy chord when no text selection is active:
+    // Cmd+Shift+C on macOS (or Ctrl+Alt+C on non-macOS).
+    // Note: block jump (`Cmd+Shift+Up/Down` / `Ctrl+Shift+Up/Down`) is owned by
+    // `ExtendedAction::BlockJumpPrev/Next` in `keymap` so user overrides work.
+    let copy_chord = if cfg!(target_os = "macos") {
+        m.super_key() && m.shift_key() && !m.control_key() && !m.alt_key()
+    } else {
+        m.control_key() && m.alt_key() && !m.super_key() && !m.shift_key()
+    };
+    if copy_chord {
+        if let Key::Character(s) = &event.logical_key {
+            if s.eq_ignore_ascii_case("c") {
+                if let Some((pane, block)) = target_block(app) {
                     copy_output(app, pane, block);
-                    true
-                } else {
-                    false
+                    return true;
                 }
-            } else {
-                false
             }
         }
-        _ => false,
     }
+    false
 }
 
 /// Redraw scheduling: pulsing/live-duration frames while a block runs and
@@ -399,6 +483,7 @@ fn run_button(app: &mut App, pane: usize, block: usize, btn: Button) {
         Button::CopyOutput => copy_output(app, pane, block),
         Button::AskAi => ask_ai_about_block(app, pane, block),
         Button::Rerun => {
+            app.win.blocks_ui.selected = None;
             let (cmd, cwd) = app.win.wm.active_tab().pane(pane).map_or((None, None), |p| {
                 let c = p.terminal.blocks.get(block).filter(|b| !b.running).map(|b| b.command.clone());
                 (c, p.terminal.cwd.clone())
@@ -515,5 +600,47 @@ mod tests {
         let txt = output_text(&t, 0, 2);
         assert_eq!(txt, "abcdef");
         assert_eq!(output_text(&t, 1, 0), "");
+    }
+
+    #[test]
+    fn selected_block_never_hijacks_bare_typing_keys() {
+        // Bare r, Enter, Space, f, c, y MUST deselect and pass through to shell (never Rerun/Collapse!).
+        for key in [
+            Key::Character("r".into()),
+            Key::Character("f".into()),
+            Key::Character("c".into()),
+            Key::Character("y".into()),
+            Key::Named(NamedKey::Enter),
+            Key::Named(NamedKey::Space),
+        ] {
+            assert_eq!(
+                decide_selected_key(&key, false, false, false, false, true, false),
+                SelectedKeyDecision::DeselectAndPass,
+                "bare {key:?} must deselect and pass through"
+            );
+        }
+        // Escape dismisses and consumes.
+        assert_eq!(
+            decide_selected_key(&Key::Named(NamedKey::Escape), false, false, false, false, true, false),
+            SelectedKeyDecision::Dismiss
+        );
+        // Cmd+Enter (macOS) / Ctrl+Shift+Enter (non-macOS) explicitly reruns.
+        assert_eq!(
+            decide_selected_key(&Key::Named(NamedKey::Enter), true, false, false, false, true, false),
+            SelectedKeyDecision::Action(Button::Rerun)
+        );
+        assert_eq!(
+            decide_selected_key(&Key::Named(NamedKey::Enter), false, true, false, true, false, false),
+            SelectedKeyDecision::Action(Button::Rerun)
+        );
+        // Cmd+C (macOS) / Ctrl+Shift+C (non-macOS) copies output when no text selection is active.
+        assert_eq!(
+            decide_selected_key(&Key::Character("c".into()), true, false, false, false, true, false),
+            SelectedKeyDecision::Action(Button::CopyOutput)
+        );
+        assert_eq!(
+            decide_selected_key(&Key::Character("c".into()), false, true, false, true, false, false),
+            SelectedKeyDecision::Action(Button::CopyOutput)
+        );
     }
 }

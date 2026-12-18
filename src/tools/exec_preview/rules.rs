@@ -151,6 +151,9 @@ fn resolve(simple: &Simple) -> Resolved {
             "sudo" => {
                 sudo = true;
                 i = skip_opts(words, i + 1, "ughCDhprtTUR", &["user", "group", "host", "prompt", "role", "type", "close-from", "chdir", "other-user", "command-timeout", "chroot"]);
+                while i < words.len() && is_assignment(&words[i].text) {
+                    i += 1;
+                }
             }
             "doas" => {
                 sudo = true;
@@ -190,7 +193,8 @@ fn resolve(simple: &Simple) -> Resolved {
                 i = skip_opts(words, i + 1, "IJLnPsdEaRS", &["replace", "max-args", "max-procs", "max-lines", "max-chars", "delimiter", "arg-file", "eof"]);
             }
             n if SHELLS.contains(&n) => {
-                // `sh -c 'script'`
+                // `sh -c 'script'`, `bash --norc -c 'script'`, `bash -o pipefail -c 'script'`
+                const SHELL_LONG_WITH_ARG: &[&str] = &["rcfile", "init-file"];
                 let mut k = i + 1;
                 let mut script_at = None;
                 while k < words.len() {
@@ -198,16 +202,27 @@ fn resolve(simple: &Simple) -> Resolved {
                     if t == "--" {
                         break;
                     }
-                    if t.starts_with('-') && t.len() > 1 && !t.starts_with("--") {
-                        if t[1..].contains('c') {
-                            script_at = Some(k + 1);
+                    if let Some(long) = t.strip_prefix("--") {
+                        k += 1;
+                        if !long.contains('=') && SHELL_LONG_WITH_ARG.contains(&long) {
+                            k += 1;
+                        }
+                        continue;
+                    }
+                    if (t.starts_with('-') || t.starts_with('+')) && t.len() > 1 {
+                        let flags = &t[1..];
+                        if t.starts_with('-') && flags.contains('c') {
+                            let extra = usize::from(flags.ends_with('o') || flags.ends_with('O'));
+                            script_at = Some(k + 1 + extra);
                             break;
                         }
                         k += 1;
-                        // `-o option` / `+o option` style values are rare; ignore.
-                    } else {
-                        break;
+                        if flags.ends_with('o') || flags.ends_with('O') {
+                            k += 1;
+                        }
+                        continue;
                     }
+                    break;
                 }
                 let args = words[i + 1..].to_vec();
                 if let Some(s) = script_at.and_then(|k| words.get(k)) {
@@ -503,8 +518,15 @@ const MANY_TARGETS: usize = 50;
 
 impl Eng<'_> {
     fn script(&mut self, s: &Script, depth: usize) {
-        if depth > 10 {
-            return;
+        if s.truncated || depth > 10 {
+            self.out.push(one(
+                Severity::Warning,
+                "Deeply nested shell syntax could not be fully analyzed",
+                "Inspect nested subshells or command substitutions carefully before executing",
+            ));
+            if depth > 10 {
+                return;
+            }
         }
         if !s.skeleton.is_empty() && shell_parse::has_fork_bomb(&s.skeleton) {
             self.out.push(one(
@@ -745,7 +767,14 @@ impl Eng<'_> {
                     j += 1;
                 }
                 let simple = Simple { words: payload, ..Default::default() };
-                if let Some(c) = resolve(&simple).cmd {
+                let resolved = resolve(&simple);
+                for inner_script in &resolved.inner {
+                    let mut sub = Eng { env: self.env, out: Vec::new(), steps: self.steps };
+                    sub.script(inner_script, 1);
+                    self.steps = sub.steps;
+                    inner_found.extend(sub.out);
+                }
+                if let Some(c) = resolved.cmd {
                     if matches!(c.name.as_str(), "rm" | "shred" | "unlink" | "rmdir") {
                         inner_rm = true;
                     }
@@ -1307,6 +1336,9 @@ pub fn flatten(script: &Script) -> Flat {
 }
 
 fn flatten_script(s: &Script, depth: usize, out: &mut Flat, steps: &mut usize) {
+    if s.truncated {
+        out.truncated = true;
+    }
     if depth > 10 {
         out.truncated = true;
         return;

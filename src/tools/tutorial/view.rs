@@ -121,7 +121,7 @@ impl PlayerLayout {
         let header = Rect::new(col_x, top, col_w, header_h);
         let fy = header.bottom() + g_head;
         // Too short a window: the stage gives up its bottom rows first.
-        let room = h.saturating_sub(fy + fixed - header_h - g_head);
+        let room = h.saturating_sub(fy.saturating_add(fixed.saturating_sub(header_h).saturating_sub(g_head)));
         let frame = Rect::new(fx, fy, frame_w, frame_h.min(room.max(strip_h + 2)));
         let strip = Rect::new(fx + 1, fy + 1, sw, strip_h);
         let stage = Rect::new(fx + 1, strip.bottom(), sw, sh);
@@ -138,7 +138,24 @@ fn caption_lh(tk: &Tokens) -> usize {
 
 /// Height of a caption card showing `lines` lines.
 fn caption_card_h(tk: &Tokens, lines: usize) -> usize {
-    lines.max(1) * caption_lh(tk) - tk.sp.xs + 2 * tk.sp.sm + tk.sp.xs
+    (lines.max(1) * caption_lh(tk)).saturating_sub(tk.sp.xs) + 2 * tk.sp.sm + tk.sp.xs
+}
+
+/// Hard cap on offscreen tutorial stage pixel dimensions to prevent OOM
+/// on oversized `.cast` headers or HiDPI/Retina cell scales (~32 MiB max).
+const MAX_STAGE_DIM: usize = 4096;
+const MAX_STAGE_PIXELS: usize = 8 * 1024 * 1024;
+
+fn clamp_stage_dims(sw: usize, sh: usize) -> (usize, usize) {
+    let mut sw = sw.clamp(1, MAX_STAGE_DIM);
+    let mut sh = sh.clamp(1, MAX_STAGE_DIM);
+    if sw.saturating_mul(sh) > MAX_STAGE_PIXELS {
+        sh = (MAX_STAGE_PIXELS / sw).max(1);
+        if sw.saturating_mul(sh) > MAX_STAGE_PIXELS {
+            sw = (MAX_STAGE_PIXELS / sh).max(1);
+        }
+    }
+    (sw, sh)
 }
 
 /// Corner radius of the stage window.
@@ -157,7 +174,8 @@ pub fn draw_player(p: &mut Player, buf: &mut [u32], w: usize, h: usize, renderer
     buf.fill(crate::ui::pack(backdrop.0, backdrop.1, backdrop.2));
     let bg = crate::ui::pack(theme.bg.0, theme.bg.1, theme.bg.2);
 
-    let (sw, sh) = p.world().stage_size();
+    let (raw_sw, raw_sh) = p.world().stage_size();
+    let (sw, sh) = clamp_stage_dims(raw_sw, raw_sh);
     let l = PlayerLayout::compute(w, h, sw, sh, &tk);
     let rad = frame_radius(&tk);
     // Same colour as the tab bar, so title strip + tab bar read as one chrome.
@@ -212,7 +230,7 @@ pub fn draw_player(p: &mut Player, buf: &mut [u32], w: usize, h: usize, renderer
         let card = Rect::new(card_x, l.caption.y, card_w, l.caption.h);
         cx.fill_rrect(card, tk.radius, tk.border);
         cx.fill_rrect(card.inset(1, 1), tk.radius.saturating_sub(1), tk.surface);
-        let text_h = lines * caption_lh(&tk) - tk.sp.xs;
+        let text_h = (lines * caption_lh(&tk)).saturating_sub(tk.sp.xs);
         let text_r = Rect::new(text_x, card.y + card.h.saturating_sub(text_h) / 2, text_w, lines * caption_lh(&tk));
         let bar = Rect::new(card_x + tk.sp.lg, text_r.y + tk.sp.xs, bar_w, text_h.saturating_sub(2 * tk.sp.xs));
         cx.fill_rrect(bar, bar_w / 2, tk.accent);
@@ -242,7 +260,7 @@ pub fn draw_player(p: &mut Player, buf: &mut [u32], w: usize, h: usize, renderer
     // Step ticks on the bar.
     for s in p.steps() {
         let tx = bar.x + ((s / dur) * bar.w as f64) as usize;
-        cx.vline(tx.min(bar.right().saturating_sub(1)), bar.y + bar.h / 2 - (4 * tk.scale).min(bar.h / 2), 8 * tk.scale, tk.text_faint);
+        cx.vline(tx.min(bar.right().saturating_sub(1)), bar.y + (bar.h / 2).saturating_sub((4 * tk.scale).min(bar.h / 2)), 8 * tk.scale, tk.text_faint);
     }
     let hints = if p.finished() { DONE_HINTS } else { PLAY_HINTS };
     centered_hints(&mut cx, w, row1 + tk.row_h + tk.sp.xs, hints);
@@ -298,24 +316,42 @@ fn draw_strip(cx: &mut Ctx, r: Rect, chrome: Rgb, p: &Player, km: &Keymap) {
 /// to the buffer, with the two bottom corners rounded by `rad` (anti-aliased
 /// against what is already there).
 fn blit_rounded(buf: &mut [u32], w: usize, stage: &[u32], sw: usize, x: usize, y: usize, vis_h: usize, rad: usize) {
-    let h = buf.len() / w.max(1);
+    if w == 0 || sw == 0 || vis_h == 0 || x >= w {
+        return;
+    }
+    let h = buf.len() / w;
+    if y >= h {
+        return;
+    }
     let vis_w = sw.min(w.saturating_sub(x));
-    let sh = vis_h;
+    let sh = vis_h.min(stage.len() / sw);
+    if vis_w == 0 || sh == 0 {
+        return;
+    }
+    let rad = rad.min(sw / 2).min(sh / 2);
     let radf = rad as f32;
-    for row in 0..vis_h.min(h.saturating_sub(y)) {
+    for row in 0..sh.min(h.saturating_sub(y)) {
         let o = (y + row) * w + x;
         let src = &stage[row * sw..row * sw + vis_w];
-        let corner_row = rad > 0 && row + rad >= sh;
+        let corner_row = rad > 0 && row.saturating_add(rad) >= sh;
         if !corner_row {
             buf[o..o + vis_w].copy_from_slice(src);
             continue;
         }
+        let cy = sh.saturating_sub(rad) as f32;
+        let right_cx = sw.saturating_sub(rad) as f32;
         for (i, &px) in src.iter().enumerate() {
-            let cx = if i < rad { Some(radf) } else if i + rad >= sw { Some((sw - rad) as f32) } else { None };
+            let cx = if i < rad {
+                Some(radf)
+            } else if i.saturating_add(rad) >= sw {
+                Some(right_cx)
+            } else {
+                None
+            };
             let cov = match cx {
                 None => 1.0,
                 Some(ccx) => {
-                    let (dx, dy) = (i as f32 + 0.5 - ccx, row as f32 + 0.5 - (sh - rad) as f32);
+                    let (dx, dy) = (i as f32 + 0.5 - ccx, row as f32 + 0.5 - cy);
                     (0.5 - ((dx * dx + dy * dy).sqrt() - radf)).clamp(0.0, 1.0)
                 }
             };

@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::bestof::{self, BestOfN};
@@ -203,7 +205,17 @@ fn finish_best_of(app: &mut App, id: u64, ctx: StartCtx, prep: Prep) {
     if refused {
         app.win.blocks_ui.show_toast("Window too small for the whole grid: extra candidates opened in tabs");
     }
-    sm.on_event(bestof::Ev::Opened(uids.clone()));
+    if uids.len() < n {
+        let orphans: Vec<_> = prep.plans.iter().skip(uids.len()).cloned().collect();
+        if !orphans.is_empty() {
+            std::thread::spawn(move || super::gitops::rollback_worktrees(&orphans));
+        }
+    }
+    let open_cmds = sm.on_event(bestof::Ev::Opened(uids.clone()));
+    if !sm.is_active() {
+        super::actions::run_best_cmds(app, id, open_cmds);
+        return;
+    }
     for ((uid, arg), prompt) in uids.iter().zip(&as_arg).zip(&prompts) {
         if *arg {
             sm.on_event(bestof::Ev::Delivered(*uid));
@@ -211,13 +223,21 @@ fn finish_best_of(app: &mut App, id: u64, ctx: StartCtx, prep: Prep) {
             app.workflows.pending.push(PendingSend { uid: *uid, text: prompt.clone(), since: Instant::now(), tag: SendTag::Candidate { run: id } });
         }
     }
-    app.workflows.runs.push(Run::Best(BestRun { parsed: (0..n).map(|_| None).collect(), sm, busy: None, message: None }));
-    let arg_n = as_arg.iter().filter(|a| **a).count();
+    app.workflows.runs.push(Run::Best(BestRun {
+        parsed: (0..n).map(|_| None).collect(),
+        test_cancels: (0..n).map(|_| Arc::new(AtomicBool::new(false))).collect(),
+        test_running: (0..n).map(|_| Arc::new(AtomicBool::new(false))).collect(),
+        sm,
+        busy: None,
+        message: None,
+    }));
+    let opened = uids.len();
+    let arg_n = as_arg.iter().take(opened).filter(|a| **a).count();
     app.win.blocks_ui.show_toast(format!(
-        "Best of {n}: {} worktree{} created{}",
-        n,
-        if n == 1 { "" } else { "s" },
-        if arg_n == n { "" } else { "; prompts are typed once each agent is ready" }
+        "Best of {opened}: {} worktree{} created{}",
+        opened,
+        if opened == 1 { "" } else { "s" },
+        if arg_n == opened { "" } else { "; prompts are typed once each agent is ready" }
     ));
 }
 
@@ -235,6 +255,15 @@ fn finish_write_review(app: &mut App, id: u64, ctx: StartCtx, prep: Prep) {
     let title = format!("write & review \u{b7} {branch}");
     let (uids, _) = runtime::open_grid(app, &title, 2, 1, &slots);
     if uids.len() < 2 {
+        for uid in uids {
+            if app.pane_exists(uid) {
+                crate::agents::console::close_pane(app, uid);
+            }
+        }
+        if !prep.plans.is_empty() {
+            let orphans = prep.plans;
+            std::thread::spawn(move || super::gitops::rollback_worktrees(&orphans));
+        }
         app.win.blocks_ui.show_toast("Could not open both panes");
         return;
     }
@@ -257,7 +286,7 @@ fn finish_fix_tests(app: &mut App, id: u64, ctx: StartCtx, prep: Prep) {
     let vars = Vars { task: spec.task.clone(), branch: label.clone(), cwd: dir.display().to_string() };
     let task = if spec.task.trim().is_empty() { String::new() } else { expand(&spec.tpl.prompt, &vars) };
     let sm = FixTests::new(id, uid, &task, &spec.test, spec.rounds);
-    app.workflows.runs.push(Run::Fix(FixRun { sm, dir: dir.clone() }));
+    app.workflows.runs.push(Run::Fix(FixRun { sm, dir: dir.clone(), cancel: Arc::new(AtomicBool::new(false)) }));
     spawn_tests(app, id);
     app.win.blocks_ui.show_toast(format!("Running `{}` first\u{2026}", spec.test));
 }
@@ -316,15 +345,20 @@ pub(crate) fn run_fix_cmds(app: &mut App, id: u64, cmds: Vec<fixtests::Cmd>) {
 
 /// Run the fix loop's test command on a worker thread.
 fn spawn_tests(app: &mut App, id: u64) {
-    let Some((dir, cmd)) = app.workflows.runs.iter().find_map(|r| match r {
-        Run::Fix(f) if f.sm.id == id => Some((f.dir.clone(), f.sm.test_cmd.clone())),
+    let Some((dir, cmd, cancel)) = app.workflows.run_mut(id).and_then(|r| match r {
+        Run::Fix(f) => {
+            f.cancel.store(true, Ordering::Relaxed);
+            let cancel = Arc::new(AtomicBool::new(false));
+            f.cancel = cancel.clone();
+            Some((f.dir.clone(), f.sm.test_cmd.clone(), cancel))
+        }
         _ => None,
     }) else {
         return;
     };
     let tx = app.workflows.tx.clone();
     std::thread::spawn(move || {
-        let result = match super::gitops::run_tests(&dir, &cmd, Duration::from_secs(20 * 60)) {
+        let result = match super::gitops::run_tests_cancellable(&dir, &cmd, Duration::from_secs(20 * 60), &cancel) {
             super::bestof::TestStatus::Passed => Ok(()),
             super::bestof::TestStatus::Failed(out) => Err(out),
             _ => Err(String::new()),

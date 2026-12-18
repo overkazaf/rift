@@ -767,7 +767,7 @@ pub(crate) mod tests {
     #[test]
     fn dock_width_rules() {
         assert_eq!(dock_width(2000, 10), 340);
-        assert_eq!(dock_width(1000, 10), 340.min(1000 - 560));
+        assert_eq!(dock_width(1000, 10), 340);
         assert_eq!(dock_width(700, 10), 0, "too narrow: hidden rather than squeezing the terminal");
         assert_eq!(dock_width(0, 10), 0);
     }

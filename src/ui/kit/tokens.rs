@@ -107,6 +107,18 @@ fn round_up(v: usize, to: usize) -> usize {
 impl Tokens {
     /// Derive the full token set from a theme and the font cell metrics.
     pub fn new(theme: &Theme, cw: usize, ch: usize) -> Self {
+        let scale = ((ch as f32 / 18.0).round() as usize).clamp(1, 4);
+        Self::build(theme, cw, ch, scale)
+    }
+
+    /// Derive the full token set using an explicit display `scale_factor`
+    /// (decouples chrome spacing/radii/borders from font-size zoom).
+    pub fn with_scale(theme: &Theme, cw: usize, ch: usize, scale_factor: f32) -> Self {
+        let scale = (scale_factor.round() as usize).clamp(1, 4);
+        Self::build(theme, cw, ch, scale)
+    }
+
+    fn build(theme: &Theme, cw: usize, ch: usize, scale: usize) -> Self {
         let dark = luminance(theme.bg) < 0.4;
         let lift: Rgb = if dark { (255, 255, 255) } else { (0, 0, 0) };
 
@@ -152,7 +164,6 @@ impl Tokens {
         let warning = sem((238, 196, 112), theme.palette[3]);
         let success = sem((126, 214, 140), theme.palette[2]);
 
-        let scale = ((ch as f32 / 18.0).round() as usize).clamp(1, 4);
         let sp = Spacing { xs: 4 * scale, sm: 8 * scale, md: 12 * scale, lg: 16 * scale, xl: 24 * scale };
         let row_h = round_up(ch + sp.sm, 4 * scale);
         Self {

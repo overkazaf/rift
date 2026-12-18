@@ -60,6 +60,9 @@ pub struct Script {
     /// Unquoted skeleton of the top-level text (quoted/substituted words are
     /// replaced by `Q`); used for structural patterns like the fork bomb.
     pub skeleton: String,
+    /// True when nesting/size limits forced the parser to skip part of the input
+    /// (callers must fail closed rather than treating the skipped subtree as safe).
+    pub truncated: bool,
 }
 
 const MAX_CHARS: usize = 1 << 20;
@@ -70,10 +73,26 @@ pub fn parse(src: &str) -> Script {
 }
 
 fn parse_depth(src: &str, depth: usize) -> Script {
-    let chars: Vec<char> = src.chars().take(MAX_CHARS).collect();
-    let mut p = Parser { chars, pos: 0, depth, skel: String::new(), heredocs: Vec::new() };
+    let mut chars = Vec::new();
+    let mut size_truncated = false;
+    for (idx, c) in src.chars().enumerate() {
+        if idx >= MAX_CHARS {
+            size_truncated = true;
+            break;
+        }
+        chars.push(c);
+    }
+    let mut p = Parser {
+        chars,
+        pos: 0,
+        depth,
+        skel: String::new(),
+        heredocs: Vec::new(),
+        truncated: size_truncated,
+    };
     let mut s = p.parse_list(false);
     s.skeleton = std::mem::take(&mut p.skel);
+    s.truncated |= p.truncated;
     s
 }
 
@@ -88,6 +107,7 @@ struct Parser {
     depth: usize,
     skel: String,
     heredocs: Vec<PendingHeredoc>,
+    truncated: bool,
 }
 
 const RESERVED: &[&str] = &["if", "then", "else", "elif", "fi", "do", "done", "while", "until", "esac", "{", "}", "!", "coproc"];
@@ -226,12 +246,15 @@ impl Parser {
                     }
                     end_simple!();
                     if self.depth >= MAX_DEPTH {
+                        self.truncated = true;
+                        script.truncated = true;
                         self.skip_balanced();
                         continue;
                     }
                     self.depth += 1;
                     let inner = self.parse_list(true);
                     self.depth -= 1;
+                    script.truncated |= inner.truncated;
                     script.pipelines.extend(inner.pipelines);
                     line_start = line_start.min(script.pipelines.len());
                 }
@@ -283,6 +306,7 @@ impl Parser {
             }
         }
         end_pipeline!();
+        script.truncated |= self.truncated;
         script
     }
 
@@ -634,6 +658,7 @@ impl Parser {
         w.dynamic = true;
         w.text.push_str(placeholder);
         if self.depth >= MAX_DEPTH {
+            self.truncated = true;
             self.skip_balanced();
             return;
         }
@@ -642,6 +667,7 @@ impl Parser {
         let inner = self.parse_list(true);
         self.heredocs = saved_heredocs;
         self.depth -= 1;
+        self.truncated |= inner.truncated;
         w.subs.push(inner);
     }
 
@@ -665,7 +691,11 @@ impl Parser {
         w.dynamic = true;
         w.text.push_str("`…`");
         if self.depth < MAX_DEPTH {
-            w.subs.push(parse_depth(&inner, self.depth + 1));
+            let sub = parse_depth(&inner, self.depth + 1);
+            self.truncated |= sub.truncated;
+            w.subs.push(sub);
+        } else {
+            self.truncated = true;
         }
     }
 }

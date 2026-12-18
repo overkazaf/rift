@@ -147,9 +147,53 @@ pub fn probe(kind: AgentKind, timeout: Duration) -> Delivery {
     parse_help(kind, &text)
 }
 
-/// Single-quote for a POSIX-style shell (bash, zsh, and fish all read `'\''` the same way).
+/// Shell dialect for quoting command-line arguments in newly spawned panes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellKind {
+    /// POSIX Bourne-family shells (`sh`, `bash`, `zsh`, `dash`, `ksh`, `mksh`, `ash`).
+    Posix,
+    /// `fish` (where `\` escapes `'` and `\` even inside single quotes).
+    Fish,
+    /// Any other shell (e.g. `csh`, `tcsh`, `nu`): fall back to typed delivery.
+    Other,
+}
+
+pub fn detect_shell_kind(shell: Option<&str>) -> ShellKind {
+    let name = shell
+        .filter(|s| !s.is_empty())
+        .and_then(|s| std::path::Path::new(s).file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("sh");
+    match name {
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "mksh" | "ash" => ShellKind::Posix,
+        "fish" => ShellKind::Fish,
+        _ => ShellKind::Other,
+    }
+}
+
+fn current_shell_kind() -> ShellKind {
+    let shell = std::env::var("SHELL").ok();
+    detect_shell_kind(shell.as_deref())
+}
+
+/// Single-quote for a POSIX-style shell (`sh`, `bash`, `zsh`).
 pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Single-quote for `fish`, where `\` escapes `\` and `'` inside single quotes.
+pub fn shell_quote_fish(s: &str) -> String {
+    format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
+}
+
+/// Quote `s` safely for `shell`, or `None` when the shell dialect is unsupported
+/// (the caller should fall back to [`Delivery::Typed`]).
+pub fn shell_quote_for(s: &str, shell: ShellKind) -> Option<String> {
+    match shell {
+        ShellKind::Posix => Some(shell_quote(s)),
+        ShellKind::Fish => Some(shell_quote_fish(s)),
+        ShellKind::Other => None,
+    }
 }
 
 /// Can `prompt` go on a command line at all?
@@ -157,18 +201,27 @@ pub fn fits_argument(prompt: &str) -> bool {
     !prompt.is_empty() && prompt.chars().count() <= MAX_ARG_CHARS && !prompt.chars().any(|c| c.is_control())
 }
 
-/// The command to type for `kind` plus whether the prompt is inside it.
-/// `(command, delivered_as_argument)`.
-pub fn launch_with_prompt(kind: AgentKind, delivery: Delivery, prompt: &str) -> (String, bool) {
+/// The command to type for `kind` plus whether the prompt is inside it,
+/// quoting for a specific shell dialect. `(command, delivered_as_argument)`.
+pub fn launch_with_prompt_for(kind: AgentKind, delivery: Delivery, prompt: &str, shell: ShellKind) -> (String, bool) {
     let bin = crate::agents::launch::launch_command(kind);
     if !fits_argument(prompt) {
         return (bin, false);
     }
+    let Some(quoted) = shell_quote_for(prompt, shell) else {
+        return (bin, false);
+    };
     match delivery {
-        Delivery::Positional => (format!("{bin} {}", shell_quote(prompt)), true),
-        Delivery::Flag(f) => (format!("{bin} {f} {}", shell_quote(prompt)), true),
+        Delivery::Positional => (format!("{bin} {quoted}"), true),
+        Delivery::Flag(f) => (format!("{bin} {f} {quoted}"), true),
         Delivery::Typed => (bin, false),
     }
+}
+
+/// The command to type for `kind` plus whether the prompt is inside it.
+/// `(command, delivered_as_argument)`.
+pub fn launch_with_prompt(kind: AgentKind, delivery: Delivery, prompt: &str) -> (String, bool) {
+    launch_with_prompt_for(kind, delivery, prompt, current_shell_kind())
 }
 
 // ───────────────────────────── typed delivery ─────────────────────────────
@@ -260,20 +313,42 @@ mod tests {
 
     #[test]
     fn commands_per_delivery() {
-        let (c, arg) = launch_with_prompt(AgentKind::ClaudeCode, Delivery::Positional, "add a retry");
+        let (c, arg) = launch_with_prompt_for(AgentKind::ClaudeCode, Delivery::Positional, "add a retry", ShellKind::Posix);
         assert_eq!((c.as_str(), arg), ("claude 'add a retry'", true));
-        let (c, arg) = launch_with_prompt(AgentKind::Gemini, Delivery::Flag("-i"), "it's done?");
+        let (c, arg) = launch_with_prompt_for(AgentKind::Gemini, Delivery::Flag("-i"), "it's done?", ShellKind::Posix);
         assert_eq!((c.as_str(), arg), ("gemini -i 'it'\\''s done?'", true));
-        let (c, arg) = launch_with_prompt(AgentKind::Codex, Delivery::Typed, "x");
+        let (c, arg) = launch_with_prompt_for(AgentKind::Codex, Delivery::Typed, "x", ShellKind::Posix);
         assert_eq!((c.as_str(), arg), ("codex", false));
         // Multi-line and long prompts are typed, not put on the command line.
-        let (c, arg) = launch_with_prompt(AgentKind::ClaudeCode, Delivery::Positional, "line one\nline two");
+        let (c, arg) = launch_with_prompt_for(AgentKind::ClaudeCode, Delivery::Positional, "line one\nline two", ShellKind::Posix);
         assert_eq!((c.as_str(), arg), ("claude", false));
-        let (c, arg) = launch_with_prompt(AgentKind::ClaudeCode, Delivery::Positional, &"x".repeat(MAX_ARG_CHARS + 1));
+        let (c, arg) = launch_with_prompt_for(AgentKind::ClaudeCode, Delivery::Positional, &"x".repeat(MAX_ARG_CHARS + 1), ShellKind::Posix);
         assert_eq!((c.as_str(), arg), ("claude", false));
-        let (c, arg) = launch_with_prompt(AgentKind::ClaudeCode, Delivery::Positional, "");
+        let (c, arg) = launch_with_prompt_for(AgentKind::ClaudeCode, Delivery::Positional, "", ShellKind::Posix);
         assert_eq!((c.as_str(), arg), ("claude", false));
         assert!(!fits_argument("tab\there"));
+    }
+
+    #[test]
+    fn fish_and_non_posix_shell_quoting() {
+        assert_eq!(detect_shell_kind(Some("/opt/homebrew/bin/fish")), ShellKind::Fish);
+        assert_eq!(detect_shell_kind(Some("/bin/zsh")), ShellKind::Posix);
+        assert_eq!(detect_shell_kind(Some("/bin/bash")), ShellKind::Posix);
+        assert_eq!(detect_shell_kind(Some("/bin/tcsh")), ShellKind::Other);
+        assert_eq!(detect_shell_kind(None), ShellKind::Posix);
+
+        // Trailing backslash must be escaped so it cannot escape the closing quote in fish.
+        assert_eq!(shell_quote_fish(r"path\"), r"'path\\'");
+        // Backslash before quote cannot break out of single quotes in fish.
+        assert_eq!(shell_quote_fish(r"a\'; rm -rf /"), r"'a\\\'; rm -rf /'");
+        assert_eq!(shell_quote_fish("it's a \\\\b test"), r"'it\'s a \\\\b test'");
+
+        let (c, arg) = launch_with_prompt_for(AgentKind::ClaudeCode, Delivery::Positional, r"fix C:\tmp\", ShellKind::Fish);
+        assert_eq!((c.as_str(), arg), (r"claude 'fix C:\\tmp\\'", true));
+
+        // Unknown / non-POSIX shells fall back to typed delivery rather than risking injection.
+        let (c, arg) = launch_with_prompt_for(AgentKind::ClaudeCode, Delivery::Positional, "fix it", ShellKind::Other);
+        assert_eq!((c.as_str(), arg), ("claude", false));
     }
 
     #[test]

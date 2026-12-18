@@ -108,7 +108,7 @@ fn search_unicode_and_panics() {
     s.check("turkish_dotted_I_no_panic", r.is_ok(), format!("{r:?}"));
     // wrapped match across rows
     let r = run(&format!("{}needle", "x".repeat(37)), "needle");
-    s.check("match_across_soft_wrap_found", r.as_ref().map_or(false, |m| !m.is_empty()), format!("'needle' split across a wrapped row -> {r:?}"));
+    s.check("match_across_soft_wrap_found", r.as_ref().is_ok_and(|m| !m.is_empty()), format!("'needle' split across a wrapped row -> {r:?}"));
     // perf: 10k scrollback lines
     let mut p = pane(120, 30);
     let mut buf = String::new();

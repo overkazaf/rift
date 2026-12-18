@@ -147,6 +147,16 @@ pub fn on_cursor_moved(app: &mut App) -> bool {
         return true;
     }
 
+    // Never intercept cursor motion while a terminal selection, split divider,
+    // tab drag, or other mouse drag is active outside the browser.
+    if app.win.mouse_pressed
+        || app.win.dragging_border.is_some()
+        || app.win.selection.dragging
+        || app.win.mui.tabs.dragging().is_some()
+    {
+        return false;
+    }
+
     let Some(l) = app.browser_layout() else { return false };
     let hit = l.hit(x, y).filter(|_| y >= app.tab_bar_height());
 
@@ -164,9 +174,7 @@ pub fn on_cursor_moved(app: &mut App) -> bool {
         Some(Hit::Toolbar) => CursorIcon::Default,
         Some(_) => CursorIcon::Pointer,
     };
-    if let Some(w) = &app.win.window {
-        w.set_cursor(icon);
-    }
+    app.set_cursor(icon);
     true
 }
 

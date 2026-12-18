@@ -6,7 +6,7 @@
 //! which drains it in [`poll`].
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use winit::event_loop::ActiveEventLoop;
 
@@ -27,7 +27,7 @@ enum Purpose {
 
 enum Msg {
     Fetched(Purpose, Result<Vec<Release>, String>),
-    Installed(Result<Outcome, String>),
+    Installed(u64, Result<Outcome, String>),
 }
 
 struct FetchState {
@@ -68,15 +68,19 @@ static CACHE: Mutex<Vec<Release>> = Mutex::new(Vec::new());
 /// spawn failure or completion can never race or permanently wedge updates.
 static FETCH: Mutex<FetchState> = Mutex::new(FetchState::new());
 static INSTALLING: AtomicBool = AtomicBool::new(false);
+/// Monotonic generation id of the active install worker; stale workers from a
+/// timed-out attempt are ignored when they finish.
+static INSTALL_GEN: AtomicU64 = AtomicU64::new(0);
+/// Cooperative cancellation handle for the currently running install worker.
+static INSTALL_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 /// `unix_now()` when the install started; lets [`poll`] release the gate if
 /// the worker never posts its result.
 static INSTALL_STARTED: AtomicU64 = AtomicU64::new(0);
 static STARTUP_CHECKED: AtomicBool = AtomicBool::new(false);
 
-/// Generous (big downloads over slow links are normal); only a worker that is
-/// never coming back should hit this. A finished one posts `Msg::Installed`,
-/// which clears both the gate and this deadline.
-const INSTALL_DEADLINE_SECS: u64 = 600;
+/// Aligned with `install::DOWNLOAD_TIMEOUT_SECS` (1800s) so the watchdog never
+/// clears `INSTALLING` while a legitimate download is still running.
+const INSTALL_DEADLINE_SECS: u64 = super::install::DOWNLOAD_TIMEOUT_SECS;
 
 /// Has an install that started at `start` (`unix_now()` seconds, 0 = none)
 /// outlived [`INSTALL_DEADLINE_SECS`] without reporting back?
@@ -185,6 +189,15 @@ fn state_file(name: &str) -> Option<std::path::PathBuf> {
     crate::config::toml::config_path().parent().map(|d| d.join(name))
 }
 
+/// Write an updater metadata file, creating `~/.config/rift/` first on fresh
+/// installs where the config directory does not yet exist.
+fn write_state_file(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, content)
+}
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -204,18 +217,24 @@ pub fn take_restore_marker() -> bool {
 pub fn poll(app: &mut App, event_loop: &ActiveEventLoop) {
     // Watchdog: only the worker clears INSTALLING (with its result), so a
     // worker hung on the network would disable upgrades for the rest of the
-    // session. Release the gate once the deadline passes without a result.
+    // session. Cancel the stale worker first, then release the gate once the
+    // deadline (>= download timeout) passes without a result.
     if INSTALLING.load(Ordering::SeqCst) && install_expired(INSTALL_STARTED.load(Ordering::SeqCst), unix_now()) {
+        if let Ok(mut slot) = INSTALL_CANCEL.lock() {
+            if let Some(flag) = slot.take() {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
         INSTALLING.store(false, Ordering::SeqCst);
         INSTALL_STARTED.store(0, Ordering::SeqCst);
-        log::warn!("upgrade worker silent for {}s; re-enabling upgrades", INSTALL_DEADLINE_SECS);
+        log::warn!("upgrade worker silent for {}s; cancelling stale worker and re-enabling upgrades", INSTALL_DEADLINE_SECS);
     }
     if !STARTUP_CHECKED.swap(true, Ordering::SeqCst) && app.config.check_updates {
         let stamp = state_file("last-update-check");
         let last = stamp.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| s.trim().parse().ok());
         if check_due(last, unix_now()) {
             if let Some(p) = &stamp {
-                let _ = std::fs::write(p, unix_now().to_string());
+                let _ = write_state_file(p, &unix_now().to_string());
             }
             fetch(Purpose::Check { interactive: false });
         }
@@ -234,7 +253,14 @@ pub fn poll(app: &mut App, event_loop: &ActiveEventLoop) {
             }
             Msg::Fetched(Purpose::Check { interactive: false }, Err(e)) => log::info!("update check failed: {e}"),
             Msg::Fetched(_, Err(e)) => notice(app, "Couldn't check for updates", &[e, format!("Releases: {}", release::RELEASES_PAGE)], Tone::Warning),
-            Msg::Installed(res) => {
+            Msg::Installed(gen, res) => {
+                if gen != INSTALL_GEN.load(Ordering::SeqCst) {
+                    log::info!("ignoring stale upgrade worker completion (gen={gen})");
+                    continue;
+                }
+                if let Ok(mut slot) = INSTALL_CANCEL.lock() {
+                    *slot = None;
+                }
                 INSTALLING.store(false, Ordering::SeqCst);
                 INSTALL_STARTED.store(0, Ordering::SeqCst);
                 on_installed(app, event_loop, res);
@@ -364,19 +390,29 @@ fn start_install(app: &mut App, tag: &str) {
         notice(app, "Upgrade in progress", &["An upgrade is already running.".into()], Tone::Neutral);
         return;
     }
+    let gen = INSTALL_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Ok(mut slot) = INSTALL_CANCEL.lock() {
+        if let Some(prev) = slot.replace(cancel.clone()) {
+            prev.store(true, Ordering::SeqCst);
+        }
+    }
     INSTALL_STARTED.store(unix_now(), Ordering::SeqCst);
     let ver = r.version_str();
     let spawned = std::thread::Builder::new()
         .name("rift-upgrade".into())
         .spawn(move || {
-            let res = install::upgrade(&r, &target, &Options { no_verify: false }, &mut |p| {
+            let res = install::upgrade_with_cancel(&r, &target, &Options { no_verify: false }, Some(&cancel), &mut |p| {
                 if let install::Progress::Stage(s) = p {
                     log::info!("upgrade: {s}");
                 }
             });
-            post(Msg::Installed(res));
+            post(Msg::Installed(gen, res));
         });
     if let Err(e) = spawned {
+        if let Ok(mut slot) = INSTALL_CANCEL.lock() {
+            *slot = None;
+        }
         INSTALLING.store(false, Ordering::SeqCst);
         INSTALL_STARTED.store(0, Ordering::SeqCst);
         notice(app, "Upgrade failed", &[format!("Couldn't start upgrade worker: {e}")], Tone::Danger);
@@ -396,7 +432,7 @@ fn on_installed(app: &mut App, event_loop: &ActiveEventLoop, res: Result<Outcome
             log::info!("upgraded to {version} at {}; relaunching", path.display());
             if !app.config.restore_session {
                 if let Some(p) = state_file(RESTORE_MARKER) {
-                    let _ = std::fs::write(p, unix_now().to_string());
+                    let _ = write_state_file(&p, &unix_now().to_string());
                 }
             }
             crate::app::window_ops::save_all(app);
@@ -481,5 +517,16 @@ mod tests {
         assert_eq!(waiting, vec![Purpose::Check { interactive: true }, Purpose::Pick]);
         // Ready for a fresh fetch immediately after finish (or spawn-error recovery).
         assert!(st.enqueue(Purpose::Check { interactive: false }));
+    }
+
+    #[test]
+    fn write_state_file_creates_missing_parent_dirs_and_watchdog_covers_download() {
+        const _: () = assert!(INSTALL_DEADLINE_SECS >= super::install::DOWNLOAD_TIMEOUT_SECS);
+        let dir = std::env::temp_dir().join(format!("rift-upd-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = dir.join("fresh").join("nested").join("last-update-check");
+        write_state_file(&p, "12345").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "12345");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

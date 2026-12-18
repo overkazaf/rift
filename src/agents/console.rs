@@ -49,9 +49,9 @@ pub fn classify_command(cmd: &str, cwd: Option<&str>) -> Risk {
 
 type RiskKey = (String, Option<String>);
 
-struct RiskJob {
-    key: RiskKey,
-    rx: Receiver<Risk>,
+struct RiskWorker {
+    tx: std::sync::mpsc::Sender<RiskKey>,
+    rx: Receiver<(RiskKey, Risk)>,
 }
 
 #[derive(Default)]
@@ -61,20 +61,42 @@ struct Scan {
     at: Option<Instant>,
 }
 
+/// Delay between the first and second Ctrl+C / Ctrl+D on agent restart.
+const DOUBLE_EXIT_DELAY: Duration = Duration::from_millis(150);
+
 /// Runtime bookkeeping of the console (lives in `Runtime`).
 #[derive(Default)]
 pub struct Console {
     risk: HashMap<RiskKey, Option<Risk>>,
-    jobs: Vec<RiskJob>,
+    worker: Option<RiskWorker>,
+    in_flight: usize,
     scans: HashMap<usize, Scan>,
     launch: HashMap<usize, String>,
     next_refresh: Option<Instant>,
+    followups: Vec<(usize, Instant, Vec<u8>)>,
     last_click: Option<(usize, Instant)>,
     cursor_custom: bool,
 }
 
 impl Console {
-    /// The risk of `cmd` (starts a background check the first time).
+    fn ensure_worker(&mut self) -> &RiskWorker {
+        self.worker.get_or_insert_with(|| {
+            let (req_tx, req_rx) = channel::<RiskKey>();
+            let (res_tx, res_rx) = channel::<(RiskKey, Risk)>();
+            let _ = std::thread::Builder::new().name("rift-agent-risk".into()).spawn(move || {
+                while let Ok(key) = req_rx.recv() {
+                    let risk = classify_command(&key.0, key.1.as_deref());
+                    if res_tx.send((key, risk)).is_err() {
+                        break;
+                    }
+                    crate::wake::wake();
+                }
+            });
+            RiskWorker { tx: req_tx, rx: res_rx }
+        })
+    }
+
+    /// The risk of `cmd` (starts a background check on the bounded worker thread).
     fn risk_for(&mut self, cmd: &str, cwd: Option<&str>) -> Risk {
         let key: RiskKey = (cmd.to_string(), cwd.map(str::to_string));
         match self.risk.get(&key) {
@@ -85,33 +107,39 @@ impl Console {
         if self.risk.len() > 64 {
             self.risk.retain(|_, v| v.is_none());
         }
-        let (tx, rx) = channel();
-        let (c, d) = key.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(classify_command(&c, d.as_deref()));
-        });
-        self.risk.insert(key.clone(), None);
-        self.jobs.push(RiskJob { key, rx });
-        Risk::Pending
+        let sent = self.ensure_worker().tx.send(key.clone()).is_ok();
+        if sent {
+            self.risk.insert(key, None);
+            self.in_flight += 1;
+            Risk::Pending
+        } else {
+            self.worker = None;
+            Risk::Risky(vec!["could not be checked".into()])
+        }
     }
 
     /// Collect finished checks; true when any arrived.
     fn poll_jobs(&mut self) -> bool {
+        let Some(w) = &self.worker else { return false };
         let mut arrived = false;
-        let mut i = 0;
-        while i < self.jobs.len() {
-            match self.jobs[i].rx.try_recv() {
-                Ok(r) => {
-                    let job = self.jobs.remove(i);
-                    self.risk.insert(job.key, Some(r));
+        loop {
+            match w.rx.try_recv() {
+                Ok((key, r)) => {
+                    self.risk.insert(key, Some(r));
+                    self.in_flight = self.in_flight.saturating_sub(1);
                     arrived = true;
                 }
-                Err(TryRecvError::Empty) => i += 1,
+                Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    // The check died: treat the command as unchecked-but-safe is wrong; keep it pending-free as Safe only when unflagged.
-                    let job = self.jobs.remove(i);
-                    self.risk.insert(job.key, Some(Risk::Risky(vec!["could not be checked".into()])));
-                    arrived = true;
+                    for v in self.risk.values_mut() {
+                        if v.is_none() {
+                            *v = Some(Risk::Risky(vec!["could not be checked".into()]));
+                            arrived = true;
+                        }
+                    }
+                    self.in_flight = 0;
+                    self.worker = None;
+                    break;
                 }
             }
         }
@@ -119,7 +147,16 @@ impl Console {
     }
 
     pub fn checking(&self) -> bool {
-        !self.jobs.is_empty()
+        self.in_flight > 0
+    }
+
+    pub(crate) fn schedule_followup(&mut self, uid: usize, at: Instant, bytes: Vec<u8>) {
+        self.followups.retain(|(u, _, _)| *u != uid);
+        self.followups.push((uid, at, bytes));
+    }
+
+    pub(crate) fn next_followup_deadline(&self) -> Option<Instant> {
+        self.followups.iter().map(|(_, t, _)| *t).min()
     }
 
     /// Remember how an agent was started (restart re-runs it).
@@ -135,16 +172,39 @@ impl Console {
     }
 }
 
+/// Deliver paced follow-up bytes (second Ctrl+C / Ctrl+D for `restart`) once due.
+pub(crate) fn tick_followups(app: &mut App, now: Instant) {
+    let mut due = Vec::new();
+    let mut keep = Vec::new();
+    for item in std::mem::take(&mut app.agents_rt.console.followups) {
+        if now >= item.1 {
+            due.push((item.0, item.2));
+        } else {
+            keep.push(item);
+        }
+    }
+    app.agents_rt.console.followups = keep;
+    for (uid, bytes) in due {
+        // Only send the second exit byte if the agent is still running; never send
+        // a stray Ctrl+D to the shell after the agent has already exited.
+        if app.agents.session(uid).is_some_and(|s| s.state.is_live()) {
+            send(app, uid, &bytes);
+        }
+    }
+}
+
 // ───────────────────────────── refreshing the view ─────────────────────────────
 
 /// Called every supervision pass: re-reads the screens of live agents (prompt,
 /// metrics), checks commands, and copies review data. Throttled and only while
 /// the dock is open.
 pub fn refresh(app: &mut App, now: Instant) {
+    tick_followups(app, now);
     let arrived = app.agents_rt.console.poll_jobs();
-    // Autopilot answers prompts with the dock closed, so it keeps the views fresh too.
+    // Autopilot answers prompts with the dock closed, and any parked window may have its dock open.
+    let any_dock_visible = app.win.agents_ui.visible || app.parked.values().any(|w| w.agents_ui.visible);
     let auto = app.win.agents_ui.auto.active();
-    if !app.win.agents_ui.visible && !auto {
+    if !any_dock_visible && !auto {
         return;
     }
     let due = app.agents_rt.console.next_refresh.map_or(true, |t| now >= t);
@@ -234,6 +294,13 @@ pub fn refresh(app: &mut App, now: Instant) {
     }
     if changed || app.win.agents_ui.auto.any_pending() {
         app.request_redraw();
+        for w in app.parked.values() {
+            if w.agents_ui.visible {
+                if let Some(win) = &w.window {
+                    win.request_redraw();
+                }
+            }
+        }
     }
 }
 
@@ -277,21 +344,42 @@ pub enum SendError {
     Gone,
 }
 
+/// Full prompt equality check before sending an answer (prevents TOCTOU prompt swaps
+/// and cursor-drift keypresses on `Nav::Horizontal` / `Nav::Vertical` menus).
+pub(crate) fn prompt_matches(fresh: &prompt::ApprovalPrompt, expected: &prompt::ApprovalPrompt) -> bool {
+    fresh.kind == expected.kind
+        && fresh.question == expected.question
+        && fresh.title == expected.title
+        && fresh.subject == expected.subject
+        && fresh.command == expected.command
+        && fresh.file == expected.file
+        && fresh.files == expected.files
+        && fresh.files_incomplete == expected.files_incomplete
+        && fresh.options == expected.options
+        && fresh.selected == expected.selected
+}
+
 /// Answer option `option` of prompt `p`, but only if `p` is still what the
 /// agent's screen shows (the same check for the dock's keys and for autopilot).
 pub(crate) fn send_verified(app: &mut App, uid: usize, p: &prompt::ApprovalPrompt, option: usize, bottom_only: bool) -> Result<(), SendError> {
     let Some(kind) = app.agents.session(uid).map(|s| s.kind) else { return Err(SendError::Gone) };
     let lines = app.pane_ref(uid).map(|pane| screen_lines(&pane.terminal));
     let fresh = lines.as_ref().and_then(|l| prompt::parse(Some(kind), l));
+    let Some(fresh) = fresh else {
+        if let Some(i) = app.win.agents_ui.info.get_mut(&uid) {
+            i.prompt = None;
+        }
+        return Err(SendError::Changed);
+    };
     // `bottom_only` (autopilot): the prompt must also be the live UI at the bottom, not text higher up.
-    let placed = !bottom_only || fresh.as_ref().zip(lines.as_ref()).is_some_and(|(f, l)| prompt::at_bottom(l, f));
-    if !placed || !fresh.as_ref().is_some_and(|f| f.question == p.question && f.options == p.options) {
+    let placed = !bottom_only || lines.as_ref().is_some_and(|l| prompt::at_bottom(l, &fresh));
+    if !placed || !prompt_matches(&fresh, p) {
         if let Some(i) = app.win.agents_ui.info.get_mut(&uid) {
             i.prompt = None;
         }
         return Err(SendError::Changed);
     }
-    let Some(keys) = prompt::plan_answer(p, option) else { return Err(SendError::Unanswerable) };
+    let Some(keys) = prompt::plan_answer(&fresh, option) else { return Err(SendError::Unanswerable) };
     let bytes = prompt::encode_keys(&keys, &encode_opts(app, uid));
     if !send(app, uid, &bytes) {
         return Err(SendError::Gone);
@@ -366,22 +454,23 @@ pub fn restart(app: &mut App, uid: usize) {
         .unwrap_or_else(|| super::launch::launch_command(kind));
     if live {
         let opts = encode_opts(app, uid);
-        let quit_bytes = match kind.exit_seq() {
+        let now = Instant::now();
+        match kind.exit_seq() {
             super::ExitSequence::DoubleCtrlC => {
                 let one = prompt::ctrl_c_bytes(&opts);
-                let mut two = one.clone();
-                two.extend(&one);
-                two
+                send(app, uid, &one);
+                app.agents_rt.console.schedule_followup(uid, now + DOUBLE_EXIT_DELAY, one);
             }
             super::ExitSequence::DoubleCtrlD => {
                 let one = prompt::ctrl_d_bytes(&opts);
-                let mut two = one.clone();
-                two.extend(&one);
-                two
+                send(app, uid, &one);
+                app.agents_rt.console.schedule_followup(uid, now + DOUBLE_EXIT_DELAY, one);
             }
-            super::ExitSequence::SlashExit => prompt::reply_bytes("/exit", &opts),
-        };
-        send(app, uid, &quit_bytes);
+            super::ExitSequence::SlashExit => {
+                let quit_bytes = prompt::reply_bytes("/exit", &opts);
+                send(app, uid, &quit_bytes);
+            }
+        }
     }
     runtime::queue_restart(app, uid, cmd);
     toast(app, format!("Restarting {}\u{2026}", kind.name()));
@@ -555,8 +644,8 @@ pub fn ime_rect(app: &App) -> Option<(usize, usize, usize, usize)> {
 // ───────────────────────────── mouse ─────────────────────────────
 
 fn set_cursor(app: &mut App, icon: Option<CursorIcon>) {
-    if let (Some(w), Some(icon)) = (&app.win.window, icon) {
-        w.set_cursor(icon);
+    if let Some(icon) = icon {
+        app.set_cursor(icon);
     }
     app.agents_rt.console.cursor_custom = icon.is_some();
 }
@@ -797,5 +886,28 @@ mod tests {
     fn only_dock_hits_are_clickable() {
         assert!(clickable(&Hit::Card(1)) && clickable(&Hit::NewAgent));
         assert!(!clickable(&Hit::Edge) && !clickable(&Hit::MenuDismiss));
+    }
+
+    #[test]
+    fn toctou_prompt_matches_requires_full_equality() {
+        let lines: Vec<String> = prompt::fixtures::CLAUDE_BASH.lines().map(str::to_string).collect();
+        let base = prompt::parse(Some(AgentKind::ClaudeCode), &lines).unwrap();
+        assert!(prompt_matches(&base, &base));
+
+        let mut swapped_cmd = base.clone();
+        swapped_cmd.command = Some("rm -rf ~".into());
+        assert!(!prompt_matches(&swapped_cmd, &base), "different command with same question/options must fail");
+
+        let mut moved_sel = base.clone();
+        moved_sel.selected = Some(1);
+        assert!(!prompt_matches(&moved_sel, &base), "cursor drift must fail verification");
+
+        let mut swapped_files = base.clone();
+        swapped_files.files = vec!["src/a.rs".into(), ".env".into()];
+        assert!(!prompt_matches(&swapped_files, &base), "different files list must fail");
+
+        let mut swapped_subj = base.clone();
+        swapped_subj.subject = vec!["other_mcp_tool".into()];
+        assert!(!prompt_matches(&swapped_subj, &base), "different subject must fail");
     }
 }

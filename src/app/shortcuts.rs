@@ -99,9 +99,6 @@ pub fn handle_key_release(app: &mut App, event: &KeyEvent) {
         return;
     }
     if let Some(bytes) = input::encode_key(event, app.win.modifiers, &opts) {
-        if let Some(rec) = &mut app.win.recorder {
-            rec.record_input(&bytes);
-        }
         if app.win.broadcast {
             for pane in app.win.wm.active_tab_mut().panes_mut() {
                 pane.write(&bytes);
@@ -109,6 +106,59 @@ pub fn handle_key_release(app: &mut App, event: &KeyEvent) {
         } else {
             app.win.wm.active_pane_mut().write(&bytes);
         }
+    }
+}
+
+/// Reset the cursor blink timer on user typing so Bar/Underline cursors stay
+/// solid while actively typing (without jumping active shader animations).
+pub(super) fn reset_cursor_blink(app: &mut App) {
+    if app.config.effect.is_none() {
+        app.win.renderer.start_time = std::time::Instant::now();
+        app.win.sched.last_blink_phase = Some(0);
+    }
+}
+
+/// True while an active IME preedit owns text/editing/navigation keys.
+pub(crate) fn ime_suppresses_key(
+    preedit: &str,
+    mods: winit::keyboard::ModifiersState,
+    key: &Key,
+) -> bool {
+    !preedit.is_empty()
+        && !mods.super_key()
+        && !mods.control_key()
+        && matches!(
+            key,
+            Key::Character(_)
+                | Key::Named(
+                    NamedKey::Space
+                        | NamedKey::Enter
+                        | NamedKey::Backspace
+                        | NamedKey::Escape
+                        | NamedKey::Tab
+                        | NamedKey::Delete
+                        | NamedKey::ArrowLeft
+                        | NamedKey::ArrowRight
+                        | NamedKey::ArrowUp
+                        | NamedKey::ArrowDown
+                )
+        )
+}
+
+/// Resolve a `Tab1`..`Tab9` extended action to a 0-based tab index.
+/// `Tab9` ("Jump to last / 9th tab") clamps to `tab_count - 1` when fewer than
+/// 9 tabs are open; `Tab1`..`Tab8` are no-ops when out of range.
+pub(crate) fn resolve_tab_target(action: ExtendedAction, tab_count: usize) -> Option<usize> {
+    if tab_count == 0 {
+        return None;
+    }
+    let idx = action.tab_index()?;
+    if action == ExtendedAction::Tab9 {
+        Some(idx.min(tab_count - 1))
+    } else if idx < tab_count {
+        Some(idx)
+    } else {
+        None
     }
 }
 
@@ -124,7 +174,7 @@ fn run_action(app: &mut App, action: Action, event: &KeyEvent, event_loop: &Acti
                 if super::mouse::copy_selection_toast(app) {
                     log::info!("Copied selection");
                 }
-                app.win.selection.clear();
+                super::mouse::clear_selection(app);
                 app.request_redraw();
             }
         }
@@ -189,11 +239,13 @@ fn run_action(app: &mut App, action: Action, event: &KeyEvent, event_loop: &Acti
         Observer => {
             if app.win.observer_summary.is_some() {
                 app.win.observer_summary = None;
+                app.win.observer_scroll = 0;
             } else {
                 overlays::close_active_modals(app);
                 if !app.observer.enabled {
                     app.observer.toggle();
                 }
+                app.win.observer_scroll = 0;
                 app.win.observer_summary = Some(app.observer.generate_summary());
             }
             app.request_redraw();
@@ -221,9 +273,9 @@ fn run_extended_action(app: &mut App, action: ExtendedAction, event: &KeyEvent) 
     if event.repeat && !matches!(action, ExtendedAction::BlockJumpPrev | ExtendedAction::BlockJumpNext) {
         return true;
     }
-    if let Some(idx) = action.tab_index() {
-        if idx < app.win.wm.tab_count() {
-            super::tabs::activate_tab(app, idx);
+    if action.tab_index().is_some() {
+        if let Some(target) = resolve_tab_target(action, app.win.wm.tab_count()) {
+            super::tabs::activate_tab(app, target);
         }
         return true;
     }
@@ -241,22 +293,15 @@ fn run_extended_action(app: &mut App, action: ExtendedAction, event: &KeyEvent) 
 // ── Keyboard ──
 
 pub fn handle_key(app: &mut App, event: &KeyEvent, event_loop: &ActiveEventLoop) {
-    // While an IME composition is in progress, text-producing keys belong to the
-    // IME (they arrive via Ime::Commit); never also encode them to the PTY/overlays.
-    if !app.win.ime_preedit.is_empty()
-        && !app.win.modifiers.super_key()
-        && !app.win.modifiers.control_key()
-        && matches!(&event.logical_key, Key::Character(_) | Key::Named(NamedKey::Space))
-    {
+    // While an IME composition is in progress, text, editing, and navigation
+    // keys belong to the IME; never leak Enter/Backspace/Esc/Tab/Delete/Arrows
+    // to the PTY or overlays mid-composition.
+    if ime_suppresses_key(&app.win.ime_preedit, app.win.modifiers, &event.logical_key) {
         return;
     }
 
-    // 0. Inline AI popover (Cmd+K) owns the keyboard while open.
-    if crate::ai::inline::on_key_modal(app, event) {
-        return;
-    }
-
-    // 1. Overlay interception (unified priority order)
+    // 1. Unified overlay interception (strict layering: BlockingModal > FullOverlay
+    //    > TransientPopover [including InlineAi popover] > BrowserEditing > Docks > Autocomplete)
     if overlays::try_intercept(app, event, event_loop) {
         return;
     }
@@ -324,7 +369,7 @@ pub fn handle_key(app: &mut App, event: &KeyEvent, event_loop: &ActiveEventLoop)
                 Key::Named(NamedKey::PageUp | NamedKey::PageDown | NamedKey::Home | NamedKey::End)
             ))
     {
-        app.win.selection.clear();
+        super::mouse::clear_selection(app);
         app.request_redraw();
     }
 
@@ -384,6 +429,7 @@ pub fn handle_key(app: &mut App, event: &KeyEvent, event_loop: &ActiveEventLoop)
                 if let Some(preview) = ExecPreview::check_for_enter(&cmd, app.win.wm.active_pane().terminal.cwd.as_deref()) {
                     app.win.exec_preview = preview;
                     app.win.exec_preview.visible = true;
+                    app.win.exec_preview_pending = None;
                     app.request_redraw();
                     return;
                 }
@@ -395,7 +441,8 @@ pub fn handle_key(app: &mut App, event: &KeyEvent, event_loop: &ActiveEventLoop)
                     app.win.blocks.on_input(&cmd, scrollback_line);
                 }
                 if app.audit.enabled {
-                    app.audit.log_command(&cmd, 0);
+                    let pane_id = app.win.wm.active_pane().id;
+                    app.audit.log_command(&cmd, pane_id);
                 }
                 if crate::ai::consent::allowed(app) {
                     let config = app.llm.config.clone();
@@ -412,9 +459,7 @@ pub fn handle_key(app: &mut App, event: &KeyEvent, event_loop: &ActiveEventLoop)
             }
         }
 
-        if let Some(rec) = &mut app.win.recorder {
-            rec.record_input(&bytes);
-        }
+        reset_cursor_blink(app);
         if app.win.broadcast {
             let tab = app.win.wm.active_tab_mut();
             for pane in tab.panes_mut() {
@@ -486,10 +531,11 @@ pub fn handle_menu_action(app: &mut App, action: MenuAction, event_loop: &Active
             }
         }
         MenuAction::NewTab => {
-            let (c, r) = pane_size(app);
+            let (c, r) = full_tab_size(app);
             app.win.wm.new_tab(c, r);
             let new_idx = app.win.wm.active_tab;
             super::tabs::activate_tab(app, new_idx);
+            resize_from_window(app);
         }
         MenuAction::CloseTab => {
             let idx = app.win.wm.active_tab;
@@ -727,8 +773,8 @@ pub fn do_ssh_connect(app: &mut App, req: SshConnectRequest) {
         return;
     }
 
-    let cols = app.win.wm.active_pane().terminal.cols as u16;
-    let rows = app.win.wm.active_pane().terminal.rows as u16;
+    let (cols, rows) = full_tab_size(app);
+    let (cols, rows) = (cols as u16, rows as u16);
 
     let config = SshConfig {
         host: req.host.clone(),
@@ -785,13 +831,13 @@ pub(super) fn sync_webview_for_tab(app: &mut App) {
 
 fn trigger_autocomplete(app: &mut App) {
     let terminal = &app.win.wm.active_pane().terminal;
-    let row = terminal.cursor_row;
-    let col = terminal.cursor_col;
-    let line: String = terminal.grid[row]
-        .iter()
-        .take(col)
-        .map(|c| c.c)
-        .collect::<String>()
+    if terminal.grid.is_empty() {
+        return;
+    }
+    let row = terminal.cursor_row.min(terminal.grid.len() - 1);
+    let row_cells = &terminal.grid[row];
+    let col = terminal.cursor_col.min(row_cells.len());
+    let line = crate::terminal::grid::cells_text(&row_cells[..col])
         .trim_start()
         .to_string();
     if !line.is_empty() {
@@ -800,9 +846,19 @@ fn trigger_autocomplete(app: &mut App) {
     }
 }
 
-fn pane_size(app: &App) -> (usize, usize) {
-    let p = app.win.wm.active_pane();
-    (p.terminal.cols, p.terminal.rows)
+/// Full-window tab dimensions `(cols, rows)` computed from `content_area`
+/// instead of an active split pane's smaller size, so new/SSH/duplicate tabs
+/// always spawn at full size.
+pub(super) fn full_tab_size(app: &App) -> (usize, usize) {
+    let area = app.content_area();
+    let cw = app.win.renderer.cell_width().max(1);
+    let ch = app.win.renderer.cell_height().max(1);
+    if area.width >= cw && area.height >= ch {
+        ((area.width / cw).max(1), (area.height / ch).max(1))
+    } else {
+        let p = app.win.wm.active_pane();
+        (p.terminal.cols.max(1), p.terminal.rows.max(1))
+    }
 }
 
 pub fn resize_from_window(app: &mut App) {
@@ -818,6 +874,8 @@ fn zoom_font(app: &mut App, delta: f32) {
     let next = (app.win.active_font_size + delta).clamp(8.0, 32.0);
     for ws in app.all_window_states_mut() {
         ws.active_font_size = next;
+        ws.selection.clear();
+        ws.mui.clear_last_click();
     }
     reinit_font_from_active(app);
     app.toast(format!("Font size: {next:.0}px"), ToastSeverity::Info);
@@ -828,6 +886,8 @@ fn reset_font(app: &mut App) {
     let base = app.win.base_font_size;
     for ws in app.all_window_states_mut() {
         ws.active_font_size = ws.base_font_size;
+        ws.selection.clear();
+        ws.mui.clear_last_click();
     }
     reinit_font_from_active(app);
     app.toast(format!("Font zoom reset ({base:.0}px)"), ToastSeverity::Info);
@@ -847,4 +907,46 @@ pub(super) fn reinit_font_from_active(app: &mut App) {
         }
     });
     log::info!("Font size: {}px (base {}px)", app.win.active_font_size, app.win.base_font_size);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use winit::keyboard::ModifiersState;
+
+    #[test]
+    fn tab9_clamps_to_last_tab_when_fewer_than_9_tabs_exist() {
+        assert_eq!(resolve_tab_target(ExtendedAction::Tab9, 0), None);
+        assert_eq!(resolve_tab_target(ExtendedAction::Tab9, 1), Some(0));
+        assert_eq!(resolve_tab_target(ExtendedAction::Tab9, 3), Some(2));
+        assert_eq!(resolve_tab_target(ExtendedAction::Tab9, 9), Some(8));
+        assert_eq!(resolve_tab_target(ExtendedAction::Tab9, 12), Some(8));
+        // Tab1..Tab8 remain strict bounds checks.
+        assert_eq!(resolve_tab_target(ExtendedAction::Tab1, 3), Some(0));
+        assert_eq!(resolve_tab_target(ExtendedAction::Tab4, 3), None);
+    }
+
+    #[test]
+    fn ime_preedit_suppresses_text_edit_and_navigation_keys() {
+        let none = ModifiersState::empty();
+        for key in [
+            Key::Character("a".into()),
+            Key::Named(NamedKey::Space),
+            Key::Named(NamedKey::Enter),
+            Key::Named(NamedKey::Backspace),
+            Key::Named(NamedKey::Escape),
+            Key::Named(NamedKey::Tab),
+            Key::Named(NamedKey::Delete),
+            Key::Named(NamedKey::ArrowLeft),
+            Key::Named(NamedKey::ArrowRight),
+            Key::Named(NamedKey::ArrowUp),
+            Key::Named(NamedKey::ArrowDown),
+        ] {
+            assert!(ime_suppresses_key("nihao", none, &key), "{key:?} must be suppressed during IME preedit");
+            assert!(!ime_suppresses_key("", none, &key), "{key:?} must NOT be suppressed when preedit is empty");
+        }
+        // Cmd/Ctrl chords still pass through.
+        assert!(!ime_suppresses_key("nihao", ModifiersState::SUPER, &Key::Character("c".into())));
+        assert!(!ime_suppresses_key("nihao", ModifiersState::CONTROL, &Key::Character("c".into())));
+    }
 }

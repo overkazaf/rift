@@ -8,18 +8,22 @@ use crate::renderer::Renderer;
 use crate::window::WindowManager;
 use super::BlocksUi;
 use crate::config::Rgb;
-use crate::ui::{dim, lighten, pack_rgb, render_text};
+use crate::ui::kit::Tokens;
+use crate::ui::{dim, pack_rgb};
 use crate::window::PaneRect;
 
-const FAIL: Rgb = (230, 70, 70);
 const GUTTER_W: usize = 3;
 
-/// How far left of the pane's text the gutter bar starts: centred in the
-/// free gap on that side (the window padding, about twice the divider
-/// `inset`, for panes on the left edge; the inset otherwise), or 0 (bar over
-/// column 0) when there is no room.
+/// How far left of the pane's text the gutter bar starts:
+/// - For left-edge panes, centred in the window's left padding (`2 * inset`).
+/// - For non-left-edge split panes, returns `0` so the gutter bar sits inside
+///   `rect.x` and stays completely clear of the split divider's hit tolerance
+///   (`divider_hit_tolerance`), making right-side split gutters clickable.
 pub fn gutter_room(inset: usize, left_edge: bool) -> usize {
-    let gap = if left_edge { 2 * inset } else { inset };
+    if !left_edge {
+        return 0;
+    }
+    let gap = 2 * inset;
     if gap >= GUTTER_W + 2 { gap - (gap - GUTTER_W) / 2 } else { 0 }
 }
 
@@ -53,6 +57,11 @@ fn blend(base: u32, c: Rgb, alpha: u32) -> u32 {
 }
 
 fn tint(buf: &mut [u32], w: usize, x0: usize, x1: usize, y0: usize, y1: usize, c: Rgb, alpha: u32) {
+    let x0 = x0.min(w);
+    let x1 = x1.min(w);
+    if w == 0 || x0 >= x1 || y0 >= y1 {
+        return;
+    }
     for y in y0..y1 {
         let o = y * w;
         if o + x1 > buf.len() {
@@ -65,6 +74,11 @@ fn tint(buf: &mut [u32], w: usize, x0: usize, x1: usize, y0: usize, y1: usize, c
 }
 
 fn fill(buf: &mut [u32], w: usize, x0: usize, x1: usize, y0: usize, y1: usize, px: u32) {
+    let x0 = x0.min(w);
+    let x1 = x1.min(w);
+    if w == 0 || x0 >= x1 || y0 >= y1 {
+        return;
+    }
     for y in y0..y1 {
         let o = y * w;
         if o + x1 > buf.len() {
@@ -87,9 +101,7 @@ pub fn draw(
     let h = height as usize;
     let cw = renderer.cell_width();
     let ch = renderer.cell_height();
-    let theme_fg = renderer.theme.fg;
     let theme_bg = renderer.theme.bg;
-    let accent = renderer.theme.cursor;
     let t_secs = renderer.start_time.elapsed().as_secs_f32();
     let active_tab = wm.active_tab;
     let layouts = wm.pane_layouts(content_area);
@@ -154,15 +166,19 @@ pub fn draw(
         plans.push(PanePlan { rect: *rect, spans, toolbar });
     }
 
+    let scale = renderer.effective_scale();
+    let tk = Tokens::with_scale(&renderer.theme, cw.max(1), ch.max(1), scale);
+    let gutter_w = ((GUTTER_W as f32) * scale).round().max(2.0) as usize;
     let pulse = 0.5 + 0.5 * (t_secs * std::f32::consts::TAU / 1.4).sin();
-    let sep_c = theme_fg;
-    let ok_c = accent;
-    let chip_bg = lighten(theme_bg, 14);
+    let sep_c = tk.border_strong;
+    let ok_c = tk.accent;
+    let fail_c = tk.danger;
+    let chip_bg = tk.surface_alt;
     let chip_bg_px = pack_rgb(chip_bg);
-    let dim_text: Rgb = (140, 144, 160);
+    let dim_text = tk.text_muted;
 
-    // With window padding / divider insets the gutter bar sits in the gap
-    // left of the text instead of over column 0.
+    // With window padding the left-edge gutter sits in the gap left of text;
+    // non-left-edge split panes draw at `rect.x` clear of the split divider.
     for plan in &plans {
         let r = plan.rect;
         let x_end = (r.x + r.width).min(w);
@@ -174,28 +190,28 @@ pub fn draw(
             if y0 >= y1 {
                 continue;
             }
-            // Failed blocks: faint red tint over the whole region.
+            // Failed blocks: faint danger tint over the whole region.
             if sp.failed {
-                tint(buffer, w, r.x, x_end, y0, y1, FAIL, 16);
+                tint(buffer, w, r.x, x_end, y0, y1, fail_c, 16);
             }
             if sp.selected {
-                tint(buffer, w, r.x, x_end, y0, y1, accent, 30);
+                tint(buffer, w, r.x, x_end, y0, y1, ok_c, 30);
             } else if sp.hovered {
-                tint(buffer, w, r.x, x_end, y0, y1, theme_fg, 6);
+                tint(buffer, w, r.x, x_end, y0, y1, tk.text, 6);
             }
             // Separator above the block.
             if sp.starts_here && sp.first > 0 {
-                tint(buffer, w, r.x, x_end, y0, (y0 + 1).min(y_max), sep_c, 36);
+                tint(buffer, w, r.x, x_end, y0, (y0 + 1).min(y_max), sep_c, 90);
             }
             // Gutter bar: bright on the command rows, dimmer on the output.
-            let base = if sp.failed { FAIL } else { ok_c };
+            let base = if sp.failed { fail_c } else { ok_c };
             let (bar_hi, bar_lo) = if sp.running {
                 let f = 0.35 + 0.65 * pulse;
                 (dim(base, f), dim(base, f * 0.6))
             } else {
-                (base, dim(base, 0.5))
+                (base, crate::config::mix_rgb(base, theme_bg, 0.5))
             };
-            let bw = if sp.selected { GUTTER_W + 2 } else { GUTTER_W };
+            let bw = if sp.selected { gutter_w + (2.0 * scale).round() as usize } else { gutter_w };
             for row in sp.first..=sp.last {
                 let ry0 = r.y + row * ch;
                 let ry1 = (ry0 + ch).min(y_max);
@@ -210,18 +226,20 @@ pub fn draw(
     }
 
     // Header chips (after tints so they stay crisp), skipped under the toolbar
-    // and when the command text would run underneath them.
+    // or selected-block hint bar, and when command text would run underneath.
     for plan in &plans {
         let r = plan.rect;
+        let x_end = (r.x + r.width).min(w);
         for sp in &plan.spans {
-            if sp.hovered {
+            if sp.hovered || sp.selected {
                 continue;
             }
             let Some((row, used)) = sp.chip_row else { continue };
             let (badge, dur, sep) = &sp.chip;
-            let text_w = (badge.chars().count() + sep.chars().count() + dur.chars().count()) * cw;
+            let text_w = (crate::ui::tabbar::text_cols(badge) + crate::ui::tabbar::text_cols(sep) + crate::ui::tabbar::text_cols(dur)) * cw;
             let pill_w = text_w + 12;
-            let right = r.x + r.width.saturating_sub(super::view::EDGE_MARGIN);
+            let margin = super::view::EDGE_MARGIN.max(crate::ui::scrollbar::hit_rect_width(cw));
+            let right = x_end.saturating_sub(margin);
             if pill_w + 8 * cw > right.saturating_sub(r.x) {
                 continue;
             }
@@ -233,45 +251,124 @@ pub fn draw(
             if y + ch > h {
                 continue;
             }
-            fill(buffer, w, x, (x + pill_w).min(w), y + 1, y + ch - 1, chip_bg_px);
+            fill(buffer, w, x, (x + pill_w).min(x_end), y + 1, y + ch - 1, chip_bg_px);
             let badge_c = if sp.running {
                 dim(ok_c, 0.35 + 0.65 * pulse)
             } else if sp.failed {
-                FAIL
+                fail_c
             } else {
                 ok_c
             };
-            render_text(buffer, w, &mut renderer.font, badge, x + 6, y, badge_c);
+            let bx = crate::ui::tabbar::draw_text(buffer, w, h, &mut renderer.font, badge, x + 6, y, (x + pill_w).min(x_end), badge_c);
             let rest = format!("{sep}{dur}");
-            render_text(buffer, w, &mut renderer.font, &rest, x + 6 + badge.chars().count() * cw, y, dim_text);
+            crate::ui::tabbar::draw_text(buffer, w, h, &mut renderer.font, &rest, bx, y, (x + pill_w).min(x_end), dim_text);
         }
     }
 
-    // Hover toolbar.
+    // Selected-block action hint bar (shown when selected and not covered by hover toolbar).
+    let hint_text = if cfg!(target_os = "macos") {
+        "\u{2318}\u{21a9} Rerun \u{00b7} \u{2318}C Copy \u{00b7} Esc dismiss"
+    } else {
+        "Ctrl+Shift+Enter Rerun \u{00b7} Ctrl+Shift+C Copy \u{00b7} Esc"
+    };
+    for plan in &plans {
+        let r = plan.rect;
+        let x_end = (r.x + r.width).min(w);
+        let y_max = (r.y + r.height).min(h);
+        for sp in &plan.spans {
+            if !sp.selected || sp.hovered {
+                continue;
+            }
+            let y0 = r.y + sp.first * ch;
+            let y1 = y0 + ch;
+            if y1 > y_max || y1 > h {
+                continue;
+            }
+            let margin = super::view::EDGE_MARGIN.max(crate::ui::scrollbar::hit_rect_width(cw));
+            let avail = x_end.saturating_sub(r.x + margin);
+            let (shown, cols) = crate::ui::tabbar::fit_title_ellipsized(hint_text, avail.saturating_sub(12) / cw.max(1));
+            if cols == 0 {
+                continue;
+            }
+            let pill_w = (cols * cw + 12).min(avail);
+            let x0 = x_end.saturating_sub(margin + pill_w).max(r.x);
+            let x1 = (x0 + pill_w).min(x_end);
+            fill(buffer, w, x0, x1, y0, y1, pack_rgb(tk.elevated));
+            let border_px = pack_rgb(ok_c);
+            fill(buffer, w, x0, x1, y0, y0 + 1, border_px);
+            fill(buffer, w, x0, x1, y1 - 1, y1, border_px);
+            fill(buffer, w, x0, x0 + 1, y0, y1, border_px);
+            fill(buffer, w, x1.saturating_sub(1), x1, y0, y1, border_px);
+            crate::ui::tabbar::draw_text(buffer, w, h, &mut renderer.font, &shown, x0 + 6, y0, x1.saturating_sub(4), tk.text);
+        }
+    }
+
+    // Hover toolbar (clipped strictly to pane `x_end`).
     for plan in &plans {
         let Some((tb, hot, _first)) = &plan.toolbar else { continue };
-        if tb.y + tb.h > h {
+        let pane_right = (plan.rect.x + plan.rect.width).min(w);
+        if tb.w == 0 || tb.x >= pane_right || tb.y + tb.h > h {
             continue;
         }
-        let bar_bg = lighten(theme_bg, 24);
-        let border = lighten(theme_bg, 56);
-        fill(buffer, w, tb.x, (tb.x + tb.w).min(w), tb.y, tb.y + tb.h, pack_rgb(bar_bg));
+        let bar_bg = tk.elevated;
+        let border = tk.border_strong;
+        let x1 = (tb.x + tb.w).min(pane_right);
+        let y1 = tb.y + tb.h;
+        if x1 <= tb.x {
+            continue;
+        }
+        fill(buffer, w, tb.x, x1, tb.y, y1, pack_rgb(bar_bg));
         // 1px outline
-        let (x1, y1) = ((tb.x + tb.w).min(w), tb.y + tb.h);
-        fill(buffer, w, tb.x, x1, tb.y, tb.y + 1, pack_rgb(border));
-        fill(buffer, w, tb.x, x1, y1 - 1, y1, pack_rgb(border));
-        fill(buffer, w, tb.x, tb.x + 1, tb.y, y1, pack_rgb(border));
-        fill(buffer, w, x1.saturating_sub(1), x1, tb.y, y1, pack_rgb(border));
+        let border_px = pack_rgb(border);
+        fill(buffer, w, tb.x, x1, tb.y, tb.y + 1, border_px);
+        fill(buffer, w, tb.x, x1, y1 - 1, y1, border_px);
+        fill(buffer, w, tb.x, (tb.x + 1).min(x1), tb.y, y1, border_px);
+        fill(buffer, w, x1.saturating_sub(1), x1, tb.y, y1, border_px);
         for (i, b) in tb.buttons.iter().enumerate() {
+            let bx0 = b.x0.min(pane_right);
+            let bx1 = b.x1.min(pane_right);
+            if bx0 >= bx1 {
+                continue;
+            }
             let is_hot = Some(b.button) == *hot;
             if is_hot {
-                tint(buffer, w, b.x0, b.x1.min(w), tb.y + 1, y1 - 1, accent, 70);
+                tint(buffer, w, bx0, bx1, tb.y + 1, y1.saturating_sub(1), ok_c, 70);
             }
-            if i > 0 {
-                fill(buffer, w, b.x0, b.x0 + 1, tb.y + 3, y1.saturating_sub(3), pack_rgb(border));
+            if i > 0 && bx0 < x1 {
+                fill(buffer, w, bx0, (bx0 + 1).min(x1), tb.y + 3, y1.saturating_sub(3), border_px);
             }
-            let col = if is_hot { accent } else { theme_fg };
-            render_text(buffer, w, &mut renderer.font, b.label, b.x0 + cw, tb.y, col);
+            let col = if is_hot { ok_c } else { tk.text };
+            crate::ui::tabbar::draw_text(buffer, w, h, &mut renderer.font, b.label, bx0 + cw, tb.y, bx1, col);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tint_and_fill_clamp_out_of_bounds_without_panicking_or_wrapping() {
+        let (w, h) = (16usize, 4usize);
+        let mut buf = vec![0u32; w * h];
+        // Inverted range (x0 > x1) and past-right-edge x0 > w must safely no-op.
+        tint(&mut buf, w, 20, 16, 0, 2, (255, 0, 0), 100);
+        fill(&mut buf, w, 20, 25, 0, 2, 0x00ff_0000);
+        assert!(buf.iter().all(|&p| p == 0));
+        // Partial right-edge clip must not wrap onto the next row.
+        fill(&mut buf, w, 14, 20, 0, 1, 0x0011_2233);
+        assert_eq!(buf[14], 0x0011_2233);
+        assert_eq!(buf[15], 0x0011_2233);
+        assert_eq!(buf[16], 0, "must not wrap onto row 1");
+    }
+
+    #[test]
+    fn non_left_edge_gutter_stays_clear_of_split_divider() {
+        // Non-left-edge split panes must return 0 room so gutter renders at rect.x
+        // outside divider_hit_tolerance.
+        assert_eq!(gutter_room(10, false), 0);
+        assert_eq!(gutter_room(5, false), 0);
+        // Left-edge panes can still center in window left padding.
+        assert!(gutter_room(10, true) > 0);
     }
 }

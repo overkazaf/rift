@@ -1,6 +1,8 @@
 //! Low-level pixel drawing: alpha blending, anti-aliased rounded rectangles,
 //! soft shadows and truncating text helpers.
 
+use unicode_width::UnicodeWidthChar;
+
 use super::{Ctx, Rect};
 use crate::config::Rgb;
 
@@ -43,17 +45,42 @@ fn rr_sdf(px: f32, py: f32, r: &Rect, rad: f32) -> f32 {
     qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rad
 }
 
-/// Ellipsize `s` to at most `max_cols` characters, ending in "…" when cut.
+/// Display width of `s` in terminal cells (wide CJK / emoji chars count as 2,
+/// zero-width combining marks count as 0).
+#[inline]
+pub fn str_cells(s: &str) -> usize {
+    s.chars().map(|c| c.width().unwrap_or(0)).sum()
+}
+
+/// Ellipsize `s` to at most `max_cols` terminal cells, ending in "…" when cut.
 pub fn ellipsize(s: &str, max_cols: usize) -> String {
-    let n = s.chars().count();
-    if n <= max_cols {
+    if str_cells(s) <= max_cols {
         return s.to_string();
     }
     if max_cols == 0 {
         return String::new();
     }
-    let mut out: String = s.chars().take(max_cols - 1).collect();
-    out.push('…');
+    if max_cols == 1 {
+        return "\u{2026}".to_string();
+    }
+    let budget = max_cols - 1;
+    let mut out = String::new();
+    let mut cols = 0usize;
+    for c in s.chars() {
+        let w = c.width().unwrap_or(0);
+        if w == 0 {
+            if !c.is_control() && !out.is_empty() {
+                out.push(c);
+            }
+            continue;
+        }
+        if cols + w > budget {
+            break;
+        }
+        out.push(c);
+        cols += w;
+    }
+    out.push('\u{2026}');
     out
 }
 
@@ -235,9 +262,9 @@ impl<'a> Ctx<'a> {
         for px in self.buf.iter_mut() {
             let t = *px >> 24;
             if t == 0 {
-                let r = ((*px >> 16) & 0xff) * keep >> 8;
-                let g = ((*px >> 8) & 0xff) * keep >> 8;
-                let b = (*px & 0xff) * keep >> 8;
+                let r = (((*px >> 16) & 0xff) * keep) >> 8;
+                let g = (((*px >> 8) & 0xff) * keep) >> 8;
+                let b = ((*px & 0xff) * keep) >> 8;
                 *px = (r << 16) | (g << 8) | b;
             } else {
                 *px = crate::ui::blend_ui(*px, (0, 0, 0), alpha);
@@ -247,9 +274,9 @@ impl<'a> Ctx<'a> {
 
     // ---- text -------------------------------------------------------------
 
-    /// Text width in pixels.
+    /// Text width in pixels (wide CJK / emoji chars count as 2 cells).
     pub fn tw(&self, s: &str) -> usize {
-        s.chars().count() * self.tk.cw
+        str_cells(s) * self.tk.cw
     }
 
     /// How many characters fit in `px` pixels.
@@ -298,6 +325,28 @@ mod tests {
         assert_eq!(ellipsize("hello", 1), "…");
         assert_eq!(ellipsize("hello", 0), "");
         assert_eq!(ellipsize("héllo wörld", 5).chars().count(), 5);
+    }
+
+    #[test]
+    fn ellipsize_and_tw_handle_cjk_wide_chars() {
+        // Each CJK char occupies 2 cells.
+        assert_eq!(str_cells("中文测试"), 8);
+        assert_eq!(ellipsize("中文测试", 8), "中文测试");
+        assert_eq!(ellipsize("中文测试", 5), "中文…");
+        assert_eq!(ellipsize("中文测试", 4), "中…");
+        assert_eq!(ellipsize("中文测试", 2), "…");
+        assert_eq!(ellipsize("a中b文", 4), "a中…");
+        assert!(str_cells(&ellipsize("中文测试", 5)) <= 5);
+        assert!(str_cells(&ellipsize("中文测试", 4)) <= 4);
+
+        // Verify Ctx::tw advances 2*cw per CJK character.
+        let mut font = crate::renderer::font::FontManager::new(&crate::config::find_font_path(), 14.0);
+        let cw = font.cell_width.max(1);
+        let tk = crate::ui::kit::Tokens::new(&crate::config::Theme::catppuccin_mocha(), cw, font.cell_height.max(1));
+        let mut buf = vec![0u32; 64];
+        let cx = Ctx::new(&mut buf, 8, 8, &mut font, &tk);
+        assert_eq!(cx.tw("a中"), 3 * cw);
+        assert_eq!(cx.tw("终端"), 4 * cw);
     }
 
     #[test]

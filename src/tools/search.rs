@@ -323,8 +323,10 @@ impl SearchOverlay {
 
         let mut chars: Vec<char> = Vec::new();
         let mut pos: Vec<(usize, usize, usize)> = Vec::new();
+        let mut scratch = compiled_re.as_ref().map(|re| RegexScratch::new(re.prog.len()));
+        let mut step_budget: usize = MAX_SEARCH_STEPS;
         let mut i = 0;
-        while i < total {
+        while i < total && self.matches.len() < MAX_SEARCH_MATCHES && step_budget > 0 {
             chars.clear();
             pos.clear();
             loop {
@@ -357,6 +359,7 @@ impl SearchOverlay {
                 }
             }
             if let Some(ref re) = compiled_re {
+                let sc = scratch.as_mut().expect("scratch matches compiled_re");
                 // Trim trailing empty cells on logical lines for regex `$` anchors.
                 let trimmed_len = chars
                     .iter()
@@ -364,24 +367,30 @@ impl SearchOverlay {
                     .map_or(0, |k| k + 1);
                 let hay = &chars[..trimmed_len];
                 let mut st = 0;
-                while st <= hay.len() {
-                    if let Some((ms, me)) = re.find_at(hay, st) {
-                        if me > ms {
+                while st <= hay.len() && self.matches.len() < MAX_SEARCH_MATCHES && step_budget > 0 {
+                    match re.find_at_scratch(hay, st, sc, &mut step_budget) {
+                        Some((ms, me)) if me > ms => {
                             let (row, col_start, _) = pos[ms];
                             let (end_row, _, end_col) = pos[me - 1];
                             let col_end = if end_row == row { end_col } else { row_at(row).len() };
                             self.matches.push(SearchMatch { row, col_start, col_end });
                             st = me;
-                            continue;
                         }
+                        Some((ms, _)) => {
+                            // Empty match at `ms`: advance past `ms` instead of re-scanning `st..=ms`.
+                            st = ms + 1;
+                        }
+                        None => break,
                     }
-                    st += 1;
                 }
             } else {
                 if chars.len() < literal_query.len() {
                     continue;
                 }
                 for st in 0..=chars.len() - literal_query.len() {
+                    if self.matches.len() >= MAX_SEARCH_MATCHES {
+                        break;
+                    }
                     if chars[st] != literal_query[0] || chars[st..st + literal_query.len()] != literal_query[..] {
                         continue;
                     }
@@ -598,6 +607,42 @@ enum Inst {
     Match,
 }
 
+const MAX_RE_DEPTH: usize = 64;
+const MAX_RE_INSTS: usize = 4_096;
+const MAX_SEARCH_STEPS: usize = 2_000_000;
+const MAX_SEARCH_MATCHES: usize = 50_000;
+
+struct RegexScratch {
+    cur: Vec<usize>,
+    next: Vec<usize>,
+    seen: Vec<usize>,
+    stack: Vec<usize>,
+    gen: usize,
+}
+
+impl RegexScratch {
+    fn new(states: usize) -> Self {
+        Self {
+            cur: Vec::with_capacity(states),
+            next: Vec::with_capacity(states),
+            seen: vec![0; states],
+            stack: Vec::with_capacity(states.min(256)),
+            gen: 0,
+        }
+    }
+
+    #[inline]
+    fn next_gen(&mut self) -> usize {
+        if self.gen == usize::MAX {
+            self.seen.fill(0);
+            self.gen = 1;
+        } else {
+            self.gen += 1;
+        }
+        self.gen
+    }
+}
+
 struct MiniRegex {
     prog: Vec<Inst>,
 }
@@ -605,39 +650,59 @@ struct MiniRegex {
 impl MiniRegex {
     fn compile(pattern: &str, case_sensitive: bool) -> Result<Self, String> {
         let chars: Vec<char> = pattern.chars().collect();
-        let mut p = ReParser { chars: &chars, pos: 0, case_sensitive };
+        let mut p = ReParser { chars: &chars, pos: 0, case_sensitive, depth: 0 };
         let mut prog = p.parse_alt()?;
         if p.pos < p.chars.len() {
             return Err("unexpected ')'".into());
+        }
+        if prog.len() >= MAX_RE_INSTS {
+            return Err("pattern too large".into());
         }
         prog.push(Inst::Match);
         Ok(Self { prog })
     }
 
-    /// Thompson NFA simulation: linear O(N * states) worst-case, zero ReDoS.
-    fn find_at(&self, hay: &[char], from: usize) -> Option<(usize, usize)> {
+    /// Thompson NFA simulation reusing scratch buffers and bounded by `budget`.
+    fn find_at_scratch(
+        &self,
+        hay: &[char],
+        from: usize,
+        sc: &mut RegexScratch,
+        budget: &mut usize,
+    ) -> Option<(usize, usize)> {
         for start in from..=hay.len() {
-            if let Some(end) = self.match_from(hay, start) {
+            if *budget == 0 {
+                return None;
+            }
+            if let Some(end) = self.match_from_scratch(hay, start, sc, budget) {
                 return Some((start, end));
             }
         }
         None
     }
 
-    fn match_from(&self, hay: &[char], start: usize) -> Option<usize> {
-        let n = self.prog.len();
-        let mut cur = Vec::with_capacity(n);
-        let mut next = Vec::with_capacity(n);
-        let mut seen = vec![0usize; n];
-        let mut gen = 1usize;
+    fn match_from_scratch(
+        &self,
+        hay: &[char],
+        start: usize,
+        sc: &mut RegexScratch,
+        budget: &mut usize,
+    ) -> Option<usize> {
+        sc.cur.clear();
+        sc.next.clear();
 
-        let add = |pc: usize, pos: usize, list: &mut Vec<usize>, seen: &mut [usize], gen: usize, prog: &[Inst]| {
-            let mut stack = vec![pc];
+        let add = |pc: usize, pos: usize, list: &mut Vec<usize>, seen: &mut [usize], stack: &mut Vec<usize>, gen: usize, prog: &[Inst], budget: &mut usize| {
+            stack.clear();
+            stack.push(pc);
             while let Some(ip) = stack.pop() {
                 if ip >= prog.len() || seen[ip] == gen {
                     continue;
                 }
                 seen[ip] = gen;
+                *budget = budget.saturating_sub(1);
+                if *budget == 0 {
+                    return;
+                }
                 match prog[ip] {
                     Inst::Jmp(t) => stack.push(t),
                     Inst::Split(a, b) => {
@@ -659,21 +724,27 @@ impl MiniRegex {
             }
         };
 
-        add(0, start, &mut cur, &mut seen, gen, &self.prog);
+        let gen = sc.next_gen();
+        add(0, start, &mut sc.cur, &mut sc.seen, &mut sc.stack, gen, &self.prog, budget);
         let mut best: Option<usize> = None;
         let mut pos = start;
         loop {
-            if cur.iter().any(|&ip| matches!(self.prog[ip], Inst::Match)) {
+            if sc.cur.iter().any(|&ip| matches!(self.prog[ip], Inst::Match)) {
                 best = Some(pos);
             }
-            if pos >= hay.len() || cur.is_empty() {
+            if pos >= hay.len() || sc.cur.is_empty() || *budget == 0 {
                 break;
             }
             let c = hay[pos];
             pos += 1;
-            gen += 1;
-            next.clear();
-            for &ip in &cur {
+            let gen = sc.next_gen();
+            sc.next.clear();
+            for idx in 0..sc.cur.len() {
+                let ip = sc.cur[idx];
+                *budget = budget.saturating_sub(1);
+                if *budget == 0 {
+                    break;
+                }
                 let matched = match &self.prog[ip] {
                     Inst::Char(x) => c == *x,
                     Inst::Any => true,
@@ -684,10 +755,10 @@ impl MiniRegex {
                     _ => false,
                 };
                 if matched {
-                    add(ip + 1, pos, &mut next, &mut seen, gen, &self.prog);
+                    add(ip + 1, pos, &mut sc.next, &mut sc.seen, &mut sc.stack, gen, &self.prog, budget);
                 }
             }
-            std::mem::swap(&mut cur, &mut next);
+            std::mem::swap(&mut sc.cur, &mut sc.next);
         }
         best
     }
@@ -697,6 +768,7 @@ struct ReParser<'a> {
     chars: &'a [char],
     pos: usize,
     case_sensitive: bool,
+    depth: usize,
 }
 
 impl<'a> ReParser<'a> {
@@ -719,6 +791,9 @@ impl<'a> ReParser<'a> {
         while self.peek() == Some('|') {
             self.next();
             let right = self.parse_concat()?;
+            if left.len().saturating_add(right.len()).saturating_add(2) > MAX_RE_INSTS {
+                return Err("pattern too large".into());
+            }
             let mut out = Vec::with_capacity(left.len() + right.len() + 2);
             let r_start = 1 + left.len() + 1;
             let end = r_start + right.len();
@@ -739,6 +814,9 @@ impl<'a> ReParser<'a> {
             }
             let atom = self.parse_quantified()?;
             let off = out.len();
+            if off.saturating_add(atom.len()) > MAX_RE_INSTS {
+                return Err("pattern too large".into());
+            }
             shift_append(&mut out, atom, off);
         }
         Ok(out)
@@ -780,7 +858,13 @@ impl<'a> ReParser<'a> {
         match self.next() {
             None => Err("unexpected end of pattern".into()),
             Some('(') => {
-                let inner = self.parse_alt()?;
+                if self.depth >= MAX_RE_DEPTH {
+                    return Err("pattern nesting too deep".into());
+                }
+                self.depth += 1;
+                let inner = self.parse_alt();
+                self.depth -= 1;
+                let inner = inner?;
                 if self.next() != Some(')') {
                     return Err("unclosed '('".into());
                 }
@@ -965,5 +1049,31 @@ mod tests {
         assert_eq!(s.hit_test(5, 5), SearchHit::Outside);
         let _ = s.handle_click(l.case_btn.x + 2, l.case_btn.y + 2);
         assert!(s.case_sensitive);
+    }
+
+    #[test]
+    fn deep_nested_regex_returns_error_without_stack_overflow() {
+        let mut s = SearchOverlay::new();
+        s.toggle_regex();
+        s.query = "(".repeat(5000);
+        let sb = VecDeque::new();
+        let grid = vec![make_row("hello world")];
+        s.search(&sb, &grid);
+        assert!(s.regex_error.is_some());
+        assert_eq!(s.match_count(), 0);
+    }
+
+    #[test]
+    fn empty_matching_regex_on_long_line_is_bounded_and_fast() {
+        let mut s = SearchOverlay::new();
+        s.toggle_regex();
+        s.query = "a*".into();
+        let sb = VecDeque::new();
+        let line = "b".repeat(4000) + "aaa";
+        let grid = vec![make_row(&line)];
+        let t0 = std::time::Instant::now();
+        s.search(&sb, &grid);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(s.match_count(), 1);
     }
 }

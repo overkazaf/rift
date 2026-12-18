@@ -88,8 +88,41 @@ fn single_quoted_value(raw: &str, key: &str) -> Option<String> {
     None
 }
 
+/// Strip outer matching quote/backtick pairs (`"..."`, `'...'`, `` `...` ``)
+/// ONLY when the opening and closing delimiters match and wrap the entire value
+/// (no unescaped delimiter of the same kind inside), so balanced trailing
+/// shell quotes such as `echo "hi"` are preserved intact.
+fn strip_matching_quotes(mut s: &str) -> &str {
+    loop {
+        s = s.trim();
+        let unwrapped = ['"', '\'', '`'].iter().find_map(|&q| {
+            let inner = s.strip_prefix(q)?.strip_suffix(q)?;
+            // Make sure `q` doesn't close earlier inside the value (e.g. `"a" "b"`).
+            let mut escaped = false;
+            for c in inner.chars() {
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if c == '\\' && q != '\'' {
+                    escaped = true;
+                    continue;
+                }
+                if c == q {
+                    return None;
+                }
+            }
+            Some(inner)
+        });
+        match unwrapped {
+            Some(inner) => s = inner,
+            None => return s,
+        }
+    }
+}
+
 /// `key: value` / `key = value` at the start of a line (bullets and fences
-/// ignored); surrounding quotes, backticks and a trailing comma are dropped.
+/// ignored); matching outer quotes/backticks and a trailing comma are dropped.
 fn line_value(raw: &str, key: &str) -> Option<String> {
     for line in raw.lines() {
         let l = line.trim().trim_start_matches(['-', '*', '`']).trim_start();
@@ -98,7 +131,7 @@ fn line_value(raw: &str, key: &str) -> Option<String> {
             continue;
         }
         let Some(v) = l[key.len()..].trim_start().strip_prefix([':', '=']) else { continue };
-        let v = v.trim().trim_end_matches(',').trim().trim_matches(['"', '\'', '`']).trim();
+        let v = strip_matching_quotes(v.trim().trim_end_matches(',').trim()).trim();
         if !v.is_empty() && v != "null" {
             return Some(v.to_string());
         }
@@ -344,5 +377,14 @@ mod tests {
         assert!(parse_first_object("no json here").is_none());
         assert!(parse_first_object("{\"command\": ").is_none());
         assert!(parse_first_object("").is_none());
+    }
+
+    #[test]
+    fn line_value_preserves_balanced_shell_quotes() {
+        assert_eq!(lenient_reply("command: echo \"hi\""), Some(("echo \"hi\"".into(), "".into())));
+        assert_eq!(lenient_reply("command: echo 'hello world'"), Some(("echo 'hello world'".into(), "".into())));
+        assert_eq!(lenient_reply("command: `echo \"hi\"`"), Some(("echo \"hi\"".into(), "".into())));
+        assert_eq!(lenient_reply("command: \"a\" \"b\""), Some(("\"a\" \"b\"".into(), "".into())));
+        assert_eq!(lenient_reply("command: \"cargo build\""), Some(("cargo build".into(), "".into())));
     }
 }

@@ -29,11 +29,17 @@ pub struct Thumb {
 /// Thumb for a track of `track_h` px showing `rows` of `rows + sb_len` lines
 /// scrolled back by `offset`. `None` when there is nothing to scroll.
 pub fn thumb(track_h: usize, rows: usize, sb_len: usize, offset: usize) -> Option<Thumb> {
+    thumb_scaled(track_h, rows, sb_len, offset, 1.0)
+}
+
+/// HiDPI-scaled variant of [`thumb`] (scales `MIN_THUMB` by `scale_factor`).
+pub fn thumb_scaled(track_h: usize, rows: usize, sb_len: usize, offset: usize, scale: f32) -> Option<Thumb> {
     if track_h == 0 || sb_len == 0 || rows == 0 {
         return None;
     }
     let total = sb_len + rows;
-    let h = (track_h * rows / total).max(MIN_THUMB.min(track_h)).min(track_h);
+    let min_thumb = ((MIN_THUMB as f32) * scale.clamp(1.0, 4.0)).round() as usize;
+    let h = (track_h * rows / total).max(min_thumb.min(track_h)).min(track_h);
     let range = track_h - h;
     let offset = offset.min(sb_len);
     // offset == sb_len -> top (y = 0); offset == 0 -> bottom (y = range).
@@ -76,16 +82,40 @@ pub fn hit_track(track_h: usize, rows: usize, sb_len: usize, offset: usize, y: u
     }
 }
 
+/// Pixel width of the scrollbar hit zone for `cell_w`.
+pub fn hit_rect_width(cell_w: usize) -> usize {
+    (cell_w + 4).clamp(10, 24)
+}
+
 /// Pixel rect of the hit zone (wider than the drawn bar) for a pane.
 pub fn hit_rect(pane: PaneRect, cell_w: usize) -> PaneRect {
-    let w = (cell_w + 4).clamp(10, 24).min(pane.width);
+    let w = hit_rect_width(cell_w).min(pane.width);
+    PaneRect { x: pane.x + pane.width - w, y: pane.y, width: w, height: pane.height }
+}
+
+/// HiDPI-scaled variant of [`hit_rect`].
+#[allow(dead_code)]
+pub fn hit_rect_scaled(pane: PaneRect, cell_w: usize, scale: f32) -> PaneRect {
+    let s = scale.clamp(1.0, 4.0);
+    let w = (cell_w + (4.0 * s).round() as usize)
+        .clamp((10.0 * s).round() as usize, (24.0 * s).round() as usize)
+        .min(pane.width);
     PaneRect { x: pane.x + pane.width - w, y: pane.y, width: w, height: pane.height }
 }
 
 /// Width of the drawn bar.
+#[allow(dead_code)]
 pub fn bar_width(cell_w: usize, emphasized: bool) -> usize {
-    let base = (cell_w / 2).clamp(4, 8);
-    if emphasized { base + 2 } else { base }
+    bar_width_scaled(cell_w, emphasized, 1.0)
+}
+
+/// HiDPI-scaled width of the drawn bar.
+pub fn bar_width_scaled(cell_w: usize, emphasized: bool, scale: f32) -> usize {
+    let s = scale.clamp(1.0, 4.0);
+    let lo = (4.0 * s).round() as usize;
+    let hi = (8.0 * s).round() as usize;
+    let base = (cell_w / 2).clamp(lo, hi);
+    if emphasized { base + (2.0 * s).round() as usize } else { base }
 }
 
 pub fn contains(r: PaneRect, x: usize, y: usize) -> bool {
@@ -140,11 +170,13 @@ impl ScrollbarState {
         noted
     }
 
-    /// Forget all activity (e.g. after switching tabs).
+    /// Forget all activity and cancel any active drag (e.g. after switching tabs
+    /// or losing focus).
     pub fn reset(&mut self) {
         self.activity = None;
         self.seen = None;
         self.hover = None;
+        self.drag = None;
         self.settled = true;
     }
 
@@ -227,6 +259,7 @@ fn blend_px(base: u32, c: Rgb, a: u32) -> u32 {
 }
 
 /// Draw the bar for `pane` (rect) onto `buffer`. `a` is the overall opacity.
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn draw(
     buffer: &mut [u32],
     buf_w: usize,
@@ -237,18 +270,39 @@ pub fn draw(
     emphasized: bool,
     color: Rgb,
 ) {
-    if a == 0 || pane.width < 12 {
+    draw_scaled(buffer, buf_w, pane, cell_w, th, a, emphasized, color, 1.0);
+}
+
+/// HiDPI-scaled scrollbar drawing with anti-aliased pill caps.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_scaled(
+    buffer: &mut [u32],
+    buf_w: usize,
+    pane: PaneRect,
+    cell_w: usize,
+    th: Thumb,
+    a: u8,
+    emphasized: bool,
+    color: Rgb,
+    scale: f32,
+) {
+    if a == 0 || pane.width < 12 || th.h == 0 {
         return;
     }
-    let bw = bar_width(cell_w, emphasized);
-    let x0 = pane.x + pane.width - bw - 2;
+    let s = scale.clamp(1.0, 4.0);
+    let bw = bar_width_scaled(cell_w, emphasized, s);
+    let margin = (2.0 * s).round() as usize;
+    if pane.width <= bw + margin {
+        return;
+    }
+    let x0 = pane.x + pane.width - bw - margin;
     let rows_end = pane.y + pane.height;
 
     // Faint track while emphasized.
     if emphasized {
         let ta = (a as u32 * 28) / 255;
         for y in pane.y..rows_end {
-            for x in x0..x0 + bw {
+            for x in x0..(x0 + bw).min(buf_w) {
                 let i = y * buf_w + x;
                 if i < buffer.len() {
                     buffer[i] = blend_px(buffer[i], color, ta);
@@ -257,17 +311,32 @@ pub fn draw(
         }
     }
 
+    // Anti-aliased pill thumb via signed-distance coverage.
     let alpha = (a as u32 * if emphasized { 190 } else { 130 }) / 255;
-    let r = (bw / 2) as i32;
+    let rad = (bw as f32 * 0.5).min(th.h as f32 * 0.5);
+    let cx = x0 as f32 + bw as f32 * 0.5;
+    let cy = (pane.y + th.y) as f32 + th.h as f32 * 0.5;
+    let hx = bw as f32 * 0.5 - rad;
+    let hy = th.h as f32 * 0.5 - rad;
     for dy in 0..th.h {
-        // Rounded caps: inset the first/last rows.
-        let from_edge = dy.min(th.h - 1 - dy) as i32;
-        let inset = if from_edge < r { ((r - from_edge) as usize + 1) / 2 } else { 0 };
         let y = pane.y + th.y + dy;
-        for x in (x0 + inset)..(x0 + bw).saturating_sub(inset) {
-            let i = y * buf_w + x;
-            if i < buffer.len() {
-                buffer[i] = blend_px(buffer[i], color, alpha);
+        let fy = y as f32 + 0.5;
+        let qy = (fy - cy).abs() - hy;
+        for dx in 0..bw {
+            let x = x0 + dx;
+            if x >= buf_w {
+                break;
+            }
+            let fx = x as f32 + 0.5;
+            let qx = (fx - cx).abs() - hx;
+            let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rad;
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            let px_a = (alpha as f32 * cov).round() as u32;
+            if px_a > 0 {
+                let i = y * buf_w + x;
+                if i < buffer.len() {
+                    buffer[i] = blend_px(buffer[i], color, px_a);
+                }
             }
         }
     }
@@ -412,5 +481,13 @@ mod tests {
         let mut blank = vec![0u32; w * h];
         draw(&mut blank, w, pane, 8, th, 0, false, (255, 255, 255));
         assert!(blank.iter().all(|&p| p == 0));
+    }
+
+    #[test]
+    fn reset_clears_active_drag() {
+        let mut s = ScrollbarState { drag: Some(Drag { pane: 0, grab: 12 }), hover: Some(0), ..Default::default() };
+        s.reset();
+        assert!(s.drag.is_none());
+        assert!(s.hover.is_none());
     }
 }

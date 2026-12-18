@@ -9,8 +9,10 @@ const PS_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct ProcessTree {
     pub visible: bool,
     entries: Vec<ProcessInfo>,
+    scroll: usize,
+    error: Option<String>,
     shell_pid: Option<u32>,
-    task: BgTask<Vec<ProcessInfo>>,
+    task: BgTask<Result<Vec<ProcessInfo>, String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,6 +37,8 @@ impl ProcessTree {
         Self {
             visible: false,
             entries: Vec::new(),
+            scroll: 0,
+            error: None,
             shell_pid: None,
             task: BgTask::new(),
         }
@@ -50,6 +54,11 @@ impl ProcessTree {
         self.task.is_loading()
     }
 
+    /// Cancel any in-flight background `ps` refresh.
+    pub fn cancel(&mut self) {
+        self.task.cancel();
+    }
+
     pub fn toggle(&mut self) {
         self.visible = !self.visible;
         if self.visible {
@@ -63,6 +72,7 @@ impl ProcessTree {
     /// call [`poll_async`] to adopt finished results.
     pub fn refresh(&mut self) {
         let root_pid = self.shell_pid.unwrap_or_else(std::process::id);
+        self.error = None;
         self.task.spawn("process-tree", true, move |cancel| {
             fetch_tree(root_pid, cancel)
         });
@@ -70,10 +80,21 @@ impl ProcessTree {
 
     /// Adopt completed background results. Returns `true` when state changed.
     pub fn poll_async(&mut self) -> bool {
-        let Some(entries) = self.task.poll() else {
+        let Some(result) = self.task.poll() else {
             return false;
         };
-        self.entries = entries;
+        match result {
+            Ok(entries) => {
+                self.entries = entries;
+                self.error = None;
+                self.scroll = self.scroll.min(self.entries.len().saturating_sub(1));
+            }
+            Err(err) => {
+                self.entries.clear();
+                self.scroll = 0;
+                self.error = Some(err);
+            }
+        }
         true
     }
 
@@ -83,8 +104,15 @@ impl ProcessTree {
                 self.visible = false;
                 self.task.cancel();
             }
+            ProcTreeKey::Up | ProcTreeKey::Char('k') => {
+                self.scroll = self.scroll.saturating_sub(1);
+            }
+            ProcTreeKey::Down | ProcTreeKey::Char('j') => {
+                let max = self.entries.len().saturating_sub(1);
+                self.scroll = (self.scroll + 1).min(max);
+            }
             ProcTreeKey::Char('r') => self.refresh(),
-            _ => {}
+            ProcTreeKey::Char(_) => {}
         }
     }
 
@@ -108,17 +136,27 @@ impl ProcessTree {
         let rect = cx.centered_cols(64, want.min(height * 3 / 4));
         let count = if self.is_loading() {
             "loading".to_string()
+        } else if self.error.is_some() {
+            "error".to_string()
         } else {
             format!("{} processes", self.entries.len())
         };
-        let badge_tone = if self.is_loading() { Tone::Accent } else { Tone::Neutral };
+        let badge_tone = if self.is_loading() {
+            Tone::Accent
+        } else if self.error.is_some() {
+            Tone::Danger
+        } else {
+            Tone::Neutral
+        };
         let spec = PanelSpec::new("Process Tree")
             .badge(&count, badge_tone)
-            .hints(&[("r", "refresh"), ("Esc", "close")]);
+            .hints(&[("Up/Down", "scroll"), ("r", "refresh"), ("Esc", "close")]);
         let body = cx.panel(rect, &spec);
         if self.entries.is_empty() {
             if self.is_loading() {
                 cx.empty_state(body, "Loading process tree...", "Inspecting child processes in background");
+            } else if let Some(ref err) = self.error {
+                cx.empty_state(body, "Failed to query processes", err);
             } else {
                 cx.empty_state(body, "No child processes", "");
             }
@@ -136,6 +174,8 @@ impl ProcessTree {
                 ])
             })
             .collect();
+        let vis = cx.rows_fit(body.h.saturating_sub(tk.row_h));
+        let scroll = self.scroll.min(rows.len().saturating_sub(vis));
         cx.table(
             body,
             &[
@@ -146,23 +186,29 @@ impl ProcessTree {
             ],
             &rows,
             None,
-            0,
+            scroll,
         );
     }
 }
 
 pub enum ProcTreeKey {
+    Up,
+    Down,
     Escape,
     Char(char),
 }
 
-fn fetch_tree(root_pid: u32, cancel: &AtomicBool) -> Vec<ProcessInfo> {
+fn fetch_tree(root_pid: u32, cancel: &AtomicBool) -> Result<Vec<ProcessInfo>, String> {
     let spec = CmdSpec::new("ps")
         .args(["-eo", "pid=,ppid=,pcpu=,pmem=,comm="])
         .timeout(PS_TIMEOUT);
-    match run_spec_cancel(&spec, Some(cancel)) {
-        Ok(out) if out.success => build_tree(&out.stdout_str(), root_pid),
-        _ => Vec::new(),
+    let out = run_spec_cancel(&spec, Some(cancel))?;
+    if out.success {
+        Ok(build_tree(&out.stdout_str(), root_pid))
+    } else {
+        let stderr = out.stderr_str();
+        let msg = stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("ps failed");
+        Err(msg.trim().to_string())
     }
 }
 
@@ -277,5 +323,17 @@ mod tests {
         let ps = "10 20 0.0 0.0 a\n20 10 0.0 0.0 b\n";
         let tree = build_tree(ps, 10);
         assert_eq!(tree.len(), 2);
+    }
+
+    #[test]
+    fn supports_bounded_scrolling() {
+        let mut pt = ProcessTree::new();
+        pt.entries = build_tree("1 0 0 0 a\n2 1 0 0 b\n3 2 0 0 c\n", 1);
+        for _ in 0..10 {
+            pt.handle_key(ProcTreeKey::Down);
+        }
+        assert_eq!(pt.scroll, 2);
+        pt.handle_key(ProcTreeKey::Up);
+        assert_eq!(pt.scroll, 1);
     }
 }

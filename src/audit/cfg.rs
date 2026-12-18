@@ -90,7 +90,7 @@ fn malformed_and_hostile_configs() {
                 "bom_prefix" => s.check("bom_file_parsed", c.font_size == 22.0 && c.theme_name == "nord", format!("font_size={} theme={}", c.font_size, c.theme_name)),
                 "crlf" => s.check("crlf_file_parsed", c.font_size == 22.0 && c.theme_name == "nord", format!("font_size={} theme={:?}", c.font_size, c.theme_name)),
                 "inline_comment" => s.check("inline_comments_supported", c.font_size == 22.0 && c.theme_name == "nord", format!("font_size={} theme={:?}", c.font_size, c.theme_name)),
-                "single_quoted" => s.check("single_quoted_strings", c.theme_name == "nord", format!("{}", c.theme_name)),
+                "single_quoted" => s.check("single_quoted_strings", c.theme_name == "nord", &c.theme_name),
                 "string_with_equals_and_hash" => s.check("hash_inside_string_kept", c.font_path.as_deref() == Some("/tmp/a=b#c.ttf"), format!("{:?}", c.font_path)),
                 "unknown_theme" => s.info("unknown_theme_fallback", format!("theme_name={} (warns via log::warn only; no user-visible message)", c.theme_name)),
                 _ => {}

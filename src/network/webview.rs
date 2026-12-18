@@ -29,11 +29,30 @@ pub struct PollOutcome {
 /// as done after this long, so the progress bar cannot spin forever.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Injected into every page so clicks/keys inside the native webview (which
-/// winit never sees) can tell the app that the browser has keyboard focus.
+/// Injected into every page so user-initiated clicks/keys inside the native
+/// webview (which winit never sees) can tell the app that the browser has
+/// keyboard focus. Checks `e.isTrusted` so synthetic JS events are ignored.
 #[cfg(feature = "webview")]
-const FOCUS_SCRIPT: &str = "(function(){var p=function(){try{window.ipc.postMessage('focus')}catch(e){}};\
+const FOCUS_SCRIPT: &str = "(function(){var p=function(e){if(!e||!e.isTrusted)return;try{window.ipc.postMessage('focus')}catch(_){}};\
 window.addEventListener('mousedown',p,true);window.addEventListener('keydown',p,true);})();";
+
+/// Restrict `window.open` / `target=_blank` navigations to `http://` and
+/// `https://` URLs with no control characters, blocking `file://` and custom
+/// OS URL schemes.
+#[allow(dead_code)]
+pub(crate) fn is_safe_new_window_url(url: &str) -> bool {
+    if url.chars().any(char::is_control) {
+        return false;
+    }
+    let rest = if let Some(r) = url.get(..7).filter(|p| p.eq_ignore_ascii_case("http://")).map(|_| &url[7..]) {
+        r
+    } else if let Some(r) = url.get(..8).filter(|p| p.eq_ignore_ascii_case("https://")).map(|_| &url[8..]) {
+        r
+    } else {
+        return false;
+    };
+    !rest.is_empty() && !rest.starts_with('/')
+}
 
 #[allow(dead_code)]
 pub struct WebViewPane {
@@ -86,7 +105,11 @@ impl WebViewPane {
             .with_transparent(false)
             .with_devtools(true)
             .with_initialization_script(FOCUS_SCRIPT)
-            .with_ipc_handler(move |_req| sender(&t5, &w5, WvEvent::Focused))
+            .with_ipc_handler(move |req| {
+                if req.body() == "focus" {
+                    sender(&t5, &w5, WvEvent::Focused);
+                }
+            })
             .with_on_page_load_handler(move |ev, _url| {
                 let e = match ev {
                     PageLoadEvent::Started => WvEvent::LoadStarted,
@@ -100,7 +123,11 @@ impl WebViewPane {
                 true
             })
             .with_new_window_req_handler(move |url, _features| {
-                sender(&t4, &w4, WvEvent::NewWindow(url));
+                if is_safe_new_window_url(&url) {
+                    sender(&t4, &w4, WvEvent::NewWindow(url));
+                } else {
+                    log::warn!("WebView blocked NewWindow request with disallowed scheme: {url}");
+                }
                 NewWindowResponse::Deny
             })
             .build_as_child(window.as_ref())
@@ -132,8 +159,18 @@ impl WebViewPane {
     }
 
     /// Drain pending wry events and refresh derived state (URL, history flags).
+    #[allow(dead_code)]
     pub fn poll_events(&mut self) -> PollOutcome {
+        self.poll_events_filtered(false)
+    }
+
+    /// Like [`poll_events`], optionally ignoring `WvEvent::Focused` IPC (e.g.
+    /// while the user is actively editing the address bar so untrusted page JS
+    /// cannot hijack focus).
+    pub fn poll_events_filtered(&mut self, ignore_focus: bool) -> PollOutcome {
         let mut out = PollOutcome::default();
+        #[cfg(not(feature = "webview"))]
+        let _ = ignore_focus;
         #[cfg(feature = "webview")]
         {
             while let Ok(ev) = self.rx.try_recv() {
@@ -149,8 +186,18 @@ impl WebViewPane {
                     }
                     WvEvent::Title(t) => self.title = t,
                     WvEvent::Navigated => {}
-                    WvEvent::NewWindow(url) => self.navigate(&url),
-                    WvEvent::Focused => out.focus_clicked = true,
+                    WvEvent::NewWindow(url) => {
+                        if is_safe_new_window_url(&url) {
+                            self.navigate(&url);
+                        } else {
+                            log::warn!("WebView blocked NewWindow navigation: {url}");
+                        }
+                    }
+                    WvEvent::Focused => {
+                        if !ignore_focus {
+                            out.focus_clicked = true;
+                        }
+                    }
                 }
             }
             // Main-frame URL (also catches pushState navigation, which fires no handler).
@@ -276,5 +323,23 @@ fn logical_rect((x, y, w, h): LogicalBounds) -> wry::Rect {
     wry::Rect {
         position: wry::dpi::LogicalPosition::new(x, y).into(),
         size: wry::dpi::LogicalSize::new(w.max(1.0), h.max(1.0)).into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_safe_new_window_url;
+
+    #[test]
+    fn new_window_allows_only_http_and_https() {
+        assert!(is_safe_new_window_url("https://example.com/path"));
+        assert!(is_safe_new_window_url("http://localhost:3000"));
+        assert!(is_safe_new_window_url("HTTPS://EXAMPLE.COM"));
+        assert!(!is_safe_new_window_url("file:///etc/passwd"));
+        assert!(!is_safe_new_window_url("javascript:alert(1)"));
+        assert!(!is_safe_new_window_url("ssh://evil.example"));
+        assert!(!is_safe_new_window_url("custom-app://open"));
+        assert!(!is_safe_new_window_url("https:///etc/passwd"));
+        assert!(!is_safe_new_window_url("https://example.com/\nfoo"));
     }
 }

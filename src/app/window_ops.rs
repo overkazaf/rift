@@ -277,9 +277,10 @@ pub fn request_close(app: &mut App, id: WinId, confirm: bool, save_if_last: bool
     if confirm {
         let n = app.wm_of_win(id).map_or(0, |wm| window_running_processes(wm, &app.agents));
         if n > 0 {
-            app.activate(id);
-            crate::ui::confirm::show_close_window(app, id, n, save_if_last);
-            app.request_redraw();
+            app.with_window(id, |app| {
+                crate::ui::confirm::show_close_window(app, id, n, save_if_last);
+            });
+            app.focus_window(id);
             return;
         }
     }
@@ -328,7 +329,9 @@ pub fn force_close_pane(app: &mut App, tab_idx: usize, pane_idx: usize) {
     if pane_idx < app.win.wm.active_tab().pane_count() && app.win.wm.active_tab().active != pane_idx {
         app.win.wm.active_tab_mut().focus_pane(pane_idx);
     }
-    app.win.selection.clear();
+    super::mouse::clear_selection(app);
+    app.win.blocks_ui.selected = None;
+    app.win.mouse_tracker.reset();
     super::overlays::clear_ime(app);
     app.win.wm.close_current();
     super::tabs::sync_tab_events(app);
@@ -547,6 +550,8 @@ pub fn open_window(app: &mut App, event_loop: &ActiveEventLoop, spec: OpenSpec) 
 
     let cols = app.config.cols as usize;
     let rows = app.config.rows as usize;
+    let inherited_font_size = app.win.active_font_size;
+    let inherited_cursor_blink = app.win.cursor_blink;
     let proxy = app.win.wm.get_proxy();
     let mut wm = WindowManager::for_window(proxy, cols, rows, id, spec.cwd.as_deref());
     wm.set_scrollback_lines(app.config.scrollback_lines);
@@ -554,10 +559,13 @@ pub fn open_window(app: &mut App, event_loop: &ActiveEventLoop, spec: OpenSpec) 
     if let Some(ws) = &spec.session {
         queues = crate::tools::session::restore_window(&mut wm, ws);
     }
+    wm.sync_theme_colors(&app.config.theme);
     app.workflows.queues.extend(queues);
 
     let renderer = lifecycle::build_renderer(&app.config);
-    let state = WindowState::new(id, &app.config, renderer, wm, false);
+    let mut state = WindowState::new(id, &app.config, renderer, wm, false);
+    state.active_font_size = inherited_font_size;
+    state.cursor_blink = inherited_cursor_blink;
     app.parked.insert(id, state);
     app.windows.focus(id);
     app.activate(id);

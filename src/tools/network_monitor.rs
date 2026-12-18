@@ -8,7 +8,9 @@ const NETSTAT_TIMEOUT: Duration = Duration::from_secs(8);
 pub struct NetworkMonitor {
     pub visible: bool,
     connections: Vec<NetConnection>,
-    task: BgTask<Vec<NetConnection>>,
+    scroll: usize,
+    error: Option<String>,
+    task: BgTask<Result<Vec<NetConnection>, String>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -30,12 +32,19 @@ impl NetworkMonitor {
         Self {
             visible: false,
             connections: Vec::new(),
+            scroll: 0,
+            error: None,
             task: BgTask::new(),
         }
     }
 
     pub fn is_loading(&self) -> bool {
         self.task.is_loading()
+    }
+
+    /// Cancel any in-flight background `netstat` refresh.
+    pub fn cancel(&mut self) {
+        self.task.cancel();
     }
 
     pub fn toggle(&mut self) {
@@ -50,15 +59,27 @@ impl NetworkMonitor {
     /// Run `netstat -an` asynchronously. Never blocks the UI thread; call
     /// [`poll_async`] to adopt finished results.
     pub fn refresh(&mut self) {
+        self.error = None;
         self.task.spawn("network-monitor", true, fetch_connections);
     }
 
     /// Adopt completed background results. Returns `true` when state changed.
     pub fn poll_async(&mut self) -> bool {
-        let Some(connections) = self.task.poll() else {
+        let Some(result) = self.task.poll() else {
             return false;
         };
-        self.connections = connections;
+        match result {
+            Ok(connections) => {
+                self.connections = connections;
+                self.error = None;
+                self.scroll = self.scroll.min(self.connections.len().saturating_sub(1));
+            }
+            Err(err) => {
+                self.connections.clear();
+                self.scroll = 0;
+                self.error = Some(err);
+            }
+        }
         true
     }
 
@@ -68,8 +89,15 @@ impl NetworkMonitor {
                 self.visible = false;
                 self.task.cancel();
             }
+            NetMonKey::Up | NetMonKey::Char('k') => {
+                self.scroll = self.scroll.saturating_sub(1);
+            }
+            NetMonKey::Down | NetMonKey::Char('j') => {
+                let max = self.connections.len().saturating_sub(1);
+                self.scroll = (self.scroll + 1).min(max);
+            }
             NetMonKey::Char('r') => self.refresh(),
-            _ => {}
+            NetMonKey::Char(_) => {}
         }
     }
 
@@ -94,18 +122,28 @@ impl NetworkMonitor {
         let rect = cx.centered_cols(80, want.min(height * 3 / 4));
         let count = if self.is_loading() {
             "loading".to_string()
+        } else if self.error.is_some() {
+            "error".to_string()
         } else {
             format!("{} connections", self.connections.len())
         };
-        let badge_tone = if self.is_loading() { Tone::Accent } else { Tone::Neutral };
+        let badge_tone = if self.is_loading() {
+            Tone::Accent
+        } else if self.error.is_some() {
+            Tone::Danger
+        } else {
+            Tone::Neutral
+        };
         let spec = PanelSpec::new("Network")
             .sub("netstat")
             .badge(&count, badge_tone)
-            .hints(&[("r", "refresh"), ("Esc", "close")]);
+            .hints(&[("Up/Down", "scroll"), ("r", "refresh"), ("Esc", "close")]);
         let body = cx.panel(rect, &spec);
         if self.connections.is_empty() {
             if self.is_loading() {
                 cx.empty_state(body, "Loading connections...", "Running netstat in background");
+            } else if let Some(ref err) = self.error {
+                cx.empty_state(body, "Failed to query connections", err);
             } else {
                 cx.empty_state(body, "No connections", "netstat returned nothing");
             }
@@ -118,12 +156,15 @@ impl NetworkMonitor {
                 let tone = match c.state.as_str() {
                     "ESTABLISHED" => Tone::Success,
                     "LISTEN" => Tone::Accent,
-                    "TIME_WAIT" | "CLOSE_WAIT" => Tone::Neutral,
+                    "TIME_WAIT" | "CLOSE_WAIT" | "" => Tone::Neutral,
                     _ => Tone::Warning,
                 };
-                TableRow::new(vec![c.state.clone(), c.protocol.clone(), c.local_addr.clone(), c.remote_addr.clone()]).tone(tone)
+                let state = if c.state.is_empty() { "-".to_string() } else { c.state.clone() };
+                TableRow::new(vec![state, c.protocol.clone(), c.local_addr.clone(), c.remote_addr.clone()]).tone(tone)
             })
             .collect();
+        let vis = cx.rows_fit(body.h.saturating_sub(tk.row_h));
+        let scroll = self.scroll.min(rows.len().saturating_sub(vis));
         cx.table(
             body,
             &[
@@ -134,38 +175,47 @@ impl NetworkMonitor {
             ],
             &rows,
             None,
-            0,
+            scroll,
         );
     }
 }
 
 pub enum NetMonKey {
+    Up,
+    Down,
     Escape,
     Char(char),
 }
 
-fn fetch_connections(cancel: &AtomicBool) -> Vec<NetConnection> {
+fn fetch_connections(cancel: &AtomicBool) -> Result<Vec<NetConnection>, String> {
     let spec = CmdSpec::new("netstat")
         .arg("-an")
         .timeout(NETSTAT_TIMEOUT);
-    match run_spec_cancel(&spec, Some(cancel)) {
-        Ok(out) => parse_netstat(&out.stdout_str()),
-        Err(_) => Vec::new(),
+    let out = run_spec_cancel(&spec, Some(cancel))?;
+    if out.success {
+        Ok(parse_netstat(&out.stdout_str()))
+    } else {
+        let stderr = out.stderr_str();
+        let msg = stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("netstat failed");
+        Err(msg.trim().to_string())
     }
 }
 
 fn parse_netstat(text: &str) -> Vec<NetConnection> {
     let mut connections = Vec::new();
-    for line in text.lines().skip(2).take(50) {
+    for line in text.lines().skip(2).take(500) {
         let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() >= 4 {
+        if cols.len() >= 5 {
             let proto = cols[0].to_string();
             if proto.starts_with("tcp") || proto.starts_with("udp") {
+                // UDP lines on macOS/BSD have 5 columns (no State column); only
+                // column 6 (index 5) is the connection state.
+                let state = cols.get(5).copied().unwrap_or("").to_string();
                 connections.push(NetConnection {
                     protocol: proto,
-                    local_addr: cols.get(3).copied().unwrap_or("").to_string(),
-                    remote_addr: cols.get(4).copied().unwrap_or("").to_string(),
-                    state: cols.last().copied().unwrap_or("").to_string(),
+                    local_addr: cols[3].to_string(),
+                    remote_addr: cols[4].to_string(),
+                    state,
                 });
             }
         }
@@ -192,5 +242,16 @@ udp4       0      0  *.5353                 *.*
         assert_eq!(conns[0].state, "LISTEN");
         assert_eq!(conns[1].state, "ESTABLISHED");
         assert_eq!(conns[2].protocol, "udp4");
+        assert_eq!(conns[2].remote_addr, "*.*");
+        assert_eq!(conns[2].state, "", "5-column UDP line must not put remote_addr in state");
+
+        let mut mon = NetworkMonitor::new();
+        mon.connections = conns;
+        mon.handle_key(NetMonKey::Down);
+        mon.handle_key(NetMonKey::Down);
+        mon.handle_key(NetMonKey::Down);
+        assert_eq!(mon.scroll, 2);
+        mon.handle_key(NetMonKey::Up);
+        assert_eq!(mon.scroll, 1);
     }
 }

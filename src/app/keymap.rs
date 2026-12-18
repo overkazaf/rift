@@ -5,9 +5,11 @@
 //!  * macOS: Rift chords use Cmd (`cmd` / `mod`); Cmd chords never reach a program.
 //!  * Linux/Windows: `mod` is Ctrl and Rift chords are Ctrl+Shift+<key>, so plain
 //!    Ctrl/Alt chords belong to the shell and editors.
-//!  * Every chord containing Ctrl or Alt (without Cmd/Super) is passed through to the
-//!    foreground program while it owns the keyboard (alternate screen, kitty keyboard
-//!    protocol enabled, or mouse reporting on) - except the `Essential` actions.
+//!  * Every plain Ctrl or Alt chord (without Cmd/Super or Ctrl+Shift) is passed
+//!    through to the foreground program while it owns the keyboard (alternate
+//!    screen, kitty keyboard protocol enabled, or mouse reporting on) - except
+//!    the `Essential` actions. `Ctrl+Shift+*` is Rift's Linux/Windows shortcut
+//!    namespace and never falls through to `encode_legacy` (avoiding `^D`/`^Z`/`^S` leaks).
 
 use std::collections::HashMap;
 
@@ -96,9 +98,9 @@ actions! {
     Observer,       "observer",        "Observer summary",                   Passthrough, ["mod+shift+n"], ["ctrl+shift+n"];
     ReviewChanges,  "review_changes",  "Review: changes since checkpoint",   Passthrough, ["mod+shift+j"], ["ctrl+shift+j"];
     ReviewMark,     "review_mark",     "Review: mark checkpoint",            Passthrough, [], [];
-    ZoomIn,         "zoom_in",         "Font zoom in",                       Passthrough, ["cmd+=", "cmd+shift+="], ["ctrl+="];
-    ZoomOut,        "zoom_out",        "Font zoom out",                      Passthrough, ["cmd+-"], ["ctrl+-"];
-    ZoomReset,      "zoom_reset",      "Reset font zoom",                    Passthrough, ["cmd+0"], ["ctrl+0"];
+    ZoomIn,         "zoom_in",         "Font zoom in",                       Essential,   ["cmd+=", "cmd+shift+="], ["ctrl+="];
+    ZoomOut,        "zoom_out",        "Font zoom out",                      Essential,   ["cmd+-"], ["ctrl+-"];
+    ZoomReset,      "zoom_reset",      "Reset font zoom",                    Essential,   ["cmd+0"], ["ctrl+0"];
     AgentMissionControl, "agent_mission_control", "Agent Mission Control dock", Essential, ["mod+shift+;"], ["ctrl+shift+;"];
     AgentNextAttention,  "agent_next_attention",  "Next agent needing you",     Essential, ["mod+shift+."], ["ctrl+shift+."];
     EffectCrt,      "effect_crt",      "Effect: CRT",                        Passthrough, ["ctrl+shift+1"], ["ctrl+shift+1"];
@@ -182,15 +184,15 @@ pub const EXTENDED_ACTIONS: &[ExtendedActionDef] = &[
 
 /// Chords owned by other modules; listed for documentation only (not rebindable).
 pub const FIXED: &[(&str, &str, &str)] = &[
-    ("Quit", "Cmd+Q", "Ctrl+Shift+Q (window close)"),
+    ("Quit", "Cmd+Q", "Ctrl+Shift+Q"),
     ("Ask AI about this (inline)", "Cmd+K", "-"),
-    ("Command blocks: jump / copy", "Cmd+Shift+Up/Down, Cmd+C on block", "-"),
-    ("Pane focus", "Cmd+Alt+Arrows, Cmd+[ / Cmd+]", "Alt+Arrows (only toward an existing neighbour)"),
-    ("Pane resize", "Cmd+Ctrl+Arrows", "Cmd+Ctrl+Arrows"),
-    ("Pane swap", "Cmd+Ctrl+Shift+Arrows", "Cmd+Ctrl+Shift+Arrows"),
-    ("Pane zoom", "Cmd+Shift+Enter", "Cmd+Shift+Enter"),
-    ("Pane equalize", "Cmd+Ctrl+=", "Cmd+Ctrl+="),
-    ("Close pane", "Cmd+W", "Cmd+W"),
+    ("Command blocks: jump / copy", "Cmd+Shift+Up/Down, Cmd+C on block", "Ctrl+Shift+Up/Down"),
+    ("Pane focus", "Cmd+Alt+Arrows, Cmd+[ / Cmd+]", "Ctrl+Alt+Arrows, Ctrl+Alt+[ / ], Alt+Arrows (toward neighbour)"),
+    ("Pane resize", "Cmd+Ctrl+Arrows", "Alt+Shift+Arrows (or Super+Ctrl+Arrows)"),
+    ("Pane swap", "Cmd+Ctrl+Shift+Arrows", "Ctrl+Alt+Shift+Arrows (or Super+Ctrl+Shift+Arrows)"),
+    ("Pane zoom", "Cmd+Shift+Enter", "Ctrl+Shift+Enter (or Super+Shift+Enter)"),
+    ("Pane equalize", "Cmd+Ctrl+=", "Ctrl+Alt+= (or Super+Ctrl+=)"),
+    ("Close pane", "Cmd+W", "Ctrl+Alt+W (or Super+W)"),
     ("Scrollback", "Shift+PageUp/PageDown/Home/End (shell screen only)", "same"),
     ("Autocomplete (legacy)", "Ctrl+Space at a shell prompt (OSC 133), not in alt screen", "same"),
 ];
@@ -213,9 +215,12 @@ pub struct Chord {
 }
 
 impl Chord {
-    /// True for chords a terminal program could also receive (Ctrl/Alt, no Cmd/Super).
+    /// True for chords a terminal program could also receive (plain Ctrl or Alt
+    /// without Cmd/Super). `Ctrl+Shift+*` chords are excluded because legacy
+    /// terminals cannot distinguish them from `Ctrl+*` and Rift uses them as its
+    /// Linux/Windows shortcut namespace (preventing `^D`/`^Z`/`^S` leaks into TUIs).
     pub fn is_program_chord(&self) -> bool {
-        (self.ctrl || self.alt) && !self.sup
+        (self.ctrl || self.alt) && !self.sup && !(self.ctrl && self.shift)
     }
 
     pub fn parse(s: &str) -> Result<Chord, String> {
@@ -695,5 +700,31 @@ mod tests {
         }
         assert!(km.table().contains("tab_1"));
         assert!(km.table().contains("clear_buffer"));
+    }
+
+    #[test]
+    fn ctrl_shift_chords_are_not_program_chords_and_do_not_leak() {
+        for spec in [
+            "ctrl+shift+p",
+            "ctrl+shift+f",
+            "ctrl+shift+d",
+            "ctrl+shift+z",
+            "ctrl+shift+s",
+            "ctrl+shift+a",
+            "ctrl+shift+,",
+            "ctrl+shift+enter",
+        ] {
+            let c = Chord::parse(spec).unwrap();
+            assert!(!c.is_program_chord(), "{spec} must stay owned by Rift and not leak into legacy TUIs");
+        }
+        for spec in ["ctrl+d", "ctrl+z", "ctrl+s", "alt+f", "ctrl+alt+r", "ctrl+alt+i"] {
+            let c = Chord::parse(spec).unwrap();
+            assert!(c.is_program_chord(), "{spec} should still pass through when an app owns keys");
+        }
+        // Font zoom actions remain available inside alt-screen apps on all platforms.
+        for name in ["zoom_in", "zoom_out", "zoom_reset"] {
+            let def = ACTIONS.iter().find(|d| d.name == name).expect(name);
+            assert_eq!(def.guard, Guard::Essential, "{name}");
+        }
     }
 }

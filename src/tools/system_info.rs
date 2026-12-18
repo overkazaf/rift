@@ -39,6 +39,11 @@ impl SystemInfo {
         self.task.is_loading()
     }
 
+    /// Cancel any in-flight background system-info refresh.
+    pub fn cancel(&mut self) {
+        self.task.cancel();
+    }
+
     pub fn toggle(&mut self) {
         self.visible = !self.visible;
         if self.visible {

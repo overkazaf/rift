@@ -43,11 +43,15 @@ struct FxUniforms {
     time: f32,
     intensity: f32,
     effect: u32,
-    _pad0: u32,
+    /// 1 when the swapchain/target surface is an sRGB texture format (hardware
+    /// encodes linear -> sRGB), 0 when non-sRGB (shader encodes sRGB itself).
+    target_is_srgb: u32,
     resolution: [f32; 2],
     /// Window opacity applied as the last step (1.0 where the OS handles it).
     opacity: f32,
-    _pad1: f32,
+    /// 0 = Opaque (`vec4(col, 1.0)`), 1 = PreMultiplied (`vec4(col*a, a)`),
+    /// 2 = PostMultiplied (`vec4(col, a)`).
+    alpha_mode: u32,
     /// Theme background, sRGB 0..1 (w unused).
     bg: [f32; 4],
     /// Theme accent, sRGB 0..1 (w unused).
@@ -55,17 +59,27 @@ struct FxUniforms {
 }
 
 impl FxUniforms {
-    fn new(fx: Option<&ActiveEffect>, time: f32, width: u32, height: u32, opacity: f32) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        fx: Option<&ActiveEffect>,
+        time: f32,
+        width: u32,
+        height: u32,
+        opacity: f32,
+        target_is_srgb: bool,
+        alpha_mode: u32,
+    ) -> Self {
         let c = |(r, g, b): (u8, u8, u8)| [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0];
+        let srgb = u32::from(target_is_srgb);
         match fx {
             Some(fx) => Self {
                 time,
                 intensity: fx.intensity.clamp(0.0, 1.0),
                 effect: fx.kind.id(),
-                _pad0: 0,
+                target_is_srgb: srgb,
                 resolution: [width as f32, height as f32],
                 opacity,
-                _pad1: 0.0,
+                alpha_mode,
                 bg: c(fx.bg),
                 accent: c(fx.accent),
             },
@@ -73,10 +87,10 @@ impl FxUniforms {
                 time,
                 intensity: 0.0,
                 effect: 0,
-                _pad0: 0,
+                target_is_srgb: srgb,
                 resolution: [width as f32, height as f32],
                 opacity,
-                _pad1: 0.0,
+                alpha_mode,
                 bg: [0.0; 4],
                 accent: [0.0; 4],
             },
@@ -311,16 +325,34 @@ impl SharedGpuDevice {
         (blit, fx)
     }
 
+    fn configure_surface_format(
+        surface: &wgpu::Surface<'static>,
+        adapter: &wgpu::Adapter,
+        width: u32,
+        height: u32,
+    ) -> Option<(wgpu::SurfaceConfiguration, Vec<wgpu::CompositeAlphaMode>)> {
+        let mut cfg = surface.get_default_config(adapter, width, height)?;
+        let caps = surface.get_capabilities(adapter);
+        // Prefer an sRGB swapchain format so Vulkan/DX12/Wayland adapters never
+        // suffer 2.2x gamma crush.
+        if !cfg.format.is_srgb() {
+            if let Some(srgb_fmt) = caps.formats.iter().copied().find(|f| f.is_srgb()) {
+                cfg.format = srgb_fmt;
+            }
+        }
+        Some((cfg, caps.alpha_modes))
+    }
+
     fn acquire_for_window(
         window: Arc<Window>,
         width: u32,
         height: u32,
-    ) -> Result<(Arc<Self>, wgpu::Surface<'static>, wgpu::SurfaceConfiguration), String> {
+    ) -> Result<(Arc<Self>, wgpu::Surface<'static>, wgpu::SurfaceConfiguration, Vec<wgpu::CompositeAlphaMode>), String> {
         let existing = Self::slot().lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(shared) = existing {
             if let Ok(surface) = shared.instance.create_surface(window.clone()) {
-                if let Some(cfg) = surface.get_default_config(&shared.adapter, width, height) {
-                    return Ok((shared, surface, cfg));
+                if let Some((cfg, alpha_modes)) = Self::configure_surface_format(&surface, &shared.adapter, width, height) {
+                    return Ok((shared, surface, cfg, alpha_modes));
                 }
             }
         }
@@ -331,15 +363,14 @@ impl SharedGpuDevice {
             ..Default::default()
         }))
         .map_err(|e| format!("No compatible GPU adapter: {e}"))?;
-        let cfg = surface
-            .get_default_config(&adapter, width, height)
+        let (cfg, alpha_modes) = Self::configure_surface_format(&surface, &adapter, width, height)
             .ok_or_else(|| "Surface not supported by adapter".to_string())?;
         let shared = Self::build(instance, adapter)?;
         let mut slot = Self::slot().lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
             *slot = Some(shared.clone());
         }
-        Ok((shared, surface, cfg))
+        Ok((shared, surface, cfg, alpha_modes))
     }
 
     fn acquire_offscreen() -> Result<Arc<Self>, String> {
@@ -387,6 +418,7 @@ struct GpuCore {
     comp_bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     uniforms: wgpu::Buffer,
+    target_is_srgb: bool,
 
     // Size dependent
     size: (u32, u32),
@@ -443,6 +475,7 @@ impl GpuCore {
             comp_bgl: shared.comp_bgl.clone(),
             sampler: shared.sampler.clone(),
             uniforms,
+            target_is_srgb: target_format.is_srgb(),
             size: (0, 0),
             term_tex: None,
             term_render_view: None,
@@ -742,6 +775,7 @@ impl GpuCore {
         effect: Option<&ActiveEffect>,
         time: f32,
         opacity: f32,
+        alpha_mode: u32,
         target: &wgpu::TextureView,
     ) -> FrameStats {
         let mut stats = FrameStats::default();
@@ -768,7 +802,7 @@ impl GpuCore {
         stats.t_ui = t1.elapsed();
 
         let t2 = Instant::now();
-        let u = FxUniforms::new(effect, time, width, height, opacity);
+        let u = FxUniforms::new(effect, time, width, height, opacity, self.target_is_srgb, alpha_mode);
         self.queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
 
         let mut encoder = self
@@ -780,8 +814,8 @@ impl GpuCore {
             }
         }
         self.copies.clear();
-        if let (Some(_), true, Some(view), Some(bg), Some(buf)) =
-            (text.as_ref(), term_dirty, self.term_render_view.as_ref(), self.text_bg.as_ref(), self.inst_buf.as_ref())
+        if let (Some(text_ref), true, Some(view), Some(bg), Some(buf)) =
+            (text.as_deref(), term_dirty, self.term_render_view.as_ref(), self.text_bg.as_ref(), self.inst_buf.as_ref())
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("terminal_pass"),
@@ -802,7 +836,37 @@ impl GpuCore {
             pass.set_pipeline(&self.text_pipeline);
             pass.set_bind_group(0, bg, &[]);
             pass.set_vertex_buffer(0, buf.slice(..));
-            pass.draw(0..6, 0..draw_count);
+            let scissors = text_ref.pane_scissors();
+            let cap = text_ref.cap;
+            if scissors.is_empty() {
+                pass.draw(0..6, 0..draw_count);
+            } else {
+                // Per-pane scissor rects prevent wide CJK / overhanging ligatures
+                // from bleeding across split dividers into adjacent panes.
+                for &(first_slot, rows, rect) in scissors {
+                    if rows == 0 {
+                        continue;
+                    }
+                    let sx = (rect.x as u32).min(width);
+                    let sy = (rect.y as u32).min(height);
+                    let sw = (rect.width as u32).min(width - sx);
+                    let sh = (rect.height as u32).min(height - sy);
+                    if sw == 0 || sh == 0 {
+                        continue;
+                    }
+                    let start = (first_slot * cap) as u32;
+                    let end = ((first_slot + rows) * cap) as u32;
+                    if end <= draw_count {
+                        pass.set_scissor_rect(sx, sy, sw, sh);
+                        pass.draw(0..6, start..end);
+                    }
+                }
+                let tail_start = (text_ref.slots.len() * cap) as u32;
+                if draw_count > tail_start {
+                    pass.set_scissor_rect(0, 0, width, height);
+                    pass.draw(0..6, tail_start..draw_count);
+                }
+            }
             stats.term_pass = true;
             self.term_stale = false;
         }
@@ -909,6 +973,7 @@ pub struct GpuPipeline {
     core: GpuCore,
     surface: wgpu::Surface<'static>,
     surface_config: wgpu::SurfaceConfiguration,
+    supported_alpha_modes: Vec<wgpu::CompositeAlphaMode>,
     /// Stats of the last presented frame.
     pub last: FrameStats,
 }
@@ -918,12 +983,39 @@ impl GpuPipeline {
         let size = window.inner_size();
         let (width, height) = (size.width.max(1), size.height.max(1));
 
-        let (shared, surface, mut surface_config) = SharedGpuDevice::acquire_for_window(window, width, height)?;
+        let (shared, surface, mut surface_config, supported_alpha_modes) =
+            SharedGpuDevice::acquire_for_window(window, width, height)?;
         surface_config.present_mode = wgpu::PresentMode::Fifo;
         surface.configure(&shared.device, &surface_config);
         let format = surface_config.format;
 
-        Ok(Self { core: GpuCore::new(&shared, format), surface, surface_config, last: FrameStats::default() })
+        Ok(Self {
+            core: GpuCore::new(&shared, format),
+            surface,
+            surface_config,
+            supported_alpha_modes,
+            last: FrameStats::default(),
+        })
+    }
+
+    fn desired_alpha_mode(&self, opacity: f32) -> (wgpu::CompositeAlphaMode, u32) {
+        if opacity < 0.999 {
+            if self.supported_alpha_modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
+                return (wgpu::CompositeAlphaMode::PreMultiplied, 1);
+            }
+            if self.supported_alpha_modes.contains(&wgpu::CompositeAlphaMode::PostMultiplied) {
+                return (wgpu::CompositeAlphaMode::PostMultiplied, 2);
+            }
+        }
+        let opaque = if self.supported_alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
+            wgpu::CompositeAlphaMode::Opaque
+        } else {
+            self.supported_alpha_modes
+                .first()
+                .copied()
+                .unwrap_or(wgpu::CompositeAlphaMode::Auto)
+        };
+        (opaque, 0)
     }
 
     /// True when the GPU already holds a valid *keyed* UI layer texture for
@@ -980,13 +1072,19 @@ impl GpuPipeline {
         if width == 0 || height == 0 {
             return false;
         }
-        if width != self.surface_config.width || height != self.surface_config.height {
+        let (desired_alpha, alpha_kind) = self.desired_alpha_mode(opacity);
+        if width != self.surface_config.width
+            || height != self.surface_config.height
+            || self.surface_config.alpha_mode != desired_alpha
+        {
             self.surface_config.width = width;
             self.surface_config.height = height;
+            self.surface_config.alpha_mode = desired_alpha;
             self.surface.configure(&self.core.device, &self.surface_config);
         }
-        let output = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+        let (output, suboptimal) = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(t) => (t, false),
+            wgpu::CurrentSurfaceTexture::Suboptimal(t) => (t, true),
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&self.core.device, &self.surface_config);
                 return false;
@@ -999,8 +1097,13 @@ impl GpuPipeline {
         };
         let view = output.texture.create_view(&Default::default());
         let frame_start = Instant::now();
-        self.last = self.core.render(text, ui, keyed, width, height, effect.as_ref(), time, opacity, &view);
+        self.last = self.core.render(
+            text, ui, keyed, width, height, effect.as_ref(), time, opacity, alpha_kind, &view,
+        );
         self.core.queue.present(output);
+        if suboptimal {
+            self.surface.configure(&self.core.device, &self.surface_config);
+        }
         let frame_ms = frame_start.elapsed().as_secs_f64() * 1000.0;
         if frame_ms > 16.0 {
             log::debug!("GPU frame slow: {:.1}ms", frame_ms);
@@ -1098,7 +1201,7 @@ impl OffscreenGpu {
         }
         self.ensure_target(width, height);
         let view = self.target.as_ref().map(|t| &t.1).ok_or("no target")?;
-        let mut stats = self.core.render(text, ui, keyed, width, height, effect.as_ref(), time, 1.0, view);
+        let mut stats = self.core.render(text, ui, keyed, width, height, effect.as_ref(), time, 1.0, 0, view);
         let t = Instant::now();
         self.core
             .device
@@ -1370,10 +1473,10 @@ struct Params {
     time: f32,
     intensity: f32,
     effect: u32,
-    _pad0: u32,
+    target_is_srgb: u32,
     resolution: vec2<f32>,
     opacity: f32,
-    _pad1: f32,
+    alpha_mode: u32,
     bg: vec4<f32>,
     accent: vec4<f32>,
 }
@@ -1389,16 +1492,24 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
 
 // Both layers are sampled raw (gamma space). The UI layer is composited over
 // the terminal layer with its alpha, blending in gamma space exactly like
-// the CPU renderer, then converted to linear for the sRGB target.
+// the CPU renderer, then converted to linear only when targeting an sRGB surface.
 fn composite(uv: vec2<f32>) -> vec3<f32> {
     let u = textureSampleLevel(ui_tex, frame_sampler, uv, 0.0);
     let t = textureSampleLevel(frame_tex, frame_sampler, uv, 0.0);
-    return srgb_to_linear(mix(t.rgb, u.rgb, u.a));
+    let srgb = mix(t.rgb, u.rgb, u.a);
+    return select(srgb, srgb_to_linear(srgb), P.target_is_srgb != 0u);
 }
 
 @fragment
 fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
-    return vec4<f32>(composite(uv) * P.opacity, 1.0);
+    let col = composite(uv);
+    if P.alpha_mode == 1u {
+        return vec4<f32>(col * P.opacity, P.opacity);
+    }
+    if P.alpha_mode == 2u {
+        return vec4<f32>(col, P.opacity);
+    }
+    return vec4<f32>(col, 1.0);
 }
 "#;
 
@@ -1411,10 +1522,10 @@ struct Params {
     time: f32,
     intensity: f32,
     effect: u32,
-    _pad0: u32,
+    target_is_srgb: u32,
     resolution: vec2<f32>,
     opacity: f32,
-    _pad1: f32,
+    alpha_mode: u32,
     bg: vec4<f32>,
     accent: vec4<f32>,
 }
@@ -1444,6 +1555,11 @@ const GLITCH_SLOT: f32 = 0.2;
 
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
     return select(pow((c + vec3<f32>(0.055)) / vec3<f32>(1.055), vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
+}
+
+fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+    let cl = max(c, vec3<f32>(0.0));
+    return select(1.055 * pow(cl, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055), cl * 12.92, cl <= vec3<f32>(0.0031308));
 }
 
 // The scene the effects distort: the UI layer composited over the terminal
@@ -1625,7 +1741,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         case 6u: { col = fx_holo(in.uv, k); }
         default: { col = tex(in.uv); }
     }
-    return vec4<f32>(col * P.opacity, 1.0);
+    let out_col = select(linear_to_srgb(col), col, P.target_is_srgb != 0u);
+    if P.alpha_mode == 1u {
+        return vec4<f32>(out_col * P.opacity, P.opacity);
+    }
+    if P.alpha_mode == 2u {
+        return vec4<f32>(out_col, P.opacity);
+    }
+    return vec4<f32>(out_col, 1.0);
 }
 "#;
 

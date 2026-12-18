@@ -5,7 +5,7 @@
 use crate::app::keymap::{Action, ExtendedAction, Keymap};
 use crate::config::Theme;
 use crate::renderer::font::FontManager;
-use crate::ui::{darken, draw_border, fill_rect, lighten, pack_rgb};
+use crate::ui::kit::{Ctx, Rect as KitRect, Tokens};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MenuCmd {
@@ -78,6 +78,17 @@ pub fn build_items_with_keymap(
     zoomed: bool,
     keymap: &Keymap,
 ) -> Vec<Item> {
+    build_items_with_keymap_ex(has_selection, link, zoomed, true, keymap)
+}
+
+/// Extended builder that also disables `Zoom Pane` on single-pane tabs.
+pub fn build_items_with_keymap_ex(
+    has_selection: bool,
+    link: Option<&str>,
+    zoomed: bool,
+    can_zoom: bool,
+    keymap: &Keymap,
+) -> Vec<Item> {
     let mut v = vec![
         Item::new("Copy", &keymap.label_for(Action::Copy), MenuCmd::Copy, has_selection),
         Item::new("Paste", &keymap.label_for(Action::Paste), MenuCmd::Paste, true),
@@ -90,7 +101,7 @@ pub fn build_items_with_keymap(
             if zoomed { "Unzoom Pane" } else { "Zoom Pane" },
             pane_fixed_hint("Cmd+Shift+Enter", "Super+Shift+Enter"),
             MenuCmd::ZoomPane,
-            true,
+            zoomed || can_zoom,
         ),
         Item::new("Close Pane", pane_fixed_hint("Cmd+W", "Super+W"), MenuCmd::ClosePane, true),
     ];
@@ -118,7 +129,7 @@ pub fn build_tab_items(tab_idx: usize, tab_count: usize, keymap: &Keymap) -> Vec
     let has_right = tab_idx + 1 < tab_count;
     vec![
         TabMenuItem::new("Rename Tab", "", TabMenuCmd::Rename(tab_idx), true),
-        TabMenuItem::new("Duplicate Tab", &keymap.label_for(Action::NewTab), TabMenuCmd::Duplicate(tab_idx), true),
+        TabMenuItem::new("Duplicate Tab", "", TabMenuCmd::Duplicate(tab_idx), true),
         TabMenuItem::new("Move Tab to New Window", "", TabMenuCmd::MoveToNewWindow(tab_idx), multi),
         TabMenuItem::sep(),
         TabMenuItem::new("Close Tab", &keymap.label_for(Action::CloseTab), TabMenuCmd::Close(tab_idx), multi),
@@ -148,11 +159,13 @@ pub struct PopupMenu<C> {
     items: Vec<MenuRow<C>>,
     /// Highlighted row (hover or keyboard).
     pub sel: Option<usize>,
+    /// First visible row index when the menu overflows a short window.
+    scroll: usize,
 }
 
 impl<C> Default for PopupMenu<C> {
     fn default() -> Self {
-        Self { visible: false, anchor: (0, 0), items: Vec::new(), sel: None }
+        Self { visible: false, anchor: (0, 0), items: Vec::new(), sel: None, scroll: 0 }
     }
 }
 
@@ -168,6 +181,7 @@ impl<C: Clone> PopupMenu<C> {
         self.anchor = (x, y);
         self.items = items;
         self.sel = None;
+        self.scroll = 0;
         self.visible = true;
     }
 
@@ -175,6 +189,26 @@ impl<C: Clone> PopupMenu<C> {
         self.visible = false;
         self.items.clear();
         self.sel = None;
+        self.scroll = 0;
+    }
+
+    /// Scroll the menu vertically on short windows (`delta_lines > 0` scrolls up).
+    #[allow(dead_code)]
+    pub fn handle_wheel(&mut self, delta_lines: i32) {
+        if !self.visible || delta_lines == 0 || self.items.is_empty() {
+            return;
+        }
+        if delta_lines > 0 {
+            self.scroll = self.scroll.saturating_sub(delta_lines as usize);
+        } else {
+            self.scroll = (self.scroll + delta_lines.unsigned_abs() as usize).min(self.items.len().saturating_sub(1));
+        }
+    }
+
+    /// Tab / Shift+Tab navigation across selectable items.
+    #[allow(dead_code)]
+    pub fn step_tab(&mut self, shift: bool) {
+        self.move_sel(if shift { -1 } else { 1 });
     }
 
     #[cfg(test)]
@@ -214,19 +248,75 @@ impl<C: Clone> PopupMenu<C> {
         Rect { x, y, w, h }
     }
 
-    /// Row rectangle (absolute) of item `i`.
+    /// Compute the effective scroll start so `sel` (if any) stays visible inside `r`
+    /// and trailing whitespace is minimized when scrolled.
+    fn effective_scroll(&self, r: Rect, ch: usize) -> usize {
+        let inner_h = r.h.saturating_sub(2 * PAD_Y);
+        let total_h: usize = (0..self.items.len()).map(|i| self.row_h(i, ch)).sum();
+        if total_h <= inner_h || self.items.is_empty() {
+            return 0;
+        }
+        let mut s = self.scroll.min(self.items.len().saturating_sub(1));
+        if let Some(sel) = self.sel {
+            if sel < s {
+                s = sel;
+            } else {
+                // Advance `s` until `sel` fits within `inner_h`.
+                while s < sel {
+                    let span: usize = (s..=sel).map(|k| self.row_h(k, ch)).sum();
+                    if span <= inner_h {
+                        break;
+                    }
+                    s += 1;
+                }
+            }
+        }
+        // Pull `s` back if remaining items don't fill `inner_h`.
+        while s > 0 {
+            let span: usize = (s - 1..self.items.len()).map(|k| self.row_h(k, ch)).sum();
+            if span <= inner_h {
+                s -= 1;
+            } else {
+                break;
+            }
+        }
+        s
+    }
+
+    /// Visible rows `(item_idx, row_rect)` clipped strictly inside `[r.y + PAD_Y, r.y + r.h - PAD_Y]`.
+    fn visible_rows(&self, r: Rect, ch: usize) -> Vec<(usize, Rect)> {
+        let start = self.effective_scroll(r, ch);
+        let limit_y = r.y + r.h.saturating_sub(PAD_Y);
+        let mut y = r.y + PAD_Y;
+        let mut out = Vec::new();
+        for i in start..self.items.len() {
+            let rh = self.row_h(i, ch);
+            if y + rh > limit_y {
+                break;
+            }
+            out.push((i, Rect { x: r.x + 4, y, w: r.w.saturating_sub(8), h: rh }));
+            y += rh;
+        }
+        out
+    }
+
+    /// Row rectangle (absolute) of item `i` (used when unclipped / in tests).
+    #[cfg_attr(not(test), allow(dead_code))]
     fn item_rect(&self, i: usize, r: Rect, ch: usize) -> Rect {
         let y = r.y + PAD_Y + (0..i).map(|k| self.row_h(k, ch)).sum::<usize>();
         Rect { x: r.x + 4, y, w: r.w.saturating_sub(8), h: self.row_h(i, ch) }
     }
 
-    /// Item under the pixel, ignoring separators.
+    /// Item under the pixel, ignoring separators and clipped rows.
     pub fn item_at(&self, px: usize, py: usize, cw: usize, ch: usize, ww: usize, wh: usize) -> Option<usize> {
         let r = self.rect(cw, ch, ww, wh);
         if !r.contains(px, py) {
             return None;
         }
-        (0..self.items.len()).find(|&i| !self.items[i].is_separator() && self.item_rect(i, r, ch).contains(px, py))
+        self.visible_rows(r, ch)
+            .into_iter()
+            .find(|&(i, ir)| !self.items[i].is_separator() && ir.contains(px, py))
+            .map(|(i, _)| i)
     }
 
     pub fn contains(&self, px: usize, py: usize, cw: usize, ch: usize, ww: usize, wh: usize) -> bool {
@@ -288,51 +378,68 @@ impl<C: Clone> PopupMenu<C> {
         let cw = font.cell_width;
         let ch = font.cell_height;
         let r = self.rect(cw, ch, buf_w, buf_h);
+        let tk = Tokens::new(theme, cw.max(1), ch.max(1));
+        let kr = KitRect::new(r.x, r.y, r.w, r.h);
 
-        // Soft shadow.
-        for d in 1..=3usize {
-            let a = 4 - d;
-            for y in (r.y + d)..(r.y + r.h + d).min(buf_h) {
-                for x in (r.x + d)..(r.x + r.w + d).min(buf_w) {
-                    if r.contains(x, y) {
-                        continue;
-                    }
-                    let i = y * buf_w + x;
-                    let p = buffer[i];
-                    let f = |c: u32| c - c * a as u32 / 24;
-                    buffer[i] = (f((p >> 16) & 0xff) << 16) | (f((p >> 8) & 0xff) << 8) | f(p & 0xff);
-                }
-            }
+        // Theme-aware elevated rounded float with GPU-safe `blend_ui` soft shadow.
+        {
+            let mut cx = Ctx::new(buffer, buf_w, buf_h, font, &tk);
+            cx.shadow(kr, tk.radius_sm);
+            cx.fill_rrect(kr, tk.radius_sm, tk.border_strong);
+            cx.fill_rrect(kr.inset(1, 1), tk.radius_sm.saturating_sub(1), tk.elevated);
         }
 
-        let panel = pack_rgb(lighten(theme.bg, 14));
-        let border = pack_rgb(lighten(theme.bg, 44));
-        fill_rect(buffer, buf_w, r.x, r.y, r.w, r.h, panel);
-        draw_border(buffer, buf_w, r.x, r.y, r.w, r.h, border);
+        let vis = self.visible_rows(r, ch);
+        let fg = tk.text;
+        let muted = tk.text_muted;
+        let faint = tk.text_faint;
+        let hover_bg = tk.selection;
+        let sep_col = tk.border;
 
-        let hover_bg = pack_rgb(crate::ui::dim(theme.cursor, 0.45));
-        let fg = theme.fg;
-        let muted = crate::ui::dim(theme.fg, 0.55);
-        let faint = crate::ui::dim(theme.fg, 0.32);
-        for (i, it) in self.items.iter().enumerate() {
-            let ir = self.item_rect(i, r, ch);
+        for (i, ir) in &vis {
+            let it = &self.items[*i];
             if it.is_separator() {
                 let y = ir.y + ir.h / 2;
-                fill_rect(buffer, buf_w, ir.x + 4, y, ir.w.saturating_sub(8), 1, pack_rgb(darken(lighten(theme.bg, 40), 6)));
+                let mut cx = Ctx::new(buffer, buf_w, buf_h, font, &tk);
+                cx.hline(ir.x + 4, y, ir.w.saturating_sub(8), sep_col);
                 continue;
             }
-            let selected = self.sel == Some(i) && it.enabled;
+            let selected = self.sel == Some(*i) && it.enabled;
             if selected {
-                fill_rect(buffer, buf_w, ir.x, ir.y, ir.w, ir.h, hover_bg);
+                let mut cx = Ctx::new(buffer, buf_w, buf_h, font, &tk);
+                cx.fill_rrect(KitRect::new(ir.x, ir.y, ir.w, ir.h), tk.radius_sm, hover_bg);
             }
             let ty = ir.y + (ir.h.saturating_sub(ch)) / 2;
             let color = if !it.enabled { faint } else { fg };
-            crate::ui::tabbar::draw_text(buffer, buf_w, buf_h, font, &it.label, ir.x + PAD_X - 4, ty, ir.x + ir.w, color);
+            let lx = ir.x + PAD_X.saturating_sub(4);
+            let right_edge = ir.x + ir.w;
+            let mut label_clip = right_edge.saturating_sub(4);
+
             if !it.hint.is_empty() {
                 let hw = crate::ui::tabbar::text_cols(&it.hint) * cw;
-                let hx = (ir.x + ir.w).saturating_sub(hw + PAD_X - 4);
-                let hc = if !it.enabled { faint } else { muted };
-                crate::ui::tabbar::draw_text(buffer, buf_w, buf_h, font, &it.hint, hx, ty, ir.x + ir.w, hc);
+                let pad_r = PAD_X.saturating_sub(4);
+                let hx = right_edge.saturating_sub(hw + pad_r);
+                // Only draw the shortcut hint if it leaves room for at least 3 cells of label.
+                if hx >= lx + 3 * cw {
+                    label_clip = hx.saturating_sub(cw);
+                    let hc = if !it.enabled { faint } else { muted };
+                    crate::ui::tabbar::draw_text(buffer, buf_w, buf_h, font, &it.hint, hx, ty, right_edge, hc);
+                }
+            }
+            let avail_cols = label_clip.saturating_sub(lx) / cw.max(1);
+            let (shown_lbl, _) = crate::ui::tabbar::fit_title_ellipsized(&it.label, avail_cols);
+            crate::ui::tabbar::draw_text(buffer, buf_w, buf_h, font, &shown_lbl, lx, ty, label_clip, color);
+        }
+
+        // Scroll indicators when items overflow a short window.
+        if let (Some(&(first_i, _)), Some(&(last_i, _))) = (vis.first(), vis.last()) {
+            let ind_x = (r.x + r.w).saturating_sub(cw + 4);
+            if first_i > 0 {
+                crate::ui::tabbar::draw_text(buffer, buf_w, buf_h, font, "\u{25b4}", ind_x, r.y + 1, r.x + r.w, muted);
+            }
+            if last_i + 1 < self.items.len() {
+                let by = (r.y + r.h).saturating_sub(ch.min(r.h));
+                crate::ui::tabbar::draw_text(buffer, buf_w, buf_h, font, "\u{25be}", ind_x, by, r.x + r.w, muted);
             }
         }
     }
@@ -443,5 +550,29 @@ mod tests {
         assert!(mid.iter().find(|i| i.cmd == Some(TabMenuCmd::CloseOthers(1))).unwrap().enabled);
         assert!(mid.iter().find(|i| i.cmd == Some(TabMenuCmd::CloseToRight(1))).unwrap().enabled);
         assert!(mid.iter().find(|i| i.cmd == Some(TabMenuCmd::MoveToNewWindow(1))).unwrap().enabled);
+        // Duplicate Tab must not display New Tab's shortcut.
+        assert_eq!(mid.iter().find(|i| i.cmd == Some(TabMenuCmd::Duplicate(1))).unwrap().hint, "");
+        // Zoom Pane is disabled on single-pane tabs.
+        let single_pane = build_items_with_keymap_ex(false, None, false, false, &km);
+        assert!(!single_pane.iter().find(|i| i.cmd == Some(MenuCmd::ZoomPane)).unwrap().enabled);
+    }
+
+    #[test]
+    fn gpu_transparent_shadow_preserves_alpha_and_short_window_clips() {
+        let mut font = FontManager::new(&crate::config::find_font_path(), 14.0);
+        let theme = Theme::catppuccin_mocha();
+        let (w, h) = (300usize, 120usize);
+        let mut buf = vec![crate::ui::UI_TRANSPARENT; w * h];
+        let m = menu(true, Some("https://example.com"));
+        m.render(&mut buf, w, h, &mut font, &theme);
+        let r = m.rect(font.cell_width, font.cell_height, w, h);
+        // Pixels just outside the menu (in the drop shadow) must stay translucent,
+        // NEVER opaque black `0x0000_0000` (which caused black borders in GPU mode).
+        let sx = (r.x + r.w + 2).min(w - 1);
+        let sy = (r.y + r.h / 2).min(h - 1);
+        let p = buf[sy * w + sx];
+        assert_ne!(p >> 24, 0, "shadow over GPU transparent UI layer must remain translucent, got {p:#010x}");
+        // Clipped rows must never be hit outside visible area.
+        assert!(m.visible_rows(r, font.cell_height).iter().all(|(_, ir)| ir.y + ir.h <= r.y + r.h));
     }
 }
