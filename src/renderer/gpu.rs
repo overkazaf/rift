@@ -1264,7 +1264,7 @@ impl OffscreenGpu {
         let mut out = Vec::with_capacity((w * h) as usize);
         for row in 0..h as usize {
             let line = &data[row * bytes_per_row as usize..row * bytes_per_row as usize + 4 * w as usize];
-            out.extend(line.chunks_exact(4).map(|p| (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32));
+            out.extend(line.as_chunks::<4>().0.iter().map(|p| (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32));
         }
         drop(data);
         readback.unmap();

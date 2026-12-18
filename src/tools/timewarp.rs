@@ -268,7 +268,7 @@ impl TimeWarp {
     }
 
     /// Zero-copy view of the structurally shared rows for a snapshot.
-    #[allow(dead_code)]
+    #[allow(dead_code, clippy::type_complexity)]
     pub fn get_rows(&self, steps_back: usize) -> Option<(&[Arc<[Cell]>], usize, usize, Duration)> {
         if steps_back >= self.snapshots.len() {
             return None;

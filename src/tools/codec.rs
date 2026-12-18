@@ -1,7 +1,7 @@
 const B64_CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 pub fn base64_encode(input: &[u8]) -> String {
-    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
@@ -26,7 +26,7 @@ pub fn base64_encode(input: &[u8]) -> String {
 
 pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
     let input: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if input.len() % 4 != 0 {
+    if !input.len().is_multiple_of(4) {
         return Err("invalid base64: length not multiple of 4".into());
     }
     let mut out = Vec::with_capacity(input.len() / 4 * 3);
@@ -112,7 +112,7 @@ const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
 pub fn hex_decode(input: &str) -> Result<Vec<u8>, String> {
     let input: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if input.len() % 2 != 0 {
+    if !input.len().is_multiple_of(2) {
         return Err("hex string must have even length".into());
     }
     let mut out = Vec::with_capacity(input.len() / 2);

@@ -166,7 +166,7 @@ impl Countdown {
     /// Whole seconds left, rounded up (3, 2, 1).
     pub fn secs_left(&self, now: Instant) -> u64 {
         let left = self.fires_at.saturating_duration_since(now);
-        (left.as_millis() as u64 + 999) / 1000
+        (left.as_millis() as u64).div_ceil(1000)
     }
 }
 

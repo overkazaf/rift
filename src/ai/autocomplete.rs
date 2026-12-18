@@ -275,7 +275,7 @@ impl Autocomplete {
                 if name.to_lowercase().starts_with(&prefix_lower) {
                     let is_dir = entry
                         .file_type()
-                        .map_or(false, |t| t.is_dir() || (t.is_symlink() && entry.path().is_dir()));
+                        .is_ok_and(|t| t.is_dir() || (t.is_symlink() && entry.path().is_dir()));
                     let display = format!("{}{}{}", display_base, name, if is_dir { "/" } else { "" });
                     results.push(Suggestion {
                         text: display,
@@ -328,6 +328,7 @@ impl Autocomplete {
         self.selected
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &self,
         buffer: &mut [u32],

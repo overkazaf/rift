@@ -1070,9 +1070,11 @@ binary = "fake-agy"
         assert_eq!(d.copy_on_select, !cfg!(target_os = "macos"));
         assert!(d.scroll_on_input);
 
-        let mut c = Config::default();
-        c.copy_on_select = !d.copy_on_select;
-        c.scroll_on_input = false;
+        let c = Config {
+            copy_on_select: !d.copy_on_select,
+            scroll_on_input: false,
+            ..Config::default()
+        };
         let out = compute_saved(None, &c).expect("diff");
         assert!(out.contains(&format!("copy_on_select = {}", c.copy_on_select)));
         assert!(out.contains("scroll_on_input = false"));
@@ -1088,8 +1090,7 @@ binary = "fake-agy"
         assert_eq!(c.effect_intensity, Config::default().effect_intensity);
         assert!(c.notify_after_secs.is_finite());
         assert_eq!(c.notify_after_secs, Config::default().notify_after_secs);
-        let mut bad = Config::default();
-        bad.effect_intensity = f32::NAN;
+        let bad = Config { effect_intensity: f32::NAN, ..Config::default() };
         let toml = config_to_toml(&bad);
         assert!(!toml.contains("NaN"));
     }
@@ -1125,10 +1126,12 @@ binary = "fake-agy"
     #[test]
     fn effect_settings_round_trip() {
         for kind in EffectKind::ALL.map(Some).into_iter().chain([None]) {
-            let mut c = Config::default();
-            c.effect = kind;
-            c.effect_intensity = 0.35;
-            c.startup_animation = false;
+            let c = Config {
+                effect: kind,
+                effect_intensity: 0.35,
+                startup_animation: false,
+                ..Config::default()
+            };
             let back = parse_toml_config(&config_to_toml(&c));
             assert_eq!(back.effect, kind);
             assert!((back.effect_intensity - 0.35).abs() < 1e-6);
@@ -1142,8 +1145,7 @@ binary = "fake-agy"
         assert!(!Config::default().check_updates);
         assert!(!parse_toml_config("[general]\nfont_size = 14.0\n").check_updates);
         assert!(parse_toml_config("[general]\ncheck_updates = true\n").check_updates);
-        let mut c = Config::default();
-        c.check_updates = true;
+        let c = Config { check_updates: true, ..Config::default() };
         assert!(parse_toml_config(&config_to_toml(&c)).check_updates);
     }
 
@@ -1262,9 +1264,11 @@ binary = "fake-agy"
 
     #[test]
     fn consent_and_osc52_round_trip() {
-        let mut c = Config::default();
-        c.ai_consent = Consent::Declined;
-        c.osc52 = Osc52Policy::Deny;
+        let c = Config {
+            ai_consent: Consent::Declined,
+            osc52: Osc52Policy::Deny,
+            ..Config::default()
+        };
         let out = compute_saved(None, &c).unwrap();
         assert!(out.contains("consent = \"declined\"") && out.contains("osc52 = \"deny\""), "{out}");
         let back = parse_toml_config(&out);
@@ -1291,18 +1295,20 @@ binary = "fake-agy"
     #[test]
     fn local_model_choice_persists_without_api_key() {
         use crate::ai::local::Route;
-        let mut c = Config::default();
-        c.ai_consent = Consent::Local;
-        c.ai_auto_fix = true; // what consent=local implies on load
-        c.theme_name = crate::config::LEGACY_THEME.to_string(); // what a file without `theme` loads as
-        c.llm = crate::ai::LlmConfig {
-            provider: "openai-compatible-local".into(),
-            model: "qwen2.5-coder-7b".into(),
-            api_url: "http://127.0.0.1:1234".into(),
-            api_key: Some("sk-secret".into()),
-            enabled: true,
+        let mut c = Config {
+            ai_consent: Consent::Local,
+            ai_auto_fix: true, // what consent=local implies on load
+            theme_name: crate::config::LEGACY_THEME.to_string(), // what a file without `theme` loads as
+            llm: crate::ai::LlmConfig {
+                provider: "openai-compatible-local".into(),
+                model: "qwen2.5-coder-7b".into(),
+                api_url: "http://127.0.0.1:1234".into(),
+                api_key: Some("sk-secret".into()),
+                enabled: true,
+            },
+            llm_persist: true,
+            ..Config::default()
         };
-        c.llm_persist = true;
         c.ai_routing.fix = Some(Route::Local);
         c.ai_routing.chat = Some(Route::Default);
         let out = compute_saved(None, &c).unwrap();

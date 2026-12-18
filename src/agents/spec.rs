@@ -524,7 +524,7 @@ pub static SPEC_QWEN: AgentSpec = AgentSpec {
 };
 
 /// Ordered table of `(AgentKind, &'static AgentSpec)` for every built-in agent.
-pub const BUILTINS: &[(AgentKind, &'static AgentSpec)] = &[
+pub const BUILTINS: &[(AgentKind, &AgentSpec)] = &[
     (AgentKind::ClaudeCode, &SPEC_CLAUDE),
     (AgentKind::Codex, &SPEC_CODEX),
     (AgentKind::Gemini, &SPEC_GEMINI),

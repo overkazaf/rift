@@ -36,6 +36,8 @@ pub struct TabDrag {
 #[derive(Default)]
 pub struct TabUi {
     pub hover: Option<TabHit>,
+    /// Extended tab-bar hover including overflow scroll chevrons.
+    pub bar_hover: Option<TabBarHit>,
     pub drag: Option<TabDrag>,
     last_click: Option<(Instant, usize)>,
     pub editor: Option<TabEditor>,
@@ -141,6 +143,7 @@ pub fn sync_tab_events(app: &mut App) -> bool {
     for ev in events {
         match ev {
             TabEvent::Closed(c) => {
+                app.win.blocks_ui.on_tab_closed(c);
                 if let Some(t) = app.win.webview_tab {
                     match tabbar::remap_after_close(t, c) {
                         Some(n) => app.win.webview_tab = Some(n),
@@ -155,6 +158,7 @@ pub fn sync_tab_events(app: &mut App) -> bool {
                 }
             }
             TabEvent::Moved { from, to } => {
+                app.win.blocks_ui.on_tab_moved(from, to);
                 if let Some(t) = app.win.webview_tab {
                     app.win.webview_tab = Some(tabbar::remap_after_move(t, from, to));
                 }
@@ -165,6 +169,8 @@ pub fn sync_tab_events(app: &mut App) -> bool {
         }
     }
     app.win.mui.tabs.hover = None;
+    app.win.mui.tabs.bar_hover = None;
+    app.win.renderer.set_tab_bar_hover(None);
     ensure_active_visible(app);
     shortcuts::sync_webview_for_tab(app);
     super::overlays::sync_active_context_to_tools(app);
@@ -192,7 +198,7 @@ pub fn activate_tab(app: &mut App, idx: usize) {
             }
         }
         super::mouse::clear_selection(app);
-        app.win.blocks_ui.selected = None;
+        app.win.blocks_ui.clear_interaction();
         app.win.mui.scrollbar.drag = None;
         app.win.mui.scrollbar.reset();
         app.win.mouse_tracker.reset();
@@ -237,7 +243,7 @@ pub(crate) fn close_tab(app: &mut App, idx: usize) {
         return;
     }
     super::mouse::clear_selection(app);
-    app.win.blocks_ui.selected = None;
+    app.win.blocks_ui.clear_interaction();
     app.win.mui.scrollbar.drag = None;
     app.win.mui.scrollbar.reset();
     app.win.mouse_tracker.reset();
@@ -366,8 +372,8 @@ pub fn handle_tab_menu_key(app: &mut App, event: &KeyEvent, event_loop: &ActiveE
     let shift = app.win.modifiers.shift_key();
     match &event.logical_key {
         Key::Named(NamedKey::Escape) => app.win.tab_menu.close(),
-        Key::Named(NamedKey::Tab) if shift => app.win.tab_menu.move_sel(-1),
-        Key::Named(NamedKey::ArrowDown) | Key::Named(NamedKey::Tab) => app.win.tab_menu.move_sel(1),
+        Key::Named(NamedKey::Tab) => app.win.tab_menu.step_tab(shift),
+        Key::Named(NamedKey::ArrowDown) => app.win.tab_menu.move_sel(1),
         Key::Named(NamedKey::ArrowUp) => app.win.tab_menu.move_sel(-1),
         Key::Named(NamedKey::Home) => app.win.tab_menu.select_edge(false),
         Key::Named(NamedKey::End) => app.win.tab_menu.select_edge(true),
@@ -473,7 +479,7 @@ pub fn on_cursor_moved(app: &mut App) -> bool {
                     .mui
                     .tabs
                     .last_drag_scroll
-                    .map_or(true, |t| now.duration_since(t) >= DRAG_AUTOSCROLL);
+                    .is_none_or(|t| now.duration_since(t) >= DRAG_AUTOSCROLL);
                 let first_x0 = vp.tabs.first().map(|&(_, (a, _))| a).unwrap_or(0);
                 let last_x1 = vp.tabs.last().map(|&(_, (_, b))| b).unwrap_or(0);
 
@@ -518,19 +524,24 @@ pub fn on_cursor_moved(app: &mut App) -> bool {
                 }
             }
             app.win.mui.tabs.hover = Some(TabHit::Tab(d.cur));
+            app.win.mui.tabs.bar_hover = Some(TabBarHit::Tab(d.cur));
+            app.win.renderer.set_tab_bar_hover(app.win.mui.tabs.bar_hover);
             app.request_redraw();
         }
         app.win.mui.tabs.drag = Some(d);
         return true;
     }
 
-    let new = if y < app.tab_bar_height() {
-        hit_scrolled(app, x).and_then(to_tab_hit)
+    let raw_hover = if y < app.tab_bar_height() {
+        hit_scrolled(app, x)
     } else {
         None
     };
-    if new != app.win.mui.tabs.hover {
+    let new = raw_hover.and_then(to_tab_hit);
+    if new != app.win.mui.tabs.hover || raw_hover != app.win.mui.tabs.bar_hover {
         app.win.mui.tabs.hover = new;
+        app.win.mui.tabs.bar_hover = raw_hover;
+        app.win.renderer.set_tab_bar_hover(raw_hover);
         app.request_redraw();
     }
     false

@@ -94,15 +94,14 @@ pub fn apply_payload(a: &mut Args, payload: &str) {
             .find_map(|k| j.get(k).and_then(Json::as_str))
             .map(str::to_string);
     }
-    if a.agent.is_none() {
-        if j.get("hookEventName").is_some()
+    if a.agent.is_none()
+        && j.get("hookEventName").is_some()
             && j.get("transcriptPath")
                 .and_then(Json::as_str)
                 .is_some_and(|p| p.to_ascii_lowercase().contains("antigravity"))
         {
             a.agent = Some(AgentKind::Agy);
         }
-    }
     if a.state.is_none() {
         if let Some(k) = j
             .get("hook_event_name")

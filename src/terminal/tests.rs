@@ -164,7 +164,7 @@ fn reflow_pushes_overflow_into_scrollback_and_keeps_cursor_visible() {
     let mut t = term(20, 4, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nprompt$ ");
     // 40 a's = 2 rows + prompt row = 3 rows; narrow to 10 => 4 + 1 rows
     t.resize(10, 4);
-    assert!(t.scrollback.len() >= 1);
+    assert!(!t.scrollback.is_empty());
     assert_eq!(row(&t, t.cursor_row), "prompt$");
     assert_eq!(t.cursor_col, 8);
 }
@@ -243,7 +243,7 @@ fn sync_output_2026() {
 #[test]
 fn origin_mode_is_relative_to_scroll_region() {
     let mut t = term(10, 10, "\x1b[3;6r\x1b[?6h\x1b[1;1HX");
-    assert_eq!(t.cursor_row, 2 + 0);
+    assert_eq!(t.cursor_row, 2);
     assert_eq!(t.grid[2][0].c, 'X');
     feed(&mut t, b"\x1b[99;1H");
     assert_eq!(t.cursor_row, 5);
@@ -294,7 +294,7 @@ fn ed3_clears_scrollback_only() {
     for i in 0..10 {
         feed(&mut t, format!("l{i}\r\n").as_bytes());
     }
-    assert!(t.scrollback.len() > 0);
+    assert!(!t.scrollback.is_empty());
     feed(&mut t, b"visible\x1b[3J");
     assert_eq!(t.scrollback.len(), 0);
     assert!(row(&t, t.cursor_row).starts_with("visible"));

@@ -794,7 +794,7 @@ mod tests {
             pty.write(&block);
             worst = worst.max(t.elapsed());
             phase2_writes += 1;
-            if phase2_writes % 64 == 0 {
+            if phase2_writes.is_multiple_of(64) {
                 thread::yield_now();
             }
         }

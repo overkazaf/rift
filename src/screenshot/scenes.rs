@@ -830,7 +830,7 @@ fn hero(s: &mut Stage) {
     s.layout();
     let p = aurora();
     let mut sc = Script::new();
-    sc.run(&p, "git log --oneline -1", &GIT_LOG.lines().next().unwrap_or(""), 0);
+    sc.run(&p, "git log --oneline -1", GIT_LOG.lines().next().unwrap_or(""), 0);
     sc.run(&p, "cargo build", CARGO_BUILD_ERR, 101);
     sc.prompt(&p.exit(101));
     s.feed(0, &sc);
@@ -1070,13 +1070,15 @@ fn preferences(s: &mut Stage) {
     s.feed(0, &build_session(2));
     s.retime(0, &[12, 58, 4_200, 1_800]);
 
-    let mut cfg = crate::config::Config::default();
-    cfg.theme_name = "rift-neon".into();
-    cfg.font_size = 14.0;
-    cfg.opacity = 0.96;
-    cfg.cols = 120;
-    cfg.rows = 36;
-    cfg.scrollback_lines = 20_000;
+    let mut cfg = crate::config::Config {
+        theme_name: "rift-neon".into(),
+        font_size: 14.0,
+        opacity: 0.96,
+        cols: 120,
+        rows: 36,
+        scrollback_lines: 20_000,
+        ..crate::config::Config::default()
+    };
     cfg.llm.provider = "deepseek".into();
     cfg.llm.model = "deepseek-chat".into();
     cfg.llm.enabled = true;
@@ -1229,6 +1231,35 @@ fn agents_dock(s: &mut Stage) {
     s.wm.active_tab_mut().focus_pane(0);
 }
 
+/// Help > Tutorials: the "Splits & panes" demo playing, right after the
+/// split-down shortcut (key overlay, caption with key chips, transport bar).
+fn tutorials_picker(s: &mut Stage) {
+    s.window_title = "aurora \u{2014} rift".into();
+    std_tabs(s);
+    s.layout();
+    let p = aurora();
+    let mut sc = Script::new();
+    sc.run(&p, "git status -sb", GIT_STATUS, 0);
+    sc.prompt(&p);
+    s.feed(0, &sc);
+    s.tutorial_picker = Some(1);
+}
+
+fn tutorials(s: &mut Stage) {
+    use crate::tools::tutorial::cast::{Kind, Mark};
+    s.window_title = "Tutorials \u{2014} rift".into();
+    let d = crate::tools::tutorial::find("splits").expect("bundled demo");
+    let cast = crate::tools::tutorial::load(d).expect("bundled demo parses");
+    let at = cast
+        .events
+        .iter()
+        .find(|e| matches!(&e.kind, Kind::Mark(Mark::Key(k, _)) if k == "split_down"))
+        .map_or(0.0, |e| e.t);
+    let mut p = crate::tools::tutorial::player::Player::new(cast, d.title.into(), Some(d.id), s.cell());
+    p.seek(at + 1.2);
+    s.tutorial = Some(p);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1320,33 +1351,4 @@ mod tests {
         assert_eq!(dock.w, chrome.x);
         assert_eq!(area.x, chrome.x + tracked.padding().x);
     }
-}
-
-/// Help > Tutorials: the "Splits & panes" demo playing, right after the
-/// split-down shortcut (key overlay, caption with key chips, transport bar).
-fn tutorials_picker(s: &mut Stage) {
-    s.window_title = "aurora \u{2014} rift".into();
-    std_tabs(s);
-    s.layout();
-    let p = aurora();
-    let mut sc = Script::new();
-    sc.run(&p, "git status -sb", GIT_STATUS, 0);
-    sc.prompt(&p);
-    s.feed(0, &sc);
-    s.tutorial_picker = Some(1);
-}
-
-fn tutorials(s: &mut Stage) {
-    use crate::tools::tutorial::cast::{Kind, Mark};
-    s.window_title = "Tutorials \u{2014} rift".into();
-    let d = crate::tools::tutorial::find("splits").expect("bundled demo");
-    let cast = crate::tools::tutorial::load(d).expect("bundled demo parses");
-    let at = cast
-        .events
-        .iter()
-        .find(|e| matches!(&e.kind, Kind::Mark(Mark::Key(k, _)) if k == "split_down"))
-        .map_or(0.0, |e| e.t);
-    let mut p = crate::tools::tutorial::player::Player::new(cast, d.title.into(), Some(d.id), s.cell());
-    p.seek(at + 1.2);
-    s.tutorial = Some(p);
 }

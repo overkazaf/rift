@@ -56,6 +56,7 @@ fn blend(base: u32, c: Rgb, alpha: u32) -> u32 {
     (r.min(255) << 16) | (g.min(255) << 8) | b.min(255)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tint(buf: &mut [u32], w: usize, x0: usize, x1: usize, y0: usize, y1: usize, c: Rgb, alpha: u32) {
     let x0 = x0.min(w);
     let x1 = x1.min(w);
@@ -123,7 +124,7 @@ pub fn draw(
         let mut toolbar = None;
         for s in &geom.spans {
             let Some(b) = t.blocks.get(s.block) else { continue };
-            let failed = !b.running && b.exit_code.map_or(false, |c| c != 0);
+            let failed = !b.running && b.exit_code.is_some_and(|c| c != 0);
             let min_line = b.prompt_line.min(b.output_start);
             let starts_here = matches!(geom.view[s.first], ViewRow::Line(l) if l == min_line);
             let cmd_last = (s.first..=s.last)
@@ -143,7 +144,7 @@ pub fn draw(
             let dur = if b.running { t.blocks.running_osc_elapsed_ms().unwrap_or(0) } else { b.duration_ms };
             let (badge, d) = view::chip_parts(b.running, b.exit_code, dur);
             let sep = view::chip_sep(b.running, b.exit_code);
-            let is_hover = hover.map_or(false, |hv| hv.pane == *idx && hv.block == s.block);
+            let is_hover = hover.is_some_and(|hv| hv.pane == *idx && hv.block == s.block);
             if is_hover {
                 let tb = view::toolbar_layout(
                     rect.x, rect.width, rect.y + s.first * ch, cw, ch, b.running, b.collapsed,
@@ -155,7 +156,7 @@ pub fn draw(
                 last: s.last,
                 failed,
                 running: b.running,
-                selected: selected.map_or(false, |sel| sel.1 == *idx && sel.2 == s.block),
+                selected: selected.is_some_and(|sel| sel.1 == *idx && sel.2 == s.block),
                 hovered: is_hover,
                 cmd_last,
                 starts_here,
@@ -218,7 +219,7 @@ pub fn draw(
                 if ry0 >= ry1 {
                     continue;
                 }
-                let is_cmd = sp.cmd_last.map_or(false, |c| row <= c);
+                let is_cmd = sp.cmd_last.is_some_and(|c| row <= c);
                 let px = pack_rgb(if is_cmd { bar_hi } else { bar_lo });
                 fill(buffer, w, gx, (gx + bw).min(x_end), ry0, ry1, px);
             }

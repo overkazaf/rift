@@ -464,7 +464,7 @@ fn parse_command(buf: &[u8]) -> (Vec<(u8, String)>, &[u8]) {
     (keys, payload)
 }
 
-fn get<'a>(keys: &'a [(u8, String)], key: u8) -> Option<&'a str> {
+fn get(keys: &[(u8, String)], key: u8) -> Option<&str> {
     keys.iter().find(|(k, _)| *k == key).map(|(_, v)| v.as_str())
 }
 
@@ -561,7 +561,7 @@ fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
                 });
             }
             b"PLTE" => {
-                palette = data.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+                palette = data.as_chunks::<3>().0.iter().map(|c| [c[0], c[1], c[2]]).collect();
             }
             b"tRNS" => trns = data.to_vec(),
             b"IDAT" => idat.extend_from_slice(data),

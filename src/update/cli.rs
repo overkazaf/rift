@@ -170,7 +170,7 @@ fn do_upgrade(r: &Release, target: &Target, no_verify: bool) -> Result<install::
             eprintln!("==> {s}");
         }
         Progress::Bytes(got, total) => {
-            let pct = if total > 0 { got * 100 / total } else { 0 };
+            let pct = (got * 100).checked_div(total).unwrap_or(0);
             if pct != last_pct {
                 last_pct = pct;
                 if tty {

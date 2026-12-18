@@ -182,7 +182,7 @@ fn picker_rows(releases: &[Release], current: &Version) -> Vec<(String, String, 
 
 /// Once per day at most (`check_updates = true`).
 pub fn check_due(last: Option<u64>, now: u64) -> bool {
-    last.map_or(true, |t| now.saturating_sub(t) >= 24 * 3600 || t > now)
+    last.is_none_or(|t| now.saturating_sub(t) >= 24 * 3600 || t > now)
 }
 
 fn state_file(name: &str) -> Option<std::path::PathBuf> {

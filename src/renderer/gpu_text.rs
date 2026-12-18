@@ -209,8 +209,8 @@ impl GpuText {
             return false;
         }
         if delta > 0 {
-            for r in 0..(nrows - k) {
-                if keep_mask[r] {
+            for (r, &kept) in keep_mask.iter().enumerate().take(nrows - k) {
+                if kept {
                     let mut moved = std::mem::take(&mut self.slots[base + r + k].inst);
                     for inst in &mut moved {
                         inst.pos[1] += dy_px;
@@ -502,8 +502,8 @@ impl Renderer {
         };
 
         let nrows = visible.len();
-        for row in 0..nrows {
-            if !dirty[row] {
+        for (row, &is_dirty) in dirty.iter().enumerate().take(nrows) {
+            if !is_dirty {
                 continue;
             }
             let cells = visible.row(row);

@@ -194,7 +194,7 @@ pub fn chip_text(running: bool, exit_code: Option<i32>, duration_ms: u64) -> Str
 }
 
 pub fn chip_sep(running: bool, exit_code: Option<i32>) -> &'static str {
-    if !running && exit_code.map_or(false, |c| c != 0) { " \u{00B7} " } else { " " }
+    if !running && exit_code.is_some_and(|c| c != 0) { " \u{00B7} " } else { " " }
 }
 
 /// A pane view that differs from the plain screen because of collapsed
@@ -542,7 +542,6 @@ pub fn visual_to_raw_offset(total: usize, visual_offset: usize, folds: &[Fold]) 
 
 /// Step `scroll_offset` by `delta_visual` visible rows (`> 0` scrolls up / older,
 /// `< 0` scrolls down / newer), jumping atomically across collapsed blocks.
-#[allow(dead_code)]
 pub fn step_scroll_offset(total: usize, current_offset: usize, delta_visual: isize, folds: &[Fold]) -> usize {
     let mut l = total.saturating_sub(current_offset);
     if delta_visual > 0 {

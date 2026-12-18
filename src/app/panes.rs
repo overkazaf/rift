@@ -174,7 +174,7 @@ pub fn focus_pane_idx(app: &mut App, idx: usize) {
     notify_focus(app, old, idx);
     app.win.wm.active_tab_mut().focus_pane(idx);
     super::mouse::clear_selection(app);
-    app.win.blocks_ui.selected = None;
+    app.win.blocks_ui.clear_interaction();
     app.win.mouse_tracker.reset();
     super::overlays::clear_ime(app);
     super::overlays::sync_active_context_to_tools(app);
@@ -225,21 +225,18 @@ fn notify_focus(app: &mut App, old: usize, new: usize) {
 pub fn run_pane_cmd(app: &mut App, cmd: PaneCmd) {
     let area = app.content_area();
     let min = min_size(app);
+    let inset = app.win.wm.pane_inset;
     let old_active = app.win.wm.active_tab().active;
     let old_tab = app.win.wm.active_tab;
 
     match cmd {
         PaneCmd::SplitRight => {
-            if !app.win.wm.active_tab().can_split(area, SplitDir::Horizontal, min)
-                || !app.win.wm.split_active(SplitDir::Horizontal, area, min)
-            {
+            if !app.win.wm.split_active(SplitDir::Horizontal, area, min) {
                 app.toast("Pane too small to split further", crate::ui::toast::ToastSeverity::Warning);
             }
         }
         PaneCmd::SplitDown => {
-            if !app.win.wm.active_tab().can_split(area, SplitDir::Vertical, min)
-                || !app.win.wm.split_active(SplitDir::Vertical, area, min)
-            {
+            if !app.win.wm.split_active(SplitDir::Vertical, area, min) {
                 app.toast("Pane too small to split further", crate::ui::toast::ToastSeverity::Warning);
             }
         }
@@ -264,7 +261,7 @@ pub fn run_pane_cmd(app: &mut App, cmd: PaneCmd) {
         PaneCmd::Resize(d) => {
             let tab = app.win.wm.active_tab_mut();
             if tab.pane_count() > 1 && !tab.is_zoomed() {
-                tab.resize_dir(area, d, min);
+                tab.resize_dir_with_inset(area, d, min, inset);
             }
         }
         PaneCmd::FocusNext => app.win.wm.focus_next_pane(),
@@ -288,7 +285,7 @@ pub fn run_pane_cmd(app: &mut App, cmd: PaneCmd) {
         if new_active != old_active {
             notify_focus(app, old_active, new_active);
             app.win.mouse_tracker.reset();
-            app.win.blocks_ui.selected = None;
+            app.win.blocks_ui.clear_interaction();
             super::overlays::clear_ime(app);
             super::overlays::sync_active_context_to_tools(app);
         }
@@ -321,7 +318,9 @@ pub fn register_border_click(app: &mut App, border: usize) -> bool {
     );
     if is_double {
         app.win.last_border_click = None;
-        if app.win.wm.active_tab_mut().equalize_border(border) {
+        let area = app.content_area();
+        let min = min_size(app);
+        if app.win.wm.equalize_border(area, border, min) {
             super::mouse::clear_selection(app);
             if let Some(win) = &app.win.window {
                 let s = win.inner_size();

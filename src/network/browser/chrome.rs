@@ -210,6 +210,7 @@ fn blob(buf: &mut [u32], bw: usize, x: i64, y: i64, t: i64, px: u32) {
 }
 
 /// Thick line (Bresenham with a square brush).
+#[allow(clippy::too_many_arguments)]
 fn line(buf: &mut [u32], bw: usize, x0: i64, y0: i64, x1: i64, y1: i64, t: i64, px: u32) {
     let (dx, dy) = ((x1 - x0).abs(), -(y1 - y0).abs());
     let (sx, sy) = (if x0 < x1 { 1 } else { -1 }, if y0 < y1 { 1 } else { -1 });
@@ -300,6 +301,7 @@ fn draw_icon(buf: &mut [u32], bw: usize, r: Rect, icon: Icon, color: Rgb, thick:
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rect_outline(buf: &mut [u32], bw: usize, x0: i64, y0: i64, x1: i64, y1: i64, t: i64, px: u32) {
     line(buf, bw, x0, y0, x1, y0, t, px);
     line(buf, bw, x1, y0, x1, y1, t, px);
@@ -380,7 +382,7 @@ pub fn render_page(
     let bar_bg = crate::ui::darken(theme.bg, 10);
     let bar_px = pack_rgb(bar_bg);
     let hover_bg = pack_rgb(lighten(bar_bg, 18));
-    let thick = ((layout.scale.round() as i64).max(1)).min(2);
+    let thick = (layout.scale.round() as i64).clamp(1, 2);
 
     // Gutter + separator line (accent while hovered / dragged).
     let g = layout.gutter;

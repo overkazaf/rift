@@ -3,9 +3,9 @@
 //! them when spawning the user's shell. Injection never touches user rc files:
 //!
 //! * zsh  - `ZDOTDIR` points at our dir; its `.zshenv` restores the user's
-//!          `ZDOTDIR`, sources their real `.zshenv`, then loads the hooks.
+//!   `ZDOTDIR`, sources their real `.zshenv`, then loads the hooks.
 //! * bash - `bash --rcfile <rift.bash>`; it sources the user's profile/bashrc
-//!          first, then installs `PROMPT_COMMAND` / `PS0` / DEBUG hooks.
+//!   first, then installs `PROMPT_COMMAND` / `PS0` / DEBUG hooks.
 //! * fish - `fish --login --init-command 'source <rift.fish>'`.
 
 use std::path::{Path, PathBuf};

@@ -946,7 +946,7 @@ fn startup_splash_then_first_terminal_frame_renders_non_white() {
     let white_count = splash_px.iter().filter(|&&px| px == 0x00ff_ffff).count();
     assert!(white_count < splash_px.len() / 2, "startup splash rendered white screen");
     let bg_px = crate::ui::pack(r.gpu.theme.bg.0, r.gpu.theme.bg.1, r.gpu.theme.bg.2);
-    assert!(splash_px.iter().any(|&px| px == bg_px), "splash missing theme background");
+    assert!(splash_px.contains(&bg_px), "splash missing theme background");
     assert!(splash_px.iter().any(|&px| px != bg_px), "splash missing logo foreground");
 
     // 2. Transition from splash to first normal terminal frame (keyed UI + GPU text).

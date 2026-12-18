@@ -40,7 +40,7 @@ pub fn detect_query_with(typed: &str, prefix: Option<&str>) -> Option<String> {
     let q = rest.trim();
     let mut words = q.split_whitespace();
     let first = words.next()?;
-    let marker = first.trim_end_matches(|c: char| c == ':' || c == '(' || c == ')').to_ascii_uppercase();
+    let marker = first.trim_end_matches([':', '(', ')']).to_ascii_uppercase();
     if matches!(marker.as_str(), "TODO" | "FIXME" | "NOTE" | "XXX" | "HACK" | "BUG" | "WARNING" | "WARN" | "NB") {
         return None;
     }

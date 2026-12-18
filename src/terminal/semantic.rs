@@ -65,7 +65,7 @@ impl Terminal {
             for c in &row[from..to] {
                 c.push_text(&mut seg);
             }
-            let wrapped = line != el && row.last().map_or(false, |c| c.wrap());
+            let wrapped = line != el && row.last().is_some_and(|c| c.wrap());
             if wrapped {
                 out.push_str(&seg);
             } else {
@@ -125,9 +125,8 @@ impl Terminal {
     /// moved the cursor back into the line, or for non-dim trailing text.
     fn cursor_tail(&self) -> String {
         let mut out = String::new();
-        let mut line = self.abs_cursor_line();
         let mut col = self.cursor_col;
-        for _ in 0..8 {
+        for line in (self.abs_cursor_line()..).take(8) {
             let Some(row) = self.abs_row(line) else { break };
             let mut gap = 0usize;
             let mut seg = String::new();
@@ -138,8 +137,7 @@ impl Terminal {
                 c.push_text(&mut seg);
             }
             out.push_str(seg.trim_end());
-            if stopped || !row.last().map_or(false, |c| c.wrap()) { break; }
-            line += 1;
+            if stopped || !row.last().is_some_and(|c| c.wrap()) { break; }
             col = 0;
         }
         out
@@ -180,7 +178,7 @@ impl Terminal {
         for _ in 0..32 {
             // The logical (soft-wrap joined) line ending at `abs`.
             let mut first = abs;
-            while first > 0 && self.abs_row(first - 1).map_or(false, |r| r.last().map_or(false, |c| c.wrap())) {
+            while first > 0 && self.abs_row(first - 1).is_some_and(|r| r.last().is_some_and(|c| c.wrap())) {
                 first -= 1;
             }
             let mut text = String::new();
@@ -190,7 +188,7 @@ impl Terminal {
                 for c in &row[..upto] {
                     c.push_text(&mut text);
                 }
-                if l != abs && !row.last().map_or(false, |c| c.wrap()) { text.push('\n'); }
+                if l != abs && !row.last().is_some_and(|c| c.wrap()) { text.push('\n'); }
             }
             if cursor_row {
                 let tail = self.cursor_tail();
@@ -548,7 +546,7 @@ mod tests {
         feed(&mut t, b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07a\r\nb\r\nc\r\nd\r\n\x1b]133;D;0\x07");
         let b = &t.blocks.blocks()[0];
         assert_eq!(b.command, "ls");
-        assert!(t.scrollback.len() > 0);
+        assert!(!t.scrollback.is_empty());
         assert_eq!(b.output_start, 1);
         assert_eq!(b.output_end, 4);
     }

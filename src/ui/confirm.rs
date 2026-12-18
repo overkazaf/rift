@@ -57,11 +57,8 @@ pub struct ConfirmRequest {
 pub enum ConfirmKey {
     Left,
     Right,
-    #[allow(dead_code)]
     ShiftTab,
-    #[allow(dead_code)]
     ScrollUp,
-    #[allow(dead_code)]
     ScrollDown,
     Enter,
     Escape,
@@ -109,7 +106,6 @@ impl ConfirmModal {
 
     /// Prune queued/active requests that fail `keep` (e.g. expired or abandoned
     /// MCP approvals). Returns `true` if any request was removed.
-    #[allow(dead_code)]
     pub fn retain(&mut self, mut keep: impl FnMut(&ConfirmRequest) -> bool) -> bool {
         let before = self.queue.len();
         if before == 0 {
@@ -147,13 +143,11 @@ impl ConfirmModal {
     }
 
     /// Last rendered panel rectangle (for accurate backdrop hit-testing).
-    #[allow(dead_code)]
     pub fn panel_rect(&self) -> Rect {
         self.panel_rect
     }
 
     /// Update hovered button from mouse position. Returns `(changed, over_button)`.
-    #[allow(dead_code)]
     pub fn handle_mouse_move(&mut self, x: usize, y: usize) -> (bool, bool) {
         let next = self.rects.iter().position(|r| r.contains(x, y));
         let changed = next != self.hovered;
@@ -162,7 +156,6 @@ impl ConfirmModal {
     }
 
     /// Record mouse press on a button for active visual feedback.
-    #[allow(dead_code)]
     pub fn handle_mouse_down(&mut self, x: usize, y: usize) -> bool {
         let next = self.rects.iter().position(|r| r.contains(x, y));
         let changed = next != self.pressed;
@@ -170,8 +163,19 @@ impl ConfirmModal {
         changed
     }
 
+    /// Complete a button press on mouse release: confirms only if released on
+    /// the same button that was pressed down.
+    pub fn handle_mouse_up(&mut self, x: usize, y: usize) -> Option<(ConfirmRequest, Option<usize>)> {
+        let pressed = self.pressed.take()?;
+        let released = self.rects.iter().position(|r| r.contains(x, y))?;
+        if released != pressed {
+            return None;
+        }
+        self.sel = released;
+        self.finish(Some(released))
+    }
+
     /// Scroll long modal body text with the mouse wheel (`delta_lines > 0` scrolls up).
-    #[allow(dead_code)]
     pub fn handle_wheel(&mut self, delta_lines: i32) {
         if !self.visible() || delta_lines == 0 {
             return;
@@ -226,6 +230,7 @@ impl ConfirmModal {
     }
 
     /// Mouse press at (x, y); returns like [`handle_key`](Self::handle_key).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn click(&mut self, x: usize, y: usize) -> Option<(ConfirmRequest, Option<usize>)> {
         let i = self.rects.iter().position(|r| r.contains(x, y))?;
         self.sel = i;
@@ -807,6 +812,26 @@ mod tests {
         assert_eq!(m.sel, 1);
         assert_eq!(m.queue.front().unwrap().title, "live");
         assert!(m.retain(|_| false));
+        assert!(!m.visible());
+    }
+
+    #[test]
+    fn mouse_down_up_requires_matching_button_and_tracks_hover() {
+        let mut m = ConfirmModal::new();
+        m.push(req(2, 0, None));
+        m.rects = vec![Rect::new(10, 10, 20, 10), Rect::new(40, 10, 20, 10)];
+        assert_eq!(m.handle_mouse_move(15, 12), (true, true));
+        assert_eq!(m.handle_mouse_move(16, 12), (false, true));
+        assert_eq!(m.handle_mouse_move(0, 0), (true, false));
+
+        // Pressing button 0 and releasing on button 1 cancels without confirming.
+        assert!(m.handle_mouse_down(15, 12));
+        assert!(m.handle_mouse_up(45, 12).is_none());
+        assert!(m.visible());
+
+        // Pressing button 1 and releasing on button 1 confirms choice 1.
+        assert!(m.handle_mouse_down(45, 12));
+        assert_eq!(m.handle_mouse_up(46, 12).unwrap().1, Some(1));
         assert!(!m.visible());
     }
 }

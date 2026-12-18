@@ -94,13 +94,13 @@ pub fn match_approval(screen_lines: &[String], extra: &[String]) -> Option<Strin
     let joined = tail.iter().rev().cloned().collect::<Vec<_>>().join("\n");
     for &(_, sp) in super::spec::BUILTINS {
         for p in sp.approval_patterns {
-            if joined.contains(p.needle) && p.also.map_or(true, |a| joined.contains(a)) {
+            if joined.contains(p.needle) && p.also.is_none_or(|a| joined.contains(a)) {
                 return Some(p.label.to_string());
             }
         }
     }
     for p in APPROVAL_PATTERNS {
-        if joined.contains(p.needle) && p.also.map_or(true, |a| joined.contains(a)) {
+        if joined.contains(p.needle) && p.also.is_none_or(|a| joined.contains(a)) {
             return Some(p.label.to_string());
         }
     }
@@ -154,7 +154,7 @@ pub fn is_spinner_line(l: &str) -> bool {
     if is_braille {
         let rest = it.as_str().trim_start();
         let word_count = rest.split_whitespace().count();
-        if word_count >= 1 && word_count <= 4 {
+        if (1..=4).contains(&word_count) {
             return true;
         }
     }

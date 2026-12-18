@@ -184,6 +184,16 @@ pub fn restore_session(wm: &mut WindowManager) -> Vec<(usize, TaskQueue)> {
 /// `cd`s each shell back to its previous working directory. A no-op if there
 /// is nothing to restore.
 pub fn restore_window(wm: &mut WindowManager, window: &WindowSession) -> Vec<(usize, TaskQueue)> {
+    restore_window_ex(wm, window, false)
+}
+
+/// Like [`restore_window`], letting callers indicate that tab 0's initial pane
+/// was already spawned in [`initial_window_cwd`] so no fallback PTY `cd` is sent.
+pub fn restore_window_ex(
+    wm: &mut WindowManager,
+    window: &WindowSession,
+    tab0_spawned_in_cwd: bool,
+) -> Vec<(usize, TaskQueue)> {
     let state = &window.state;
     if state.tabs.is_empty() {
         return Vec::new();
@@ -194,7 +204,7 @@ pub fn restore_window(wm: &mut WindowManager, window: &WindowSession) -> Vec<(us
         (terminal.cols, terminal.rows)
     };
 
-    restore_tab(wm, 0, &state.tabs[0], false);
+    restore_tab(wm, 0, &state.tabs[0], tab0_spawned_in_cwd);
     for tab_state in state.tabs.iter().skip(1) {
         // Spawn new tabs directly in their validated, tilde-expanded CWD
         // (avoids unsafe PTY `cd` injection for tabs 1..N).
@@ -439,7 +449,7 @@ fn extract_scrollback(terminal: &Terminal, max_lines: usize) -> Vec<String> {
 fn text_to_row(line: &str, cols: usize) -> Vec<Cell> {
     // Scrollback rows are stored trimmed (no trailing default cells).
     let mut row: Vec<Cell> = line.chars().take(cols).map(Cell::plain).collect();
-    while row.last().map_or(false, Cell::is_default_blank) {
+    while row.last().is_some_and(Cell::is_default_blank) {
         row.pop();
     }
     row
@@ -980,7 +990,7 @@ mod tests {
         for l in &lines {
             let row = text_to_row(l, 20);
             assert_eq!(row_to_string(&row), *l);
-            assert!(row.last().map_or(true, |c| !c.is_default_blank()));
+            assert!(row.last().is_none_or(|c| !c.is_default_blank()));
         }
         assert!(text_to_row("", 20).is_empty());
         assert_eq!(text_to_row("abcdefghijklmnopqrstuvwxyz", 20).len(), 20);

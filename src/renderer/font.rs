@@ -238,7 +238,7 @@ pub fn discover_fallbacks(dirs: &[PathBuf], exclude: Option<&Path>) -> Vec<PathB
     }
     let mut ranked: Vec<(Rank, PathBuf)> = files
         .into_iter()
-        .filter(|p| exclude.map_or(true, |x| p != x))
+        .filter(|p| exclude.is_none_or(|x| p != x))
         .filter_map(|p| {
             let name = p.file_name()?.to_str()?.to_string();
             fallback_rank(&name).map(|r| (r, p))
@@ -753,7 +753,7 @@ impl FontManager {
         if slot == 0 {
             return self.primary.glyph(c) != 0;
         }
-        self.styled[slot].as_ref().and_then(|f| f.as_ref()).map_or(false, |f| f.glyph(c) != 0)
+        self.styled[slot].as_ref().and_then(|f| f.as_ref()).is_some_and(|f| f.glyph(c) != 0)
     }
 
     /// The face used for primary-font text of `style`, with the synthesis
@@ -1774,7 +1774,7 @@ mod tests {
         ] {
             std::fs::write(d.join(n), b"").unwrap();
         }
-        let found = discover_fallbacks(&[base.clone()], None);
+        let found = discover_fallbacks(std::slice::from_ref(&base), None);
         let names: Vec<_> = found
             .iter()
             .map(|p| p.file_name().unwrap().to_str().unwrap().to_string())
@@ -1782,7 +1782,7 @@ mod tests {
         assert_eq!(names, ["Foo-NF-Regular.ttf", "Menlo.ttc", "DejaVuSans.ttf"]);
 
         let excl = base.join("Menlo.ttc");
-        let found = discover_fallbacks(&[base.clone()], Some(&excl));
+        let found = discover_fallbacks(std::slice::from_ref(&base), Some(&excl));
         assert_eq!(found.len(), 2);
         let _ = std::fs::remove_dir_all(&base);
     }

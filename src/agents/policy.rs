@@ -1503,7 +1503,7 @@ impl Ctx<'_> {
         if !self.common_match(r, Tool::Bash, agent, &cmd_text(c)) {
             return Ok(false);
         }
-        if !r.programs.is_empty() && !r.programs.iter().any(|p| *p == c.name) {
+        if !r.programs.is_empty() && !r.programs.contains(&c.name) {
             return Ok(false);
         }
         if !r.subcommands.is_empty() {
@@ -2423,7 +2423,7 @@ reason = "ok # not a comment"
         assert!(m.rules.len() > 2, "defaults follow");
         assert_eq!(m.countdown_ms, user.countdown_ms, "countdown comes from the user policy only");
         // The repo cannot switch the defaults off; the user can.
-        assert!(load_merged(None, Some("[policy]\ndefaults = false\n")).rules.len() > 0);
+        assert!(!load_merged(None, Some("[policy]\ndefaults = false\n")).rules.is_empty());
         assert!(load_merged(Some("[policy]\ndefaults = false\n"), None).rules.is_empty());
         let m = load_merged(Some("[autopilot]\ncountdown_ms = 100\n"), Some("[autopilot]\ncountdown_ms = 0\n"));
         assert_eq!(m.countdown_ms, Some(100));
@@ -3066,7 +3066,7 @@ action = "approve"
         let _ = std::fs::remove_dir_all(&dir);
         let file = dir.join("nested/policy.toml");
         let rule = "[[rule]]\nid = \"a\"\nprogram = \"ls\"\naction = \"approve\"\n".to_string();
-        append_rules(&file, &[rule.clone()]).unwrap();
+        append_rules(&file, std::slice::from_ref(&rule)).unwrap();
         std::fs::write(&file, std::fs::read_to_string(&file).unwrap().trim_end()).unwrap(); // no trailing newline
         append_rules(&file, &[rule.replace("\"a\"", "\"b\"")]).unwrap();
         let text = std::fs::read_to_string(&file).unwrap();

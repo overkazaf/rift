@@ -97,6 +97,7 @@ impl Bitmap {
 }
 
 /// A pending texture write for the GPU.
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 pub struct Upload {
     pub page: u8,
     pub x: u16,
@@ -129,7 +130,7 @@ impl Page {
         // Best fit: the shortest existing shelf that is tall enough and has room.
         let mut best: Option<usize> = None;
         for (i, s) in self.shelves.iter().enumerate() {
-            if s.h >= h && s.x + w <= pw && best.map_or(true, |b| s.h < self.shelves[b].h) {
+            if s.h >= h && s.x + w <= pw && best.is_none_or(|b| s.h < self.shelves[b].h) {
                 best = Some(i);
             }
         }
@@ -196,6 +197,7 @@ impl Atlas {
     }
 
     /// Forget every glyph (font or size changed).
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub fn clear(&mut self) {
         self.pages.clear();
         self.map.clear();
@@ -210,6 +212,7 @@ impl Atlas {
     /// Mark `page` as referenced this frame (used when cached row instances are
     /// reused across a vertical scroll shift without re-querying `map`).
     #[inline]
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub fn touch_page(&mut self, page: u8) {
         if let Some(p) = self.pages.get_mut(page as usize) {
             p.last_used = self.frame;
@@ -226,7 +229,7 @@ impl Atlas {
         self.pages.len()
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     pub fn glyph_count(&self) -> usize {
         self.map.len()
     }

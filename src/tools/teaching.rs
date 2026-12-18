@@ -105,6 +105,7 @@ impl TeachingMode {
         self.last_explanation.is_some()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &self,
         buffer: &mut [u32],

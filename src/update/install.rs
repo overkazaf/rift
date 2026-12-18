@@ -659,7 +659,7 @@ mod tests {
         h[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
         out.extend_from_slice(&h);
         out.extend_from_slice(data);
-        out.extend(std::iter::repeat(0).take((512 - data.len() % 512) % 512));
+        out.extend(std::iter::repeat_n(0, (512 - data.len() % 512) % 512));
     }
 
     fn scratch(tag: &str) -> PathBuf {

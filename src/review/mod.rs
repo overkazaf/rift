@@ -653,11 +653,7 @@ impl Review {
     /// Drain worker results. Returns true when something changed on screen.
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
-        loop {
-            let msg = match self.worker.as_ref().map(|w| w.rx.try_recv()) {
-                Some(Ok(m)) => m,
-                _ => break,
-            };
+        while let Some(Ok(msg)) = self.worker.as_ref().map(|w| w.rx.try_recv()) {
             self.on_msg(msg);
             changed = true;
         }
@@ -866,7 +862,7 @@ pub fn poll(app: &mut App) {
     if app.review.poll() {
         app.request_redraw();
     }
-    let due = app.review.last_prune.map_or(true, |t| t.elapsed() > Duration::from_secs(5));
+    let due = app.review.last_prune.is_none_or(|t| t.elapsed() > Duration::from_secs(5));
     if due && !(app.review.logs.is_empty() && app.review.chips.is_empty()) {
         app.review.last_prune = Some(Instant::now());
         let alive: Vec<usize> = app.all_pane_ids();
@@ -1167,7 +1163,7 @@ mod tests {
         let mut rv = Review::default();
         rv.mark(1, dir.clone());
         idle(&mut rv);
-        assert!(rv.logs.get(&1).map_or(true, |l| l.turns.is_empty()));
+        assert!(rv.logs.get(&1).is_none_or(|l| l.turns.is_empty()));
         assert!(rv.toast.as_ref().unwrap().msg.contains("git"));
         rv.turn_started(1, dir.clone());
         idle(&mut rv);

@@ -334,6 +334,16 @@ pub struct SshConnecting {
     pub prompts: std::sync::mpsc::Receiver<crate::network::ssh::session::HostKeyPrompt>,
 }
 
+/// Load the saved multi-window session if session restore is enabled (or after an upgrade).
+pub fn load_startup_session(config: &Config) -> Option<crate::tools::session::SessionFile> {
+    let after_upgrade = crate::update::ui::take_restore_marker();
+    if config.restore_session || after_upgrade {
+        crate::tools::session::load_session_file()
+    } else {
+        None
+    }
+}
+
 impl App {
     /// No wgpu pipeline is driving the window (CPU renderer / softbuffer present).
     pub fn gpu_pipeline_absent(&self) -> bool {
@@ -347,17 +357,18 @@ impl App {
         }
     }
 
-    pub fn new(config: Config, renderer: Renderer, mut wm: WindowManager) -> Self {
-        let menubar = AppMenuBar::new();
+    pub fn new_with_session(
+        config: Config,
+        renderer: Renderer,
+        mut wm: WindowManager,
+        file: Option<crate::tools::session::SessionFile>,
+        tab0_spawned_in_cwd: bool,
+    ) -> Self {
+        let keymap = keymap::Keymap::build(&config.input.keybindings);
+        let menubar = AppMenuBar::with_keymap(&keymap);
         menubar.set_ai_checks(config.ai_auto_fix, config.ai_nl_hash);
         let llm = LlmManager::new(config.llm.clone());
 
-        let after_upgrade = crate::update::ui::take_restore_marker();
-        let file = if config.restore_session || after_upgrade {
-            crate::tools::session::load_session_file()
-        } else {
-            None
-        };
         let restore_focus = file.as_ref().map(|f| f.focused).filter(|f| *f > 0);
         let mut saved = file.map(|f| f.windows).unwrap_or_default();
         let mut pending_windows = Vec::new();
@@ -365,14 +376,14 @@ impl App {
         let mut first_geometry = None;
         if !saved.is_empty() {
             let first = saved.remove(0);
-            restored_queues = crate::tools::session::restore_window(&mut wm, &first);
+            restored_queues =
+                crate::tools::session::restore_window_ex(&mut wm, &first, tab0_spawned_in_cwd);
             first_geometry = first.geometry;
             pending_windows = saved;
         }
         // Sync initial theme colors onto all created/restored panes once up front.
         wm.sync_theme_colors(&config.theme);
 
-        let keymap = keymap::Keymap::build(&config.input.keybindings);
         let notify_after_secs = config.notify_after_secs;
         let config_mcp = config.mcp.clone();
         let mut agents_registry = crate::agents::AgentRegistry::new();
@@ -412,6 +423,24 @@ impl App {
             first_geometry,
             restore_focus,
         }
+    }
+
+    /// Process queued PTY output across all panes of the active window, logging
+    /// output chunks to `AuditLog` when enabled and keeping `Selection` synced
+    /// against scrollback eviction / reflow / alt-screen transitions.
+    pub fn process_all_output(&mut self) -> bool {
+        let changed = if self.audit.enabled {
+            let audit = &mut self.audit;
+            self.win.wm.process_all_output_with_sink(|pane_id, chunk| {
+                audit.log_pane_output(pane_id, chunk);
+            })
+        } else {
+            self.win.wm.process_all_output()
+        };
+        if changed {
+            mouse::sync_selection(self);
+        }
+        changed
     }
 
     /// Show a severity-coded toast in the topmost toast layer.
@@ -468,6 +497,7 @@ impl App {
             self.win.selection.dragging = false;
             dirty = true;
         }
+        self.win.mui.clear_drag_start();
         if self.win.chat.divider_drag {
             self.win.chat.divider_drag = false;
             dirty = true;
@@ -504,13 +534,14 @@ impl App {
     pub fn update_title(&mut self) {
         let rec = if self.is_recording() { " [REC]" } else { "" };
         let bcast = if self.win.broadcast { " [BROADCAST]" } else { "" };
+        let mask = if self.secret_mask.enabled { " [MASK]" } else { "" };
         let tab_count = self.win.wm.tab_count();
         let tab_idx = self.win.wm.active_tab + 1;
         let pane_title = self.win.wm.active_tab().display_title();
         let title = if tab_count > 1 {
-            format!("rift{rec}{bcast} [{tab_idx}/{tab_count}] {pane_title}")
+            format!("rift{rec}{bcast}{mask} [{tab_idx}/{tab_count}] {pane_title}")
         } else {
-            format!("rift{rec}{bcast} \u{2014} {pane_title}")
+            format!("rift{rec}{bcast}{mask} \u{2014} {pane_title}")
         };
         self.set_window_title(title);
     }
@@ -788,6 +819,7 @@ impl App {
                     let old_scale = self.win.scale_factor;
                     log::info!("Display scale_factor changed: {old_scale} -> {scale_factor}");
                     self.win.scale_factor = scale_factor;
+                    self.win.renderer.set_scale_factor(scale_factor as f32);
                     self.win.renderer.tab_bar_pad = (16.0 * scale_factor).round() as usize;
                     let physical = self.win.active_font_size * scale_factor as f32;
                     let font_path = crate::config::resolve_font_path(&self.config);
@@ -865,15 +897,12 @@ impl App {
                     || self.win.mouse_tracker.pressed().is_some();
                 if !term_drag_active {
                     if crate::ai::chat::on_cursor_moved(self) {
-                        self.win.last_cursor = None;
                         return;
                     }
                     if crate::agents::runtime::on_cursor_moved(self) {
-                        self.win.last_cursor = None;
                         return;
                     }
                     if crate::network::browser::on_cursor_moved(self) {
-                        self.win.last_cursor = None;
                         return;
                     }
                 }
@@ -897,7 +926,8 @@ impl App {
                 if let Some(border) = self.win.dragging_border {
                     let (x, y) = (self.win.cursor_x, self.win.cursor_y);
                     let min = panes::min_size(self);
-                    if self.win.wm.active_tab_mut().drag_border(area, border, x, y, min) {
+                    let inset = self.win.wm.pane_inset;
+                    if self.win.wm.active_tab_mut().drag_border_with_inset(area, border, x, y, min, inset) {
                         if let Some(win) = &self.win.window {
                             let s = win.inner_size();
                             lifecycle::handle_resize(self, s.width, s.height);
@@ -987,6 +1017,8 @@ impl App {
             WindowEvent::CursorLeft { .. } => {
                 let mut dirty = false;
                 if self.win.mui.tabs.hover.take().is_some() { dirty = true; }
+                if self.win.mui.tabs.bar_hover.take().is_some() { dirty = true; }
+                self.win.renderer.set_tab_bar_hover(None);
                 if self.win.mui.scrollbar.hover.take().is_some() { dirty = true; }
                 if self.win.hover_pane.take().is_some() { dirty = true; }
                 if self.win.hover_border.take().is_some() { dirty = true; }
@@ -1258,8 +1290,8 @@ impl App {
                             }
                         }
                     }
-                    (ElementState::Released, MouseButton::Middle) => {
-                        if self.win.mouse_tracker.pressed() == Some(MouseBtn::Middle) {
+                    (ElementState::Released, MouseButton::Middle)
+                        if self.win.mouse_tracker.pressed() == Some(MouseBtn::Middle) => {
                             let (mouse_mode, mouse_enc) = {
                                 let t = &self.win.wm.active_pane().terminal;
                                 (t.mouse_mode, t.mouse_encoding)
@@ -1281,7 +1313,6 @@ impl App {
                                 self.win.mouse_tracker.reset();
                             }
                         }
-                    }
                     _ => {}
                 }
             }
@@ -1301,6 +1332,7 @@ impl App {
             WindowEvent::Ime(ime) => ime::handle_ime(self, ime),
             WindowEvent::Focused(focused) => {
                 self.win.window_focused = focused;
+                self.win.renderer.set_window_focused(focused);
                 if focused {
                     window_ops::note_focused(self, win_id);
                 } else {

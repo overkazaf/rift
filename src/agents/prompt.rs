@@ -395,9 +395,9 @@ fn parse_numbered(agent: Option<AgentKind>, rows: &[String]) -> Option<ApprovalP
     for (k, o) in found.iter().enumerate() {
         let next_row = found.get(k + 1).map_or(o.row + 1, |n| n.row);
         let mut label = o.label.clone();
-        for r in o.row + 1..next_row {
+        for line in &inner[o.row + 1..next_row] {
             label.push(' ');
-            label.push_str(&inner[r]);
+            label.push_str(line);
         }
         let (label, shortcut) = split_shortcut(&label);
         let nav = Nav::Numbered;
@@ -855,9 +855,9 @@ pub fn plan_answer(p: &ApprovalPrompt, idx: usize) -> Option<Vec<Keystroke>> {
             let (fwd, back) = if o.nav == Nav::Vertical { (Keystroke::Down, Keystroke::Up) } else { (Keystroke::Right, Keystroke::Left) };
             let mut v = Vec::new();
             if idx >= cur {
-                v.extend(std::iter::repeat(fwd).take(idx - cur));
+                v.extend(std::iter::repeat_n(fwd, idx - cur));
             } else {
-                v.extend(std::iter::repeat(back).take(cur - idx));
+                v.extend(std::iter::repeat_n(back, cur - idx));
             }
             v.push(Keystroke::Enter);
             Some(v)

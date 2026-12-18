@@ -1527,16 +1527,16 @@ fn catalog(keymap: &crate::app::keymap::Keymap) -> Vec<PaletteItem> {
         let l = keymap.label_for_extended(a);
         (!l.is_empty()).then_some(l)
     };
-    let mut v: Vec<PaletteItem> = Vec::new();
-
-    // Panes
-    v.push(entry("Split Right", Panes, km(A::SplitRight), Menu(MenuAction::SplitH)));
-    v.push(entry("Split Down", Panes, km(A::SplitDown), Menu(MenuAction::SplitV)));
-    v.push(entry("Close Pane", Panes, s("W"), Menu(MenuAction::Pane(PaneCmd::ClosePane))));
-    v.push(entry("Zoom Pane", Panes, s("Shift+Enter"), Menu(MenuAction::Pane(PaneCmd::Zoom))));
-    v.push(entry("Equalize Panes", Panes, s("Ctrl+="), Menu(MenuAction::Pane(PaneCmd::Equalize))));
-    v.push(entry("Next Pane", Panes, s("]"), Menu(MenuAction::Pane(PaneCmd::FocusNext))));
-    v.push(entry("Previous Pane", Panes, s("["), Menu(MenuAction::Pane(PaneCmd::FocusPrev))));
+    let mut v: Vec<PaletteItem> = vec![
+        // Panes
+        entry("Split Right", Panes, km(A::SplitRight), Menu(MenuAction::SplitH)),
+        entry("Split Down", Panes, km(A::SplitDown), Menu(MenuAction::SplitV)),
+        entry("Close Pane", Panes, s("W"), Menu(MenuAction::Pane(PaneCmd::ClosePane))),
+        entry("Zoom Pane", Panes, s("Shift+Enter"), Menu(MenuAction::Pane(PaneCmd::Zoom))),
+        entry("Equalize Panes", Panes, s("Ctrl+="), Menu(MenuAction::Pane(PaneCmd::Equalize))),
+        entry("Next Pane", Panes, s("]"), Menu(MenuAction::Pane(PaneCmd::FocusNext))),
+        entry("Previous Pane", Panes, s("["), Menu(MenuAction::Pane(PaneCmd::FocusPrev))),
+    ];
     for (label, d, arrow) in [("Left", Direction::Left, "Left"), ("Right", Direction::Right, "Right"), ("Up", Direction::Up, "Up"), ("Down", Direction::Down, "Down")] {
         v.push(entry(&format!("Focus Pane {label}"), Panes, s(&format!("Alt+{arrow}")), Menu(MenuAction::Pane(PaneCmd::Focus(d)))));
     }

@@ -225,7 +225,7 @@ impl HistorySearch {
                     (i, key)
                 })
                 .collect();
-            scored.sort_by(|a, b| b.1.cmp(&a.1));
+            scored.sort_by_key(|a| std::cmp::Reverse(a.1));
             self.filtered = scored.into_iter().map(|(i, _)| i).collect();
         } else {
             let mut scored: Vec<(usize, i64, (u64, u64))> = self

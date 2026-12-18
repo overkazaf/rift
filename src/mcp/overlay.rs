@@ -58,6 +58,7 @@ impl Overlay {
         self.scroll
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &self,
         buffer: &mut [u32],

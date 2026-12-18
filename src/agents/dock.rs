@@ -309,6 +309,7 @@ pub(crate) fn kind_chip(cx: &mut Ctx, x: usize, y: usize, size: usize, kind: Age
 }
 
 /// Small tinted button with an optional key hint. Returns its width.
+#[allow(clippy::too_many_arguments)]
 fn btn(cx: &mut Ctx, fr: &mut Frame, x: usize, y: usize, h: usize, key: &str, label: &str, tone: Tone, enabled: bool, hit: Hit) -> usize {
     let tk = cx.tk;
     let kw = if key.is_empty() { 0 } else { cx.tw(key) + tk.sp.xs + tk.scale };
@@ -553,6 +554,7 @@ fn draw_place(cx: &mut Ctx, d: &CardData, left: usize, right: usize, y: usize) {
     cx.text_fit(left, y, right.saturating_sub(left + tab_w + tk.sp.sm), &place, tk.text_muted);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_status(cx: &mut Ctx, fr: &mut Frame, d: &CardData, detail: Detail, left: usize, right: usize, y: usize, h: usize) {
     let tk = cx.tk;
     let s = d.s;
@@ -706,7 +708,7 @@ fn draw_composer(cx: &mut Ctx, fr: &mut Frame, d: &CardData, left: usize, right:
     // Caret rectangle for the OS candidate window (mirrors `text_input`'s scrolling).
     let pad = tk.sp.md;
     let cols = cx.cols(r.w.saturating_sub(2 * pad + 2 * tk.scale)).max(1);
-    let start = if caret + 1 > cols { caret + 1 - cols } else { 0 };
+    let start = (caret + 1).saturating_sub(cols);
     let cx_px = r.x + pad + (caret - start.min(caret)) * tk.cw;
     fr.ime = Some(Rect::new(cx_px, r.y + r.h.saturating_sub(tk.ch) / 2, tk.cw, tk.ch));
     let bh = h.min(ui::action_h(tk) + tk.sp.xs);
@@ -809,6 +811,7 @@ pub fn totals_segments(reg: &AgentRegistry, info: &super::control::InfoMap) -> V
 
 /// Draw the dock into `buf`. `dock` is its rectangle. Records the clickable
 /// areas in `ui.hits` and the composer caret in `ui.ime_rect`.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_dock(
     buf: &mut [u32],
     w: usize,
@@ -986,6 +989,7 @@ pub fn draw_dock(
     ui_state.ime_rect = fr.ime;
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_menu(cx: &mut Ctx, fr: &mut Frame, dock: Rect, list: Rect, anchor: Option<Rect>, uid: usize, sel: usize, live: bool) {
     let tk = cx.tk;
     // Clicking anywhere else closes it.
@@ -1119,9 +1123,11 @@ mod tests {
         let r = registry_with(&[(1, 0, "work")]);
         let s = &r.sessions()[0];
         assert!(metric_items(s, None).is_empty());
-        let mut info = PaneInfo::default();
-        info.metrics = Metrics { model: Some("Opus 5.5".into()), tokens: Some(57_929), cost: Some(1.234), context_used: Some(88), reset_in: Some("4h 37m".into()) };
-        info.files = (Some(3), 11);
+        let mut info = PaneInfo {
+            metrics: Metrics { model: Some("Opus 5.5".into()), tokens: Some(57_929), cost: Some(1.234), context_used: Some(88), reset_in: Some("4h 37m".into()) },
+            files: (Some(3), 11),
+            ..PaneInfo::default()
+        };
         let items = metric_items(s, Some(&info));
         let texts: Vec<&str> = items.iter().map(|(t, _)| t.as_str()).collect();
         assert_eq!(texts, vec!["Opus 5.5", "57.9k tok", "$1.23", "ctx 88%", "reset 4h 37m", "3 files (11)"]);

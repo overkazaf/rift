@@ -176,7 +176,7 @@ fn rule_aider(line: &str, m: &mut Metrics) {
         let w = words(&line[at + 7..]);
         let (mut sent, mut recv) = (None, None);
         for i in 1..w.len() {
-            let t = w[i].trim_end_matches(|c: char| c == ',' || c == '.').to_ascii_lowercase();
+            let t = w[i].trim_end_matches([',', '.']).to_ascii_lowercase();
             if t == "sent" {
                 sent = parse_count(w[i - 1]);
             } else if t == "received" {
@@ -274,7 +274,7 @@ fn rule_reset(line: &str, m: &mut Metrics) {
         if parts.is_empty() { None } else { Some(parts.into_iter().rev().collect::<Vec<_>>().join(" ")) }
     };
     if let Some(at) = low.find("until reset") {
-        m.reset_in = dur(line[..at].trim_end_matches(|c: char| c == ' ' || c == '\u{b7}'));
+        m.reset_in = dur(line[..at].trim_end_matches([' ', '\u{b7}']));
     } else if let Some(at) = low.find("resets in ") {
         let rest = &line[at + 10..];
         let parts: Vec<&str> = rest.split_whitespace().take_while(|w| is_duration_part(w)).collect();
@@ -286,7 +286,7 @@ fn rule_reset(line: &str, m: &mut Metrics) {
 
 fn is_duration_part(w: &str) -> bool {
     let w = w.trim_matches(|c: char| c == ',' || c == '.');
-    w.len() >= 2 && w.ends_with(|c: char| matches!(c, 'h' | 'm' | 'd' | 's')) && w[..w.len() - 1].chars().all(|c| c.is_ascii_digit())
+    w.len() >= 2 && w.ends_with(['h', 'm', 'd', 's']) && w[..w.len() - 1].chars().all(|c| c.is_ascii_digit())
 }
 
 /// Opus 5.5, Sonnet 4.5, claude-opus-4-1, gpt-5-codex, gemini-2.5-pro, o3.

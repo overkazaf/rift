@@ -1256,9 +1256,7 @@ mod tests {
 
     #[test]
     fn prune_drops_stale_marks_and_modes() {
-        let mut c = Control::default();
-        c.marked = vec![1, 2, 3];
-        c.mode = Mode::ConfirmClose(2);
+        let mut c = Control { marked: vec![1, 2, 3], mode: Mode::ConfirmClose(2), ..Control::default() };
         c.prune(&[1, 3]);
         assert_eq!(c.marked, vec![1, 3]);
         assert!(c.is_browsing());

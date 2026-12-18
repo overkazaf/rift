@@ -229,7 +229,7 @@ impl BlockManager {
         }
         // No (or a stale, later) A mark, e.g. a prompt drawn before hooks loaded.
         let first = self.osc.cmd_start.map_or(line, |p| p.0);
-        if self.osc.prompt_line.map_or(true, |p| p > first) {
+        if self.osc.prompt_line.is_none_or(|p| p > first) {
             self.osc.prompt_line = Some(first);
         }
     }
@@ -466,7 +466,7 @@ impl CommandBlock {
     }
 
     pub fn is_success(&self) -> bool {
-        self.exit_code.map_or(true, |c| c == 0)
+        self.exit_code.is_none_or(|c| c == 0)
     }
 }
 

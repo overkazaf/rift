@@ -435,11 +435,11 @@ impl AgentRegistry {
             let t = self.tracks.get_mut(&uid).expect("track exists for observed pane");
             let nb = obs.bytes.saturating_sub(t.seen_bytes);
             t.seen_bytes = obs.bytes;
-            let ni = obs.last_input.filter(|i| t.seen_input.map_or(true, |s| *i > s));
+            let ni = obs.last_input.filter(|i| t.seen_input.is_none_or(|s| *i > s));
             if ni.is_some() {
                 t.seen_input = obs.last_input;
             }
-            let ns = obs.last_submit.filter(|i| t.seen_submit.map_or(true, |s| *i > s));
+            let ns = obs.last_submit.filter(|i| t.seen_submit.is_none_or(|s| *i > s));
             if ns.is_some() {
                 t.seen_submit = obs.last_submit;
             }
@@ -474,7 +474,7 @@ impl AgentRegistry {
         let Some(s) = self.session(uid).filter(|s| s.state.is_live()) else { return false };
         let _ = s;
         let Some(t) = self.tracks.get(&uid) else { return false };
-        let due = t.last_scan.map_or(true, |l| now.saturating_duration_since(l) >= SCAN_INTERVAL);
+        let due = t.last_scan.is_none_or(|l| now.saturating_duration_since(l) >= SCAN_INTERVAL);
         due && t.scanned_bytes != bytes
     }
 

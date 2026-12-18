@@ -383,7 +383,7 @@ impl RegexPlayground {
 /// Alternate success/accent per match index — also means two touching
 /// matches (no gap between them) always render in visibly different colors.
 fn match_color(tk: &crate::ui::kit::Tokens, idx: usize) -> Rgb {
-    if idx % 2 == 0 { tk.success } else { tk.accent }
+    if idx.is_multiple_of(2) { tk.success } else { tk.accent }
 }
 
 // ── Mini regex engine ──

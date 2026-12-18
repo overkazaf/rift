@@ -95,7 +95,7 @@ impl Heatmap {
         let mut cx = Ctx::new(buffer, width, height, font, &tk);
         cx.backdrop(tk.backdrop);
 
-        let weeks = (self.data.len() + 6) / 7;
+        let weeks = self.data.len().div_ceil(7);
         let gap = 2 * tk.scale;
         let cell = 12 * tk.scale;
         let grid_w = weeks.max(8) * (cell + gap);

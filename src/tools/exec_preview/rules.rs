@@ -251,7 +251,7 @@ fn word_downloads(w: &Word) -> bool {
 fn script_downloads(s: &Script) -> bool {
     s.pipelines.iter().any(|p| {
         p.cmds.iter().any(|c| {
-            resolve(c).cmd.map_or(false, |c| is_downloader(&c.name)) || c.words.iter().any(word_downloads)
+            resolve(c).cmd.is_some_and(|c| is_downloader(&c.name)) || c.words.iter().any(word_downloads)
         })
     })
 }
@@ -483,7 +483,7 @@ fn fmt_count(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -1014,7 +1014,7 @@ impl Eng<'_> {
                     None
                 }
             }
-            "stash" if f.pos.first().map_or(false, |w| w.text == "clear") => {
+            "stash" if f.pos.first().is_some_and(|w| w.text == "clear") => {
                 Some(one(Severity::Warning, "Deletes ALL stashes", "Stashed work becomes unreachable (recoverable only via fsck)"))
             }
             _ => None,
@@ -1089,10 +1089,10 @@ impl Eng<'_> {
             let reads_script = (SHELLS.contains(&cj.name.as_str()) || INTERPRETERS.contains(&cj.name.as_str())) && !cj.shell_c && {
                 let f = split_args(&cj.args);
                 // `sh script.sh` runs a file; `sh`, `sh -`, `sh -s -- args`, `python -` read stdin.
-                f.pos.is_empty() || f.has_short("s") || f.pos.first().map_or(false, |w| w.text == "-")
+                f.pos.is_empty() || f.has_short("s") || f.pos.first().is_some_and(|w| w.text == "-")
             };
             if reads_script
-                && stages[..j].iter().any(|(c, _)| c.as_ref().map_or(false, |c| is_downloader(&c.name)))
+                && stages[..j].iter().any(|(c, _)| c.as_ref().is_some_and(|c| is_downloader(&c.name)))
             {
                 let mut f = download_exec();
                 if cj.sudo {
@@ -1242,8 +1242,8 @@ fn rule_docker(cmd: &Cmd) -> Option<Finding> {
 
 fn rule_kill(cmd: &Cmd) -> Option<Finding> {
     let toks: Vec<&str> = cmd.args.iter().map(|w| w.text.as_str()).collect();
-    let sig9 = toks.first().map_or(false, |t| *t == "-9" || t.eq_ignore_ascii_case("-sigkill") || t.eq_ignore_ascii_case("-kill"))
-        || (toks.first() == Some(&"-s") && toks.get(1).map_or(false, |s| s.eq_ignore_ascii_case("kill") || *s == "9"));
+    let sig9 = toks.first().is_some_and(|t| *t == "-9" || t.eq_ignore_ascii_case("-sigkill") || t.eq_ignore_ascii_case("-kill"))
+        || (toks.first() == Some(&"-s") && toks.get(1).is_some_and(|s| s.eq_ignore_ascii_case("kill") || *s == "9"));
     if !sig9 {
         return None;
     }

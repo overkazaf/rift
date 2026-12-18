@@ -82,7 +82,7 @@ fn peer_uid(s: &UnixStream) -> io::Result<u32> {
     // SAFETY: the fd is a valid socket for the duration of the call and
     // `uid`/`gid` are valid out-pointers.
     let rc = unsafe { libc::getpeereid(s.as_raw_fd(), &mut uid, &mut gid) };
-    if rc == 0 { Ok(uid as u32) } else { Err(io::Error::last_os_error()) }
+    if rc == 0 { Ok(uid) } else { Err(io::Error::last_os_error()) }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -491,7 +491,7 @@ mod tests {
 
         // A regular file in the way is never deleted.
         std::fs::write(&path, b"precious").unwrap();
-        let err = bind_private(&path).err().expect("must refuse");
+        let err = bind_private(&path).expect_err("must refuse");
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&path).unwrap(), b"precious");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());

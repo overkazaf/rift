@@ -62,7 +62,7 @@ pub fn compose(agent: &str, place: &str, reason: Reason, detail: Option<&str>) -
     let who = if place.is_empty() { agent.to_string() } else { format!("{agent} in {place}") };
     match reason {
         Reason::NeedsUser => {
-            if detail.map_or(true, is_approval) {
+            if detail.is_none_or(is_approval) {
                 format!("{who} needs your approval")
             } else {
                 format!("{who} needs your input")

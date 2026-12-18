@@ -123,8 +123,8 @@ impl Composer {
             while i > 0 && Self::is_word(self.chars[i - 1]) {
                 i -= 1;
             }
-        } else if i > 0 {
-            i -= 1;
+        } else {
+            i = i.saturating_sub(1);
         }
         i
     }

@@ -674,6 +674,7 @@ fn dot(cx: &mut Ctx, x: usize, y: usize, d: usize, c: Rgb, alpha: u8) {
 
 /// Badges on the tab bar: an accent dot + count, amber and pulsing when any
 /// agent in the tab needs you. Drawn into the left padding of each tab.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_tab_badges(buf: &mut [u32], w: usize, h: usize, font: &mut FontManager, theme: &Theme, tab_bar_h: usize, reg: &AgentRegistry, win: u64, tab_count: usize, t: f32) {
     let badges = tab_badges_in(reg, win, tab_count);
     if badges.iter().all(|b| b.count == 0) {
@@ -906,7 +907,7 @@ pub(crate) mod tests {
         let tight = fit_cards(&flags, Some(0), Detail::Full, total(&full) - 1, 8, &tk);
         assert_eq!(tight[0].flags.turns, 0);
         assert!(tight.iter().all(|f| f.detail == Detail::Full));
-        assert!(total(&tight) <= total(&full) - 1);
+        assert!(total(&tight) < total(&full));
 
         // Tighter: the other cards turn compact, the selected one keeps its prompt.
         let tighter = fit_cards(&flags, Some(0), Detail::Full, total(&tight) - 1, 8, &tk);

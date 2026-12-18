@@ -1085,6 +1085,7 @@ impl Tab {
     /// Grow/shrink the active pane by moving the nearest ancestor divider of
     /// the matching orientation one step toward `dir`. Only unzooms when a
     /// matching ancestor divider actually exists.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn resize_dir(&mut self, area: PaneRect, dir: Direction, min: MinSize) -> bool {
         let inset = self.last_layout.map_or(0, |l| l.3);
         self.resize_dir_with_inset(area, dir, min, inset)
@@ -1110,6 +1111,7 @@ impl Tab {
 
     /// Equalize one divider (pre-order index) weighted by subtree `row_weight`,
     /// clamped to minimum pane sizes when layout context is known.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn equalize_border(&mut self, border_idx: usize) -> bool {
         let layout = self.last_layout.map(|(area, cw, ch, inset)| {
             (area, area, MinSize::from_cells(cw, ch), inset)
@@ -1139,6 +1141,7 @@ impl Tab {
     }
 
     /// Move divider `border_idx` so it sits under the mouse.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn drag_border(&mut self, area: PaneRect, border_idx: usize, x: usize, y: usize, min: MinSize) -> bool {
         let inset = self.last_layout.map_or(0, |l| l.3);
         self.drag_border_with_inset(area, border_idx, x, y, min, inset)

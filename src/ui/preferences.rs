@@ -373,26 +373,22 @@ impl Preferences {
     }
 
     /// Last rendered panel rectangle (for accurate backdrop hit-testing).
-    #[allow(dead_code)]
     pub fn panel_rect(&self) -> Rect {
         self.layout.borrow().panel
     }
 
     /// Whether any setting has been modified since the last save / sync.
-    #[allow(dead_code)]
     pub fn is_dirty(&self) -> bool {
         self.dirty
     }
 
     /// Mark settings clean after saving externally.
-    #[allow(dead_code)]
     pub fn mark_saved(&mut self) {
         self.dirty = false;
     }
 
     /// Update hover state from mouse coordinates. Returns `(changed, over_interactive)`
     /// so callers can redraw on change and show a `Pointer` cursor over controls.
-    #[allow(dead_code)]
     pub fn handle_mouse_move(&mut self, x: usize, y: usize) -> (bool, bool) {
         if !self.visible {
             return (false, false);
@@ -424,7 +420,6 @@ impl Preferences {
     }
 
     /// Mouse wheel scrolling inside the active section list.
-    #[allow(dead_code)]
     pub fn handle_wheel(&mut self, delta_lines: i32) {
         if !self.visible || delta_lines == 0 {
             return;
@@ -445,7 +440,6 @@ impl Preferences {
     /// - section tabs switch section,
     /// - clicking a row selects it (clicking an already-selected editable row
     ///   cycles/increments it, or left/right half of its value adjusts -1/+1).
-    #[allow(dead_code)]
     pub fn handle_click(&mut self, x: usize, y: usize) -> Option<PrefsChange> {
         if !self.visible {
             return None;
@@ -761,8 +755,7 @@ mod tests {
 
     #[test]
     fn sync_from_config_reflects_live_version_keymap_and_term_controls() {
-        let mut cfg = Config::default();
-        cfg.scrollback_lines = 25_000;
+        let cfg = Config { scrollback_lines: 25_000, ..Config::default() };
         let km = Keymap::build(&[("new_tab".into(), vec!["ctrl+shift+8".into()])]);
         let mut p = Preferences::new(&cfg);
         p.sync_from_config(&cfg, &km, "wgpu (GPU)");

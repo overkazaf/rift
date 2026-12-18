@@ -259,6 +259,16 @@ pub fn start(cfg: &McpConfig) -> UiState {
 pub fn poll(app: &mut App) {
     app.mcp.sync_config(&app.config.mcp);
     app.mcp.prune_pending();
+    let mut pruned_modal = false;
+    for ws in app.all_window_states_mut() {
+        if ws.confirm.retain(|r| !matches!(&r.action, ConfirmAction::McpRun(run) if run.is_stale())) {
+            ws.needs_render = true;
+            pruned_modal = true;
+        }
+    }
+    if pruned_modal {
+        app.request_redraw_all();
+    }
 
     let mut assessed = Vec::new();
     if let Some(rx) = &app.mcp.assess_rx {
@@ -338,8 +348,6 @@ pub struct PendingRun {
 impl PendingRun {
     /// True when the waiting MCP client already timed out or disconnected
     /// (or a decision was already made), so a queued confirm modal can be pruned.
-    /// Phase-3 hook for `ConfirmModal::retain`.
-    #[allow(dead_code)]
     pub fn is_stale(&self) -> bool {
         !self.cell.is_pending()
     }
@@ -748,8 +756,7 @@ mod tests {
         let shared = Arc::new(Shared::new(AllowRun::Ask));
         ui.shared = Some(shared.clone());
 
-        let mut cfg = McpConfig::default();
-        cfg.allow_run = AllowRun::Never;
+        let mut cfg = McpConfig { allow_run: AllowRun::Never, ..McpConfig::default() };
         ui.sync_config(&cfg);
         assert_eq!(shared.allow_run(), AllowRun::Never);
         cfg.allow_run = AllowRun::Ask;
@@ -773,5 +780,34 @@ mod tests {
         assert!(!run.is_stale());
         assert!(run.cell.abandon());
         assert!(run.is_stale());
+
+        // Stale McpRun modals are pruned by ConfirmModal::retain while live ones remain.
+        let mut confirm = crate::ui::confirm::ConfirmModal::new();
+        let (stale_run, _rx1, _c1) = pending("echo stale", 0);
+        stale_run.cell.abandon();
+        let (live_run, _rx2, _c2) = pending("echo live", 0);
+        confirm.push(ConfirmRequest {
+            title: "stale".into(),
+            badge: None,
+            lines: vec![],
+            buttons: vec!["Run".into(), "Deny".into()],
+            default_sel: 1,
+            esc_choice: Some(1),
+            tone: Tone::Warning,
+            action: ConfirmAction::McpRun(Box::new(stale_run)),
+        });
+        confirm.push(ConfirmRequest {
+            title: "live".into(),
+            badge: None,
+            lines: vec![],
+            buttons: vec!["Run".into(), "Deny".into()],
+            default_sel: 1,
+            esc_choice: Some(1),
+            tone: Tone::Warning,
+            action: ConfirmAction::McpRun(Box::new(live_run)),
+        });
+        assert!(confirm.retain(|r| !matches!(&r.action, ConfirmAction::McpRun(run) if run.is_stale())));
+        assert!(confirm.visible());
+        assert!(!confirm.retain(|r| !matches!(&r.action, ConfirmAction::McpRun(run) if run.is_stale())));
     }
 }

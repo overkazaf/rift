@@ -762,12 +762,13 @@ pub fn send_to_terminal(app: &mut App, cmd: &str, run: bool) {
             None => {
                 app.win.wm.active_pane_mut().write(b"\r");
                 if app.audit.enabled {
-                    app.audit.log_command(cmd, 0);
+                    let pane_id = app.win.wm.active_pane().id;
+                    app.audit.log_pane_command(pane_id, cmd);
                 }
             }
         }
     }
-    if app.win.wm.process_all_output() {
+    if app.process_all_output() {
         app.win.wm.flush_all_responses();
     }
     // Hand the keyboard back so the user sees / edits the result.
@@ -1012,11 +1013,10 @@ pub fn handle_key(app: &mut App, event: &KeyEvent) -> bool {
             Some('k') => app.win.chat.composer.delete_to_line_end(),
             Some('u') => app.win.chat.composer.delete_to_line_start(),
             Some('w') => app.win.chat.composer.delete_word_back(),
-            Some('c') => {
-                if app.win.chat.is_streaming() {
+            Some('c')
+                if app.win.chat.is_streaming() => {
                     cancel(app);
                 }
-            }
             _ => {}
         }
         app.request_redraw();

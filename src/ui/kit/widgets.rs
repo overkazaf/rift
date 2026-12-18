@@ -203,6 +203,7 @@ impl<'a> Ctx<'a> {
     }
 
     /// `key  value` pair; key column is `key_cols` characters wide.
+    #[allow(clippy::too_many_arguments)]
     pub fn kv(&mut self, x: usize, y: usize, w: usize, key_cols: usize, key: &str, value: &str, tone: Option<Tone>) {
         let tk = self.tk;
         let kw = key_cols * tk.cw;
@@ -327,6 +328,7 @@ impl<'a> Ctx<'a> {
     /// optional inline IME composition `preedit: Option<(&str, Option<(usize, usize)>)>`
     /// (preedit text + optional UTF-8 byte range of the active clause/cursor).
     /// Returns the caret pixel rectangle for `ime::set_cursor_area`.
+    #[allow(clippy::too_many_arguments)]
     pub fn text_input_with_preedit(
         &mut self,
         r: Rect,
@@ -534,7 +536,7 @@ impl<'a> Ctx<'a> {
             .iter()
             .map(|c| match c.width {
                 Width::Cols(n) => n * tk.cw,
-                Width::Flex(f) => if flex_total == 0 { 0 } else { free * f as usize / flex_total },
+                Width::Flex(f) => (free * f as usize).checked_div(flex_total).unwrap_or(0),
             })
             .collect();
 
@@ -898,6 +900,15 @@ impl TableRow {
     }
 }
 
+/// Stateless scroll offset that keeps `selected` roughly centred in a window
+/// of `visible` rows over `total` items.
+pub fn center_scroll(selected: usize, total: usize, visible: usize) -> usize {
+    if visible == 0 || total <= visible {
+        return 0;
+    }
+    selected.saturating_sub(visible / 2).min(total - visible)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -984,13 +995,4 @@ mod tests {
         let c2 = cx.text_input_with_preedit(r, "a中", 2, None, Some(("文", Some((0, "文".len())))), "", true);
         assert_eq!(c2.x, expected_x + 2 * cw);
     }
-}
-
-/// Stateless scroll offset that keeps `selected` roughly centred in a window
-/// of `visible` rows over `total` items.
-pub fn center_scroll(selected: usize, total: usize, visible: usize) -> usize {
-    if visible == 0 || total <= visible {
-        return 0;
-    }
-    selected.saturating_sub(visible / 2).min(total - visible)
 }

@@ -28,6 +28,7 @@ pub struct Thumb {
 
 /// Thumb for a track of `track_h` px showing `rows` of `rows + sb_len` lines
 /// scrolled back by `offset`. `None` when there is nothing to scroll.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn thumb(track_h: usize, rows: usize, sb_len: usize, offset: usize) -> Option<Thumb> {
     thumb_scaled(track_h, rows, sb_len, offset, 1.0)
 }
@@ -48,8 +49,20 @@ pub fn thumb_scaled(track_h: usize, rows: usize, sb_len: usize, offset: usize, s
 }
 
 /// Inverse of [`thumb`]: scroll offset that puts the thumb top at `top`.
+#[allow(dead_code)]
 pub fn offset_for_thumb_top(track_h: usize, rows: usize, sb_len: usize, top: usize) -> usize {
-    let Some(t) = thumb(track_h, rows, sb_len, 0) else { return 0 };
+    offset_for_thumb_top_scaled(track_h, rows, sb_len, top, 1.0)
+}
+
+/// HiDPI-scaled inverse of [`thumb_scaled`].
+pub fn offset_for_thumb_top_scaled(
+    track_h: usize,
+    rows: usize,
+    sb_len: usize,
+    top: usize,
+    scale: f32,
+) -> usize {
+    let Some(t) = thumb_scaled(track_h, rows, sb_len, 0, scale) else { return 0 };
     let range = track_h - t.h;
     if range == 0 {
         return 0;
@@ -71,8 +84,21 @@ pub enum TrackHit {
     PageDown,
 }
 
+#[allow(dead_code)]
 pub fn hit_track(track_h: usize, rows: usize, sb_len: usize, offset: usize, y: usize) -> Option<TrackHit> {
-    let t = thumb(track_h, rows, sb_len, offset)?;
+    hit_track_scaled(track_h, rows, sb_len, offset, y, 1.0)
+}
+
+/// HiDPI-scaled variant of [`hit_track`] matching [`thumb_scaled`].
+pub fn hit_track_scaled(
+    track_h: usize,
+    rows: usize,
+    sb_len: usize,
+    offset: usize,
+    y: usize,
+    scale: f32,
+) -> Option<TrackHit> {
+    let t = thumb_scaled(track_h, rows, sb_len, offset, scale)?;
     if y < t.y {
         Some(TrackHit::PageUp)
     } else if y >= t.y + t.h {
@@ -88,13 +114,13 @@ pub fn hit_rect_width(cell_w: usize) -> usize {
 }
 
 /// Pixel rect of the hit zone (wider than the drawn bar) for a pane.
+#[allow(dead_code)]
 pub fn hit_rect(pane: PaneRect, cell_w: usize) -> PaneRect {
     let w = hit_rect_width(cell_w).min(pane.width);
     PaneRect { x: pane.x + pane.width - w, y: pane.y, width: w, height: pane.height }
 }
 
 /// HiDPI-scaled variant of [`hit_rect`].
-#[allow(dead_code)]
 pub fn hit_rect_scaled(pane: PaneRect, cell_w: usize, scale: f32) -> PaneRect {
     let s = scale.clamp(1.0, 4.0);
     let w = (cell_w + (4.0 * s).round() as usize)
@@ -193,7 +219,7 @@ impl ScrollbarState {
 
     /// Bar opacity (0..=255) for `pane` at `now`.
     pub fn alpha(&self, pane: usize, now: Instant) -> u8 {
-        if self.drag.map_or(false, |d| d.pane == pane) || self.hover == Some(pane) {
+        if self.drag.is_some_and(|d| d.pane == pane) || self.hover == Some(pane) {
             return 255;
         }
         match self.activity {
@@ -204,7 +230,7 @@ impl ScrollbarState {
 
     /// Whether the bar should be drawn emphasized (wider) for `pane`.
     pub fn emphasized(&self, pane: usize) -> bool {
-        self.drag.map_or(false, |d| d.pane == pane) || self.hover == Some(pane)
+        self.drag.is_some_and(|d| d.pane == pane) || self.hover == Some(pane)
     }
 
     /// Advance timers; says whether to redraw now and when to wake next.
@@ -489,5 +515,24 @@ mod tests {
         s.reset();
         assert!(s.drag.is_none());
         assert!(s.hover.is_none());
+    }
+
+    #[test]
+    fn scaled_hit_track_and_offset_match_hidpi_thumb() {
+        let scale = 2.0;
+        let track_h = 400;
+        let rows = 24;
+        let sb = 500;
+        let th = thumb_scaled(track_h, rows, sb, 0, scale).unwrap();
+        // On 2x Retina, MIN_THUMB scales from 24px -> 48px.
+        assert!(th.h >= MIN_THUMB * 2);
+        assert_eq!(hit_track_scaled(track_h, rows, sb, 0, th.y + 4, scale), Some(TrackHit::Thumb { grab: 4 }));
+        assert_eq!(hit_track_scaled(track_h, rows, sb, 0, th.y.saturating_sub(1), scale), Some(TrackHit::PageUp));
+        assert_eq!(offset_for_thumb_top_scaled(track_h, rows, sb, th.y, scale), 0);
+        assert_eq!(offset_for_thumb_top_scaled(track_h, rows, sb, 0, scale), sb);
+        let pane = PaneRect { x: 0, y: 0, width: 400, height: track_h };
+        let r1 = hit_rect_scaled(pane, 10, 1.0);
+        let r2 = hit_rect_scaled(pane, 20, 2.0);
+        assert!(r2.width > r1.width);
     }
 }

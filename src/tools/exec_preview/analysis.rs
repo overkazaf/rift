@@ -88,7 +88,7 @@ pub fn scan_path(path: &Path, budget: &Budget) -> Scan {
                         }
                     }
                     // Symlinks are counted but never followed.
-                    if entry.file_type().map_or(false, |t| t.is_dir()) {
+                    if entry.file_type().is_ok_and(|t| t.is_dir()) {
                         stack.push(entry.path());
                     }
                 }

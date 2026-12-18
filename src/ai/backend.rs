@@ -226,10 +226,7 @@ mod tests {
     use super::*;
 
     fn cfg(provider: &str) -> LlmConfig {
-        let mut c = LlmConfig::default();
-        c.provider = provider.into();
-        c.model = "m".into();
-        c
+        LlmConfig { provider: provider.into(), model: "m".into(), ..LlmConfig::default() }
     }
 
     #[test]

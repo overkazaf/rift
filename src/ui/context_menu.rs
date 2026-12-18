@@ -193,7 +193,6 @@ impl<C: Clone> PopupMenu<C> {
     }
 
     /// Scroll the menu vertically on short windows (`delta_lines > 0` scrolls up).
-    #[allow(dead_code)]
     pub fn handle_wheel(&mut self, delta_lines: i32) {
         if !self.visible || delta_lines == 0 || self.items.is_empty() {
             return;
@@ -206,7 +205,6 @@ impl<C: Clone> PopupMenu<C> {
     }
 
     /// Tab / Shift+Tab navigation across selectable items.
-    #[allow(dead_code)]
     pub fn step_tab(&mut self, shift: bool) {
         self.move_sel(if shift { -1 } else { 1 });
     }
@@ -331,7 +329,7 @@ impl<C: Clone> PopupMenu<C> {
 
     /// Hover: highlight an enabled item (or clear).
     pub fn hover(&mut self, item: Option<usize>) -> bool {
-        let new = item.filter(|&i| self.items.get(i).map_or(false, MenuRow::selectable));
+        let new = item.filter(|&i| self.items.get(i).is_some_and(MenuRow::selectable));
         let changed = new != self.sel;
         self.sel = new;
         changed

@@ -204,12 +204,12 @@ impl Profiler {
         self.frames += 1;
         if self.frames < PROFILE_REPORT_FRAMES { return; }
         let mut line = format!("[rift-profile] {} frames:", self.frames);
-        for i in 0..PHASE_NAMES.len() {
+        for (i, name) in PHASE_NAMES.iter().enumerate() {
             if self.cnt[i] == 0 && i >= 4 { continue; }
             let n = self.cnt[i].max(1) as f64;
             line.push_str(&format!(
                 " | {} avg {:.2} max {:.2} ms (n={})",
-                PHASE_NAMES[i],
+                name,
                 self.sum[i].as_secs_f64() * 1000.0 / n,
                 self.max[i].as_secs_f64() * 1000.0,
                 self.cnt[i],
@@ -227,11 +227,12 @@ fn copy_frame(dst: &mut [u32], src: &[u32]) {
     dst.copy_from_slice(src);
 }
 
-/// Borrowed view of visible terminal rows without allocating a `Vec` in the
-/// common live-screen (non-scrolled, non-folded) case.
+/// Borrowed (or secret-masked) view of visible terminal rows without allocating
+/// in the common live-screen (non-scrolled, non-folded, unmasked) case.
 pub(super) enum VisibleRows<'a> {
     Slice(&'a [Vec<Cell>]),
     Vec(Vec<&'a Vec<Cell>>),
+    Masked(Vec<std::borrow::Cow<'a, [Cell]>>),
 }
 
 impl<'a> VisibleRows<'a> {
@@ -240,24 +241,133 @@ impl<'a> VisibleRows<'a> {
         match self {
             Self::Slice(s) => s.len(),
             Self::Vec(v) => v.len(),
+            Self::Masked(v) => v.len(),
         }
     }
 
     #[inline]
-    pub fn row(&self, i: usize) -> &'a [Cell] {
+    pub fn row(&self, i: usize) -> &[Cell] {
         match self {
             Self::Slice(s) => &s[i],
             Self::Vec(v) => v[i],
+            Self::Masked(v) => v[i].as_ref(),
         }
     }
 
     #[inline]
-    pub fn get(&self, i: usize) -> Option<&'a [Cell]> {
+    pub fn get(&self, i: usize) -> Option<&[Cell]> {
         match self {
             Self::Slice(s) => s.get(i).map(Vec::as_slice),
             Self::Vec(v) => v.get(i).map(|r| r.as_slice()),
+            Self::Masked(v) => v.get(i).map(AsRef::as_ref),
         }
     }
+}
+
+/// Apply live secret masking across visible rows, joining soft-wrapped rows so
+/// multi-line secrets (long API keys, JWTs, credentials) are redacted cleanly.
+/// Rows without detected secrets stay borrowed with zero cell allocations.
+fn mask_visible_rows<'a>(visible: VisibleRows<'a>) -> VisibleRows<'a> {
+    use std::borrow::Cow;
+    let n = visible.len();
+    let mut rows: Vec<&'a [Cell]> = Vec::with_capacity(n);
+    match visible {
+        VisibleRows::Slice(s) => rows.extend(s.iter().map(Vec::as_slice)),
+        VisibleRows::Vec(v) => rows.extend(v.into_iter().map(Vec::as_slice)),
+        VisibleRows::Masked(v) => return VisibleRows::Masked(v),
+    }
+    let mut out: Vec<Cow<'a, [Cell]>> = Vec::with_capacity(n);
+    let mut r = 0;
+    while r < n {
+        let start = r;
+        while r + 1 < n && rows[r].last().is_some_and(Cell::wrap) {
+            r += 1;
+        }
+        let end = r;
+        r += 1;
+
+        if start == end {
+            let cells = rows[start];
+            let text = crate::terminal::grid::cells_text(cells);
+            if text.trim().is_empty() {
+                out.push(Cow::Borrowed(cells));
+                continue;
+            }
+            let (redacted, count) = crate::tools::secret_mask::redact(&text);
+            if count == 0 {
+                out.push(Cow::Borrowed(cells));
+            } else {
+                out.push(Cow::Owned(fill_masked_row(cells, &redacted)));
+            }
+        } else {
+            let mut joined = String::new();
+            for row_cells in &rows[start..end] {
+                for cell in *row_cells {
+                    if cell.c != '\0' {
+                        joined.push(cell.c);
+                    }
+                }
+            }
+            joined.push_str(&crate::terminal::grid::cells_text(rows[end]));
+            if joined.trim().is_empty() {
+                for row_cells in &rows[start..=end] {
+                    out.push(Cow::Borrowed(*row_cells));
+                }
+                continue;
+            }
+            let (redacted, count) = crate::tools::secret_mask::redact(&joined);
+            if count == 0 {
+                for row_cells in &rows[start..=end] {
+                    out.push(Cow::Borrowed(*row_cells));
+                }
+            } else {
+                let mut chars = redacted.chars().peekable();
+                for row_cells in &rows[start..=end] {
+                    out.push(Cow::Owned(fill_masked_row_iter(row_cells, &mut chars)));
+                }
+            }
+        }
+    }
+    VisibleRows::Masked(out)
+}
+
+fn fill_masked_row(cells: &[Cell], text: &str) -> Vec<Cell> {
+    let mut chars = text.chars().peekable();
+    fill_masked_row_iter(cells, &mut chars)
+}
+
+fn fill_masked_row_iter(cells: &[Cell], chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Vec<Cell> {
+    use unicode_width::UnicodeWidthChar;
+    let cols = cells.len();
+    let mut out = Vec::with_capacity(cols);
+    let mut col = 0usize;
+    while col < cols {
+        let Some(&ch) = chars.peek() else { break };
+        let w = ch.width().unwrap_or(0);
+        if w == 0 {
+            chars.next();
+            continue;
+        }
+        if w == 2 && col + 1 >= cols {
+            // Wide char doesn't fit on the final column: leave spacer for next row.
+            out.push(Cell::blank_with(cells[col].fg, cells[col].bg));
+            col += 1;
+            break;
+        }
+        chars.next();
+        let template = cells[col];
+        out.push(Cell::with_pen(ch, template.fg, template.bg, template.attr_bits(), 0));
+        col += 1;
+        if w == 2 {
+            out.push(Cell::with_pen('\0', template.fg, template.bg, template.attr_bits(), 0));
+            col += 1;
+        }
+    }
+    while col < cols {
+        out.push(Cell::blank_with(cells[col].fg, cells[col].bg));
+        col += 1;
+    }
+    out
 }
 
 /// Detect whether `new_hashes` is a vertical scroll of `old_hashes` by `delta`
@@ -352,6 +462,8 @@ pub struct Renderer {
     scale_factor: Option<f32>,
     /// Extended tab-bar hover including overflow scroll chevrons.
     pub tab_bar_hover: Option<crate::ui::tabbar::TabBarHit>,
+    /// Live secret redaction on rendered terminal rows (toggled by `Cmd+Shift+M`).
+    secret_mask: bool,
     /// DECSCNM state of the pane being rendered (swaps default fg/bg).
     scr_reverse: bool,
     /// Link id hovered in the pane being rendered (0 = none).
@@ -452,6 +564,7 @@ impl Renderer {
             window_focused: true,
             scale_factor: None,
             tab_bar_hover: None,
+            secret_mask: false,
             scr_reverse: false,
             cur_hover_link: 0,
             pal_over: Vec::new(),
@@ -524,7 +637,6 @@ impl Renderer {
 
     /// Enable / disable cursor blinking (when `false`, Bar and Underline cursors
     /// stay continuously visible instead of getting stuck off on an odd phase).
-    #[allow(dead_code)]
     pub fn set_cursor_blink(&mut self, blink: bool) {
         self.cursor_blink = blink;
     }
@@ -536,14 +648,21 @@ impl Renderer {
 
     /// Reset the cursor blink phase to "on" (call on keystrokes so the cursor
     /// never blinks off mid-typing).
-    #[allow(dead_code)]
     pub fn reset_cursor_blink(&mut self) {
         self.blink_phase_offset = self.start_time.elapsed().as_secs_f32();
     }
 
+    /// Current 2Hz blink phase and next toggle instant, synchronized with
+    /// [`reset_cursor_blink`](Self::reset_cursor_blink).
+    pub fn blink_phase_and_next(&self) -> (u32, Instant) {
+        let elapsed = (self.start_time.elapsed().as_secs_f32() - self.blink_phase_offset).max(0.0);
+        let phase = (elapsed * 2.0) as u32;
+        let next = self.start_time + Duration::from_secs_f32(self.blink_phase_offset + (phase + 1) as f32 / 2.0);
+        (phase, next)
+    }
+
     /// Inform the renderer whether the window currently has OS focus (unfocused
     /// windows render a hollow block outline instead of a solid cursor).
-    #[allow(dead_code)]
     pub fn set_window_focused(&mut self, focused: bool) {
         self.window_focused = focused;
     }
@@ -555,7 +674,6 @@ impl Renderer {
 
     /// Set the display DPI scale factor (scales cursor thickness, split border
     /// width, tab corner radius, scrollbar & badge geometry).
-    #[allow(dead_code)]
     pub fn set_scale_factor(&mut self, scale: f32) {
         let clamped = scale.clamp(1.0, 4.0);
         if self.scale_factor.is_none_or(|prev| (prev - clamped).abs() > 0.01) {
@@ -572,12 +690,24 @@ impl Renderer {
     }
 
     /// Set extended tab-bar hover state including overflow scroll chevrons.
-    #[allow(dead_code)]
     pub fn set_tab_bar_hover(&mut self, hover: Option<crate::ui::tabbar::TabBarHit>) {
         if self.tab_bar_hover != hover {
             self.tab_bar_hover = hover;
             self.ui_dirty = true;
         }
+    }
+
+    /// Enable / disable live secret masking on rendered terminal rows.
+    pub fn set_secret_mask(&mut self, on: bool) {
+        if self.secret_mask != on {
+            self.secret_mask = on;
+            self.invalidate();
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn secret_mask(&self) -> bool {
+        self.secret_mask
     }
 
     /// Enable / disable ligature shaping (config `font_ligatures`).
@@ -658,6 +788,7 @@ impl Renderer {
         self.render_tabbed_with_cmd(wm, content_area, buffer, width, height, false, blocks, SplitUiState::default());
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compute_frame_sigs(
         &self,
         wm: &WindowManager,
@@ -807,6 +938,7 @@ impl Renderer {
         false
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render_tabbed_with_cmd(
         &mut self,
         wm: &WindowManager,
@@ -1190,7 +1322,7 @@ impl Renderer {
         self.render_pane_inner(terminal, buffer, buf_width, buf_height, rect, is_active, false)
     }
 
-    #[allow(dead_code)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn render_pane_with_cmd(
         &mut self,
         terminal: &Terminal,
@@ -1249,6 +1381,11 @@ impl Renderer {
             Some(f) => VisibleRows::Vec(f.cell_rows(terminal)),
             None if !terminal.is_scrolled_back() => VisibleRows::Slice(terminal.grid.as_slice()),
             None => VisibleRows::Vec(terminal.visible_rows()),
+        };
+        let visible = if self.secret_mask {
+            mask_visible_rows(visible)
+        } else {
+            visible
         };
         self.view_cursor_row = match &folded {
             Some(f) => crate::blocks_ui::view::row_of_line(&f.rows, terminal.abs_cursor_line())
@@ -1398,9 +1535,9 @@ impl Renderer {
                             }
                         }
                     } else {
-                        for r in 0..(nrows - k) {
+                        for (r, &old) in old_base.iter().enumerate().take(nrows - k) {
                             let dst = r + k;
-                            if new_base[dst] == old_base[r] {
+                            if new_base[dst] == old {
                                 keep_mask[dst] = true;
                                 shifted_clean += 1;
                             }
@@ -1423,8 +1560,8 @@ impl Renderer {
                             let max_y = rect.bottom().min(buf_height);
                             if copy_w > 0 && rect.y + nrows * ch <= max_y {
                                 if delta > 0 {
-                                    for r in 0..(nrows - k) {
-                                        if !keep_mask[r] { continue; }
+                                    for (r, &kept) in keep_mask.iter().enumerate().take(nrows - k) {
+                                        if !kept { continue; }
                                         let src_y = rect.y + (r + k) * ch;
                                         let dst_y = rect.y + r * ch;
                                         for cy in 0..ch {
@@ -1473,8 +1610,8 @@ impl Renderer {
 
         if !gpu_paint {
             if let Some(buf) = buffer {
-                for row in 0..nrows {
-                    if !dirty[row] { continue; }
+                for (row, &is_dirty) in dirty.iter().enumerate().take(nrows) {
+                    if !is_dirty { continue; }
                     let cells = visible.row(row);
                     let mut url_ranges = std::mem::take(&mut self.scratch.url_ranges);
                     url_ranges.clear();
@@ -1531,6 +1668,7 @@ impl Renderer {
 
     /// Repaint a single terminal row: clear its band to the theme bg, then
     /// draw every cell (glyphs through the pre-blended tile cache).
+    #[allow(clippy::too_many_arguments)]
     fn render_row(
         &mut self,
         terminal: &Terminal,
@@ -1727,6 +1865,7 @@ impl Renderer {
     }
 
     /// CPU path: blend shaped (ligature) glyphs over the finished row.
+    #[allow(clippy::too_many_arguments)]
     fn draw_shaped_cpu(
         &mut self,
         buffer: &mut [u32],
@@ -2158,8 +2297,14 @@ impl Renderer {
     ) {
         let cw = self.font.cell_width;
         let ch = self.font.cell_height;
+        let rows_view = if self.secret_mask {
+            mask_visible_rows(VisibleRows::Slice(grid))
+        } else {
+            VisibleRows::Slice(grid)
+        };
 
-        for (row, grid_row) in grid.iter().enumerate() {
+        for row in 0..rows_view.len() {
+            let grid_row = rows_view.row(row);
             let y0 = offset_y + row * ch;
             if y0 + ch > buf_height { continue; }
             for (col, cell) in grid_row.iter().enumerate() {
@@ -2308,6 +2453,7 @@ use crate::ui::{pack, pack_rgb, darken};
 /// placement span) into the pixel rectangle `[x0, x0+cw) x [y0, y0+ch)`.
 /// Scales via nearest-neighbor sampling, so the image is stretched to
 /// exactly fill however many cells its placement spans.
+#[allow(clippy::too_many_arguments)]
 fn blit_image_cell(
     buffer: &mut [u32],
     buf_width: usize,
@@ -2488,8 +2634,8 @@ mod tests {
                 3 => Color::Rgb(200, 120 + ((r >> 8) % 3) as u8 * 40, 90),
                 _ => Color::Indexed(2),
             };
-            cell.bg = if r % 23 == 0 { Color::Indexed(4) } else { Color::Default };
-            cell.set_attrs(&Attrs { bold: r % 7 == 0, reverse: r % 31 == 0, ..Attrs::default() });
+            cell.bg = if r.is_multiple_of(23) { Color::Indexed(4) } else { Color::Default };
+            cell.set_attrs(&Attrs { bold: r.is_multiple_of(7), reverse: r.is_multiple_of(31), ..Attrs::default() });
         }
     }
 
@@ -2512,7 +2658,7 @@ mod tests {
     /// Render `t` the way a fresh renderer would (every row, empty cache).
     fn render_fresh(r: &mut Renderer, t: &Terminal, cmd_held: bool, start: Instant) -> Vec<u32> {
         r.start_time = start;
-        let (rc, w, h) = rect(&r);
+        let (rc, w, h) = rect(r);
         let bg = pack(r.theme.bg.0, r.theme.bg.1, r.theme.bg.2);
         let mut buf = vec![bg; w * h];
         r.cur_pane = NO_CACHE;
@@ -2841,7 +2987,8 @@ mod tests {
         if !std::path::Path::new(&path).exists() { return; }
         let mut r = Renderer::new(&path, 20.0, Theme::catppuccin_mocha());
         let (cw, ch) = (r.cell_width(), r.cell_height());
-        let variants: Vec<(&str, Box<dyn Fn(&mut crate::terminal::Attrs)>)> = vec![
+        type StyleVariant<'a> = (&'a str, Box<dyn Fn(&mut crate::terminal::Attrs)>);
+        let variants: Vec<StyleVariant<'_>> = vec![
             ("plain", Box::new(|_| {})),
             ("bold", Box::new(|a| a.bold = true)),
             ("italic", Box::new(|a| a.italic = true)),
@@ -3399,5 +3546,43 @@ mod tests {
         let cell = t.cell(&unfocused, crow, ccol);
         assert_eq!(cell[0], cur_px, "top-left corner of hollow cursor should be cursor color");
         assert_eq!(cell[(ch / 2) * cw + (cw / 2)], t.bg_px(), "center of hollow cursor should remain background");
+    }
+
+    #[test]
+    fn secret_mask_redacts_single_and_wrapped_rows_and_toggles() {
+        let Some(mut t) = SelRig::new(30, 5, "API_KEY=supersecretvalue123456\r\nhello world") else { return };
+        let plain = t.frame();
+        assert!(!t.r.secret_mask());
+        t.r.set_secret_mask(true);
+        assert!(t.r.secret_mask());
+        let masked = t.frame();
+        assert_ne!(masked, plain, "enabling secret_mask must visibly change rendered secret row");
+
+        // Verify direct row masking redacts both single-row and soft-wrapped multi-row secrets.
+        let term = &t.wm.active_pane().terminal;
+        let mv = mask_visible_rows(VisibleRows::Slice(term.grid.as_slice()));
+        let row0 = crate::terminal::grid::cells_text(mv.row(0));
+        let row1 = crate::terminal::grid::cells_text(mv.row(1));
+        assert!(!row0.contains("supersecretvalue123456"), "secret must be masked: {row0:?}");
+        assert!(row0.contains("REDACTED"), "row should show REDACTED placeholder: {row0:?}");
+        assert_eq!(row1.trim(), "hello world", "non-secret row must remain untouched");
+
+        // Toggling back off restores exact unmasked frame.
+        t.r.set_secret_mask(false);
+        assert_eq!(t.frame(), plain);
+    }
+
+    #[test]
+    fn reset_cursor_blink_resets_phase_without_moving_start_time() {
+        let Some(mut t) = SelRig::new(20, 4, "hi") else { return };
+        let orig_start = std::time::Instant::now() - std::time::Duration::from_millis(750);
+        t.r.start_time = orig_start;
+        let (phase_before, _) = t.r.blink_phase_and_next();
+        assert!(phase_before >= 1);
+        t.r.reset_cursor_blink();
+        assert_eq!(t.r.start_time, orig_start, "reset_cursor_blink must not disturb shader start_time");
+        let (phase_after, next) = t.r.blink_phase_and_next();
+        assert_eq!(phase_after, 0);
+        assert!(next > std::time::Instant::now());
     }
 }

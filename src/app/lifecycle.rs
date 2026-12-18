@@ -93,6 +93,10 @@ pub fn attach_window(app: &mut App, window: Arc<winit::window::Window>, logical_
     }
     let scale_factor = window.scale_factor();
     app.win.scale_factor = scale_factor;
+    app.win.renderer.set_scale_factor(scale_factor as f32);
+    app.win.renderer.set_cursor_blink(app.win.cursor_blink);
+    app.win.renderer.set_window_focused(app.win.window_focused);
+    app.win.renderer.set_secret_mask(app.secret_mask.enabled);
     app.win.renderer.tab_bar_pad = (16.0 * scale_factor).round() as usize;
     log::info!("Display scale_factor: {scale_factor}");
 
@@ -253,6 +257,11 @@ pub fn redraw(app: &mut App) {
 
     app.win.renderer.tab_scroll = app.win.mui.tabs.scroll_offset;
     app.win.renderer.tab_bar_pad = (16.0 * app.win.scale_factor).round() as usize;
+    app.win.renderer.set_scale_factor(app.win.scale_factor as f32);
+    app.win.renderer.set_cursor_blink(app.win.cursor_blink);
+    app.win.renderer.set_window_focused(app.win.window_focused);
+    app.win.renderer.set_tab_bar_hover(app.win.mui.tabs.bar_hover);
+    app.win.renderer.set_secret_mask(app.secret_mask.enabled);
 
     let cmd_held = app.win.modifiers.super_key();
     let split_ui = crate::renderer::SplitUiState {
@@ -855,16 +864,12 @@ fn paint_frame_into_buffer(
         );
     }
     if let Some(ref summary) = app.win.observer_summary {
-        let scrolled: String = summary
-            .lines()
-            .skip(app.win.observer_scroll)
-            .collect::<Vec<_>>()
-            .join("\n");
-        let display = if app.win.observer_scroll == 0 { summary.as_str() } else { scrolled.as_str() };
-        crate::ui::observer_summary::render(
+        let (_, _, _, clamped) = crate::ui::observer_summary::render_scrolled(
             buffer, width as usize, height as usize,
-            &mut app.win.renderer.font, &app.win.renderer.theme, display, app.observer.enabled,
+            &mut app.win.renderer.font, &app.win.renderer.theme,
+            summary, app.observer.enabled, app.win.observer_scroll,
         );
+        app.win.observer_scroll = clamped;
     }
     if crate::ui::kit::gallery::visible() {
         crate::ui::kit::gallery::render(buffer, width as usize, height as usize, &mut app.win.renderer.font, &app.win.renderer.theme);
@@ -1181,6 +1186,7 @@ pub fn handle_resize(app: &mut App, width: u32, height: u32) {
     app.win.wm.pane_inset = app.padding().split_inset();
     if area.width > 0 {
         app.win.wm.resize_to(cw, ch, area);
+        super::mouse::sync_selection(app);
     }
     super::tabs::ensure_active_visible(app);
     app.win.renderer.invalidate_all();
@@ -1304,6 +1310,18 @@ fn poll_async_panels(app: &mut App) -> (bool, bool) {
         if app.win.system_info.poll_async() { changed = true; }
         loading |= app.win.system_info.is_loading();
     }
+    if app.win.file_manager.visible {
+        if app.win.file_manager.poll_async() { changed = true; }
+        loading |= app.win.file_manager.is_loading();
+    }
+    if app.win.history.visible {
+        if app.win.history.poll_async() { changed = true; }
+        loading |= app.win.history.is_loading();
+    }
+    if app.win.heatmap.visible {
+        if app.win.heatmap.poll_async() { changed = true; }
+        loading |= app.win.heatmap.is_loading();
+    }
     if app.win.hud.poll_async() {
         changed = true;
     }
@@ -1395,9 +1413,9 @@ fn window_tick(app: &mut App, event_loop: &ActiveEventLoop, wake_at: &mut Instan
         app.request_redraw();
     }
 
-    // Process PTY output from all panes
+    // Process PTY output from all panes (with audit output logging + selection sync)
     let t_pty = Instant::now();
-    let pty_changed = app.win.wm.process_all_output();
+    let pty_changed = app.process_all_output();
     if pty_changed {
         app.win.renderer.prof_add(crate::renderer::Phase::Pty, t_pty.elapsed());
         // Wake adaptive 1000ms idle agent polling immediately on PTY activity.
@@ -1441,7 +1459,8 @@ fn window_tick(app: &mut App, event_loop: &ActiveEventLoop, wake_at: &mut Instan
                                 .ok()
                                 .and_then(|bytes| String::from_utf8(bytes).ok());
                             if let Some(text) = decoded {
-                                crate::window::selection::copy_to_clipboard(&text);
+                                let masked = app.secret_mask.mask_cow(&text);
+                                crate::window::selection::copy_to_clipboard(&masked);
                                 osc52_toast = Some(("Clipboard set by program", ToastSeverity::Info));
                             }
                         }
@@ -1572,7 +1591,7 @@ fn window_tick(app: &mut App, event_loop: &ActiveEventLoop, wake_at: &mut Instan
 
     if has_shader || slow_anim {
         let interval = if has_shader { SHADER_ANIM_INTERVAL } else { SPINNER_ANIM_INTERVAL };
-        let due = app.win.sched.last_anim.map_or(true, |t| now.duration_since(t) >= interval);
+        let due = app.win.sched.last_anim.is_none_or(|t| now.duration_since(t) >= interval);
         if due {
             app.win.sched.last_anim = Some(now);
             if !requested {
@@ -1595,14 +1614,12 @@ fn window_tick(app: &mut App, event_loop: &ActiveEventLoop, wake_at: &mut Instan
     };
     let mut blink_due = false;
     if blink_style {
-        let elapsed = app.win.renderer.start_time.elapsed().as_secs_f32();
-        let phase = (elapsed * 2.0) as u32;
+        let (phase, next) = app.win.renderer.blink_phase_and_next();
         let sched = &mut app.win.sched;
         if sched.last_blink_phase != Some(phase) {
             sched.last_blink_phase = Some(phase);
             blink_due = true;
         }
-        let next = app.win.renderer.start_time + Duration::from_secs_f32((phase + 1) as f32 / 2.0);
         *wake_at = (*wake_at).min(next);
     }
 

@@ -130,7 +130,18 @@ fn main() {
     let event_loop = EventLoop::new().unwrap();
     let proxy = event_loop.create_proxy();
     wake::init(proxy.clone());
-    let mut wm = window::WindowManager::new(proxy, config.cols as usize, config.rows as usize);
+    let startup_session = app::load_startup_session(&config);
+    let initial_cwd = startup_session
+        .as_ref()
+        .and_then(|f| f.windows.first())
+        .and_then(tools::session::initial_window_cwd);
+    let mut wm = window::WindowManager::for_window(
+        proxy,
+        config.cols as usize,
+        config.rows as usize,
+        0,
+        initial_cwd.as_deref(),
+    );
     wm.set_scrollback_lines(config.scrollback_lines);
 
     // Look for local model servers (Ollama, LM Studio, ...) in the background
@@ -139,7 +150,13 @@ fn main() {
         ai::local::discovery::start();
     }
 
-    let mut app = app::App::new(config, renderer, wm);
+    let mut app = app::App::new_with_session(
+        config,
+        renderer,
+        wm,
+        startup_session,
+        initial_cwd.is_some(),
+    );
     event_loop.run_app(&mut app).unwrap();
 }
 

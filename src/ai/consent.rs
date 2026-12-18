@@ -256,14 +256,18 @@ mod tests {
 
     #[test]
     fn explicit_llm_section_or_consent_allows() {
-        let mut cfg = Config::default();
-        cfg.llm_explicit = true;
-        cfg.cloud_opt_in = true; // set by the loader for a non-local [llm]
+        let cfg = Config {
+            llm_explicit: true,
+            cloud_opt_in: true, // set by the loader for a non-local [llm]
+            ..Config::default()
+        };
         assert!(allowed_config(&cfg, &llm(true)));
         assert!(!allowed_config(&cfg, &llm(false)));
-        let mut cfg = Config::default();
-        cfg.ai_consent = Consent::Cloud;
-        cfg.cloud_opt_in = true;
+        let mut cfg = Config {
+            ai_consent: Consent::Cloud,
+            cloud_opt_in: true,
+            ..Config::default()
+        };
         assert!(allowed_config(&cfg, &llm(true)));
         cfg.ai_consent = Consent::Declined;
         assert!(!allowed_config(&cfg, &llm(true)));
@@ -278,8 +282,7 @@ mod tests {
 
     #[test]
     fn prompt_only_when_undecided_and_something_to_offer() {
-        let mut cfg = Config::default();
-        cfg.ai_consent = Consent::Declined;
+        let mut cfg = Config { ai_consent: Consent::Declined, ..Config::default() };
         assert!(plan_prompt(&cfg, &[server("m")], Some(env())).is_none());
         cfg.ai_consent = Consent::Unset;
         cfg.llm_explicit = true;
@@ -314,8 +317,7 @@ mod tests {
 
     #[test]
     fn local_consent_never_reaches_a_remote_host() {
-        let mut cfg = Config::default();
-        cfg.ai_consent = Consent::Local;
+        let mut cfg = Config { ai_consent: Consent::Local, ..Config::default() };
         assert!(!allowed_config(&cfg, &llm(true)), "cloud endpoint under a local-only consent");
         let local_cfg = LlmConfig { provider: "ollama".into(), model: "m".into(), api_url: "http://127.0.0.1:11434".into(), api_key: None, enabled: true };
         assert!(allowed_config(&cfg, &local_cfg));

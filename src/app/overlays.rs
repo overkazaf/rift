@@ -244,34 +244,33 @@ pub fn close_active_modals(app: &mut App) {
     app.win.search.visible = false;
     app.win.compare_view.visible = false;
     app.win.file_manager.visible = false;
-    // Toggle off visible async dev-tool panels so their in-flight `BgTask`s are cancelled.
-    if app.win.git_panel.visible {
-        app.win.git_panel.toggle();
-    }
-    if app.win.cicd.visible {
-        app.win.cicd.toggle();
-    }
+    app.win.file_manager.cancel();
+    // Hide and cancel all async dev-tool panels so zero in-flight `BgTask`s leak.
+    app.win.git_panel.visible = false;
+    app.win.git_panel.cancel();
+    app.win.cicd.visible = false;
+    app.win.cicd.cancel();
     app.win.heatmap.visible = false;
-    if app.win.docker.visible {
-        app.win.docker.toggle();
-    }
-    if app.win.network_monitor.visible {
-        app.win.network_monitor.toggle();
-    }
-    if app.win.process_tree.visible {
-        app.win.process_tree.toggle();
-    }
+    app.win.heatmap.cancel();
+    app.win.docker.visible = false;
+    app.win.docker.cancel();
+    app.win.network_monitor.visible = false;
+    app.win.network_monitor.cancel();
+    app.win.process_tree.visible = false;
+    app.win.process_tree.cancel();
     app.mcp.overlay.visible = false;
     app.win.agents_ui.policy_log.visible = false;
     app.review.ui.visible = false;
-    if app.win.system_info.visible {
-        app.win.system_info.toggle();
-    }
-    if app.win.port_dashboard.visible {
-        app.win.port_dashboard.toggle();
-    }
+    app.win.system_info.visible = false;
+    app.win.system_info.cancel();
+    app.win.port_dashboard.visible = false;
+    app.win.port_dashboard.cancel();
     app.win.regex_playground.visible = false;
     app.win.history.visible = false;
+    app.win.history.cancel();
+    if !app.win.hud_visible {
+        app.win.hud.cancel();
+    }
     clear_ime(app);
     if was_fullscreen_view {
         app.win.renderer.invalidate_all();
@@ -329,6 +328,9 @@ pub fn renderer_label(app: &App) -> &'static str {
 pub fn toggle_preferences(app: &mut App) {
     if app.win.prefs.visible {
         app.win.prefs.visible = false;
+        if app.win.prefs.is_dirty() {
+            app.toast("Unsaved preference changes apply to this session (press S in Preferences to save)", ToastSeverity::Info);
+        }
         clear_ime(app);
         return;
     }
@@ -408,6 +410,7 @@ fn panel_footer_h(tk: &crate::ui::kit::Tokens) -> usize {
 
 /// Pure modal panel rectangle matching the UI-kit `render()` layout of `modal`.
 /// Used for accurate backdrop click hit-testing (no fixed 10% dead zones or edge mis-dismissals).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn modal_panel_rect_for(
     modal: OverlayId,
     w: usize,
@@ -502,6 +505,17 @@ pub(crate) fn modal_panel_rect_for(
 }
 
 fn is_outside_modal(app: &App, modal: OverlayId, x: usize, y: usize) -> bool {
+    match modal {
+        OverlayId::Confirm => {
+            let r = app.win.confirm.panel_rect();
+            return r.w > 0 && !r.contains(x, y);
+        }
+        OverlayId::Preferences => {
+            let r = app.win.prefs.panel_rect();
+            return r.w > 0 && !r.contains(x, y);
+        }
+        _ => {}
+    }
     let (w, h) = win_size(app);
     let tk = crate::ui::kit::Tokens::new(
         &app.win.renderer.theme,
@@ -522,8 +536,20 @@ fn is_outside_modal(app: &App, modal: OverlayId, x: usize, y: usize) -> bool {
 /// CursorMoved capture for overlays. Returns `true` when an overlay owns
 /// pointer motion so nothing leaks to the terminal.
 pub fn handle_mouse_move(app: &mut App) -> bool {
-    if active_blocking(app).is_some() {
-        app.set_cursor(winit::window::CursorIcon::Default);
+    if let Some(blocking) = active_blocking(app) {
+        if blocking == OverlayId::Confirm {
+            let (changed, over_btn) = app.win.confirm.handle_mouse_move(app.win.cursor_x, app.win.cursor_y);
+            app.set_cursor(if over_btn {
+                winit::window::CursorIcon::Pointer
+            } else {
+                winit::window::CursorIcon::Default
+            });
+            if changed {
+                app.request_redraw();
+            }
+        } else {
+            app.set_cursor(winit::window::CursorIcon::Default);
+        }
         return true;
     }
     let Some(modal) = active_modal(app) else { return false };
@@ -531,6 +557,18 @@ pub fn handle_mouse_move(app: &mut App) -> bool {
         OverlayId::CommandPalette => {
             palette_cursor_moved(app);
             app.set_cursor(winit::window::CursorIcon::Default);
+            true
+        }
+        OverlayId::Preferences => {
+            let (changed, over_interactive) = app.win.prefs.handle_mouse_move(app.win.cursor_x, app.win.cursor_y);
+            app.set_cursor(if over_interactive {
+                winit::window::CursorIcon::Pointer
+            } else {
+                winit::window::CursorIcon::Default
+            });
+            if changed {
+                app.request_redraw();
+            }
             true
         }
         OverlayId::Search => {
@@ -564,6 +602,12 @@ pub fn handle_mouse_input(
     //    SshDialog & WebViewDialog dismiss on clicks outside their dialog rect.
     if let Some(blocking) = active_blocking(app) {
         if state == ElementState::Released {
+            if blocking == OverlayId::Confirm && button == MouseButton::Left {
+                if let Some((req, choice)) = app.win.confirm.handle_mouse_up(app.win.cursor_x, app.win.cursor_y) {
+                    crate::ui::confirm::resolve(app, req, choice);
+                }
+                app.request_redraw();
+            }
             app.clear_all_drags();
             return true;
         }
@@ -572,17 +616,16 @@ pub fn handle_mouse_input(
         }
         match blocking {
             OverlayId::Confirm => {
-                if let Some((req, choice)) = app.win.confirm.click(app.win.cursor_x, app.win.cursor_y) {
-                    crate::ui::confirm::resolve(app, req, choice);
-                }
-                app.request_redraw();
-            }
-            OverlayId::ExecPreview => {}
-            OverlayId::SshDialog | OverlayId::WebViewDialog => {
-                if is_outside_modal(app, blocking, app.win.cursor_x, app.win.cursor_y) {
-                    close_active_modals(app);
+                if app.win.confirm.handle_mouse_down(app.win.cursor_x, app.win.cursor_y) {
                     app.request_redraw();
                 }
+            }
+            OverlayId::ExecPreview => {}
+            OverlayId::SshDialog | OverlayId::WebViewDialog
+                if is_outside_modal(app, blocking, app.win.cursor_x, app.win.cursor_y) =>
+            {
+                close_active_modals(app);
+                app.request_redraw();
             }
             _ => {}
         }
@@ -648,12 +691,11 @@ pub fn handle_mouse_input(
         | OverlayId::SystemInfo
         | OverlayId::PortDashboard
         | OverlayId::RegexPlayground
-        | OverlayId::History => {
-            if is_outside_modal(app, modal, x, y) {
+        | OverlayId::History
+            if is_outside_modal(app, modal, x, y) => {
                 close_active_modals(app);
                 app.request_redraw();
             }
-        }
         _ => {}
     }
     true
@@ -662,10 +704,6 @@ pub fn handle_mouse_input(
 /// MouseWheel capture for overlays. Scrolls the active modal list/prefs/diff
 /// without ever leaking scroll events to the terminal.
 pub fn handle_mouse_wheel(app: &mut App, delta: MouseScrollDelta) -> bool {
-    if active_blocking(app).is_some() {
-        return true;
-    }
-    let Some(modal) = active_modal(app) else { return false };
     let lines = match delta {
         MouseScrollDelta::LineDelta(_, y) => {
             let l = (y * 3.0).round() as i32;
@@ -676,6 +714,14 @@ pub fn handle_mouse_wheel(app: &mut App, delta: MouseScrollDelta) -> bool {
             (pos.y / ch).trunc() as i32
         }
     };
+    if let Some(blocking) = active_blocking(app) {
+        if blocking == OverlayId::Confirm && lines != 0 {
+            app.win.confirm.handle_wheel(lines);
+            app.request_redraw();
+        }
+        return true;
+    }
+    let Some(modal) = active_modal(app) else { return false };
     if lines == 0 {
         return true;
     }
@@ -689,10 +735,11 @@ pub fn handle_mouse_wheel(app: &mut App, delta: MouseScrollDelta) -> bool {
         }
         OverlayId::Search => {
             // While Find is open, wheel scrolls the active pane's scrollback
-            // (never sends mouse reports to a PTY app).
+            // (never sends mouse reports to a PTY app, stepping cleanly over folds).
             let t = &mut app.win.wm.active_pane_mut().terminal;
             if !t.is_alt_screen() {
-                if up { t.scroll_view_up(steps); } else { t.scroll_view_down(steps); }
+                let delta_visual = if up { steps as isize } else { -(steps as isize) };
+                super::mouse::scroll_terminal_visual(t, delta_visual);
                 app.request_redraw();
             }
         }
@@ -723,6 +770,18 @@ pub fn handle_mouse_wheel(app: &mut App, delta: MouseScrollDelta) -> bool {
         OverlayId::Docker => {
             for _ in 0..steps {
                 let _ = app.win.docker.handle_key(if up { DockerKey::Up } else { DockerKey::Down });
+            }
+            app.request_redraw();
+        }
+        OverlayId::NetworkMonitor => {
+            for _ in 0..steps {
+                app.win.network_monitor.handle_key(if up { NetMonKey::Up } else { NetMonKey::Down });
+            }
+            app.request_redraw();
+        }
+        OverlayId::ProcessTree => {
+            for _ in 0..steps {
+                app.win.process_tree.handle_key(if up { ProcTreeKey::Up } else { ProcTreeKey::Down });
             }
             app.request_redraw();
         }
@@ -954,9 +1013,9 @@ fn write_panel_command_now(app: &mut App, cmd: &str) {
     }
     if app.audit.enabled {
         let pane_id = app.win.wm.active_pane().id;
-        app.audit.log_command(cmd, pane_id);
+        app.audit.log_pane_command(pane_id, cmd);
     }
-    if app.win.wm.process_all_output() {
+    if app.process_all_output() {
         app.win.wm.flush_all_responses();
     }
 }
@@ -1019,12 +1078,29 @@ fn handle_confirm(app: &mut App, event: &KeyEvent) -> bool {
     use crate::ui::confirm::ConfirmKey;
     let m = app.win.modifiers;
     let plain = !m.super_key() && !m.control_key() && !m.alt_key();
-    let k = match event.logical_key {
-        Key::Named(NamedKey::ArrowLeft) | Key::Named(NamedKey::ArrowUp) => Some(ConfirmKey::Left),
-        Key::Named(NamedKey::Tab) if m.shift_key() => Some(ConfirmKey::Left),
-        Key::Named(NamedKey::ArrowRight) | Key::Named(NamedKey::ArrowDown) | Key::Named(NamedKey::Tab) => {
-            Some(ConfirmKey::Right)
+    match event.logical_key {
+        Key::Named(NamedKey::PageUp) => {
+            for _ in 0..5 {
+                let _ = app.win.confirm.handle_key(ConfirmKey::ScrollUp);
+            }
+            app.request_redraw();
+            return true;
         }
+        Key::Named(NamedKey::PageDown) => {
+            for _ in 0..5 {
+                let _ = app.win.confirm.handle_key(ConfirmKey::ScrollDown);
+            }
+            app.request_redraw();
+            return true;
+        }
+        _ => {}
+    }
+    let k = match event.logical_key {
+        Key::Named(NamedKey::ArrowLeft) => Some(ConfirmKey::Left),
+        Key::Named(NamedKey::Tab) if m.shift_key() => Some(ConfirmKey::ShiftTab),
+        Key::Named(NamedKey::ArrowRight) | Key::Named(NamedKey::Tab) => Some(ConfirmKey::Right),
+        Key::Named(NamedKey::ArrowUp) => Some(ConfirmKey::ScrollUp),
+        Key::Named(NamedKey::ArrowDown) => Some(ConfirmKey::ScrollDown),
         Key::Named(NamedKey::Enter) => Some(ConfirmKey::Enter),
         Key::Named(NamedKey::Escape) => Some(ConfirmKey::Escape),
         Key::Character(ref s) if plain => s
@@ -1073,7 +1149,7 @@ fn handle_exec_preview(app: &mut App, event: &KeyEvent) -> bool {
                     write_panel_command_now(app, &cmd);
                 } else {
                     app.win.wm.active_pane_mut().write(b"\r");
-                    if app.win.wm.process_all_output() {
+                    if app.process_all_output() {
                         app.win.wm.flush_all_responses();
                     }
                 }
@@ -1147,6 +1223,7 @@ pub fn apply_prefs_change(app: &mut App, change: PrefsChange) {
         PrefsChange::CursorBlinkChanged(on) => {
             for ws in app.all_window_states_mut() {
                 ws.cursor_blink = on;
+                ws.renderer.set_cursor_blink(on);
             }
             app.request_redraw_all();
         }
@@ -1168,11 +1245,19 @@ pub fn apply_prefs_change(app: &mut App, change: PrefsChange) {
         PrefsChange::ShiftEnterChanged(mode) => {
             app.config.input.shift_enter = mode;
         }
-        PrefsChange::SaveConfig => {
-            super::window_ops::save_config_base(app);
-            app.toast("Preferences saved", ToastSeverity::Success);
-        }
+        PrefsChange::SaveConfig => match super::window_ops::save_config_base(app) {
+            Ok(()) => {
+                app.mcp.sync_config(&app.config.mcp);
+                app.toast("Preferences saved", ToastSeverity::Success);
+            }
+            Err(e) => {
+                app.toast(format!("Failed to save preferences: {e}"), ToastSeverity::Danger);
+            }
+        },
         PrefsChange::Closed => {
+            if app.win.prefs.is_dirty() {
+                app.toast("Unsaved preference changes apply to this session (press S in Preferences to save)", ToastSeverity::Info);
+            }
             clear_ime(app);
         }
     }
@@ -1187,6 +1272,9 @@ fn handle_prefs(app: &mut App, event: &KeyEvent) -> bool {
             let other_toggle = m.control_key() && m.shift_key() && !m.super_key() && !m.alt_key();
             if mac_toggle || other_toggle {
                 app.win.prefs.visible = false;
+                if app.win.prefs.is_dirty() {
+                    app.toast("Unsaved preference changes apply to this session (press S in Preferences to save)", ToastSeverity::Info);
+                }
                 clear_ime(app);
                 app.request_redraw();
                 return true;
@@ -1195,15 +1283,6 @@ fn handle_prefs(app: &mut App, event: &KeyEvent) -> bool {
     }
 
     let plain = !m.super_key() && !m.control_key() && !m.alt_key();
-    if matches!(event.logical_key, Key::Named(NamedKey::Tab)) && m.shift_key() {
-        // Reverse section navigation across the 6 Preferences sections
-        // (Phase-3 wiring note: switch to PrefsKey::BackTab once added).
-        for _ in 0..5 {
-            let _ = app.win.prefs.handle_key_ex(PrefsKey::Tab);
-        }
-        app.request_redraw();
-        return true;
-    }
     let pk = match event.logical_key {
         Key::Named(NamedKey::ArrowUp) => Some(PrefsKey::Up),
         Key::Named(NamedKey::ArrowDown) => Some(PrefsKey::Down),
@@ -1211,6 +1290,7 @@ fn handle_prefs(app: &mut App, event: &KeyEvent) -> bool {
         Key::Named(NamedKey::ArrowRight) => Some(PrefsKey::Right),
         Key::Named(NamedKey::Enter) => Some(PrefsKey::Enter),
         Key::Named(NamedKey::Escape) => Some(PrefsKey::Escape),
+        Key::Named(NamedKey::Tab) if m.shift_key() => Some(PrefsKey::ShiftTab),
         Key::Named(NamedKey::Tab) => Some(PrefsKey::Tab),
         Key::Character(ref s) if (plain || primary_mod(app)) && s.eq_ignore_ascii_case("s") => Some(PrefsKey::Save),
         _ => None,
@@ -1565,17 +1645,17 @@ fn handle_autocomplete(app: &mut App, event: &KeyEvent) -> bool {
         Key::Named(NamedKey::Tab) if shift => {
             app.win.autocomplete.select_prev();
             app.request_redraw();
-            return true;
+            true
         }
         Key::Named(NamedKey::Tab) | Key::Named(NamedKey::ArrowDown) => {
             app.win.autocomplete.select_next();
             app.request_redraw();
-            return true;
+            true
         }
         Key::Named(NamedKey::ArrowUp) => {
             app.win.autocomplete.select_prev();
             app.request_redraw();
-            return true;
+            true
         }
         Key::Named(NamedKey::Enter) => {
             if let Some(text) = app.win.autocomplete.accept() {
@@ -1594,16 +1674,16 @@ fn handle_autocomplete(app: &mut App, event: &KeyEvent) -> bool {
                 app.win.wm.active_pane_mut().write(&out);
             }
             app.request_redraw();
-            return true;
+            true
         }
         Key::Named(NamedKey::Escape) => {
             app.win.autocomplete.dismiss();
             app.request_redraw();
-            return true;
+            true
         }
         _ => {
             app.win.autocomplete.dismiss();
-            return false; // fall through to normal handling
+            false// fall through to normal handling
         }
     }
 }
@@ -1630,7 +1710,8 @@ fn handle_history(app: &mut App, event: &KeyEvent) -> bool {
                             .map(|e| e.command.clone())
                     };
                     if let Some(s) = to_copy {
-                        crate::window::selection::copy_to_clipboard(&s);
+                        let masked = app.secret_mask.mask_cow(&s);
+                        crate::window::selection::copy_to_clipboard(&masked);
                     }
                 }
                 "n" | "j" if m.control_key() => {
@@ -1860,7 +1941,9 @@ fn apply_theme(app: &mut App, name: &str) {
         app.config.theme = theme.clone();
         app.config.theme_name = name.to_string();
         app.set_theme_all(theme);
-        super::window_ops::save_config_base(app);
+        if let Err(e) = super::window_ops::save_config_base(app) {
+            app.toast(format!("Theme applied, save failed: {e}"), ToastSeverity::Danger);
+        }
     }
 }
 
@@ -1881,8 +1964,10 @@ fn dispatch_palette_action(app: &mut App, action: PaletteAction, event_loop: &Ac
                 ws.mui.clear_last_click();
             }
             super::shortcuts::reinit_font_from_active(app);
-            super::window_ops::save_config_base(app);
-            app.toast(format!("Font size: {size:.0}px"), ToastSeverity::Info);
+            match super::window_ops::save_config_base(app) {
+                Ok(()) => app.toast(format!("Font size: {size:.0}px"), ToastSeverity::Info),
+                Err(e) => app.toast(format!("Font size applied, save failed: {e}"), ToastSeverity::Danger),
+            }
         }
         PaletteAction::OpenUrl(input) => crate::network::browser::open(app, &input),
         PaletteAction::Ssh(target) => {
@@ -2070,6 +2155,8 @@ fn handle_netmon(app: &mut App, event: &KeyEvent) -> bool {
     let plain = !m.super_key() && !m.control_key() && !m.alt_key();
     let key = match event.logical_key {
         Key::Named(NamedKey::Escape) => NetMonKey::Escape,
+        Key::Named(NamedKey::ArrowUp) => NetMonKey::Up,
+        Key::Named(NamedKey::ArrowDown) => NetMonKey::Down,
         Key::Character(ref s) if plain => {
             if let Some(c) = s.chars().next() { NetMonKey::Char(c) } else { return true; }
         }
@@ -2191,6 +2278,8 @@ fn handle_proctree(app: &mut App, event: &KeyEvent) -> bool {
     let plain = !m.super_key() && !m.control_key() && !m.alt_key();
     let key = match event.logical_key {
         Key::Named(NamedKey::Escape) => ProcTreeKey::Escape,
+        Key::Named(NamedKey::ArrowUp) => ProcTreeKey::Up,
+        Key::Named(NamedKey::ArrowDown) => ProcTreeKey::Down,
         Key::Character(ref s) if plain => {
             if let Some(c) = s.chars().next() {
                 if c.eq_ignore_ascii_case(&'r') {

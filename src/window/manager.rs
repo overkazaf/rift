@@ -68,6 +68,7 @@ pub struct WindowManager {
 }
 
 impl WindowManager {
+    #[allow(dead_code)]
     pub fn new(proxy: EventLoopProxy<()>, cols: usize, rows: usize) -> Self {
         Self::for_window(proxy, cols, rows, 0, None)
     }
@@ -400,7 +401,6 @@ impl WindowManager {
 
     /// Equalize divider `border_idx` of the active tab, weighted by subtree
     /// `row_weight` and clamped to `min` + `self.pane_inset`.
-    #[allow(dead_code)]
     pub fn equalize_border(&mut self, area: PaneRect, border_idx: usize, min: MinSize) -> bool {
         let inset = self.pane_inset;
         self.active_tab_mut().equalize_border_clamped(area, border_idx, min, inset)
@@ -485,6 +485,12 @@ impl WindowManager {
     /// pane cannot starve the others; whatever is left stays queued (see
     /// [`WindowManager::has_backlog`]).
     pub fn process_all_output(&mut self) -> bool {
+        self.process_all_output_with_sink(|_, _| {})
+    }
+
+    /// Like [`process_all_output`](Self::process_all_output), forwarding each
+    /// freshly read PTY chunk with its stable `pane.id` to `on_chunk`.
+    pub fn process_all_output_with_sink(&mut self, mut on_chunk: impl FnMut(usize, &[u8])) -> bool {
         let start = Instant::now();
         let mut changed = false;
         let mut backlog = false;
@@ -512,7 +518,10 @@ impl WindowManager {
                         backlog = true;
                         continue;
                     }
-                    if pane.process_output_budget(left.min(PANE_PARSE_BUDGET)) {
+                    let pane_id = pane.id;
+                    if pane.process_output_budget_with_sink(left.min(PANE_PARSE_BUDGET), |chunk| {
+                        on_chunk(pane_id, chunk);
+                    }) {
                         changed = true;
                     }
                     backlog |= pane.backlog;

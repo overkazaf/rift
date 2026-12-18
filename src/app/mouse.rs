@@ -36,6 +36,8 @@ pub struct MouseUi {
     scroll_accum: f64,
     /// Last left click: (time, x, y, count).
     last_click: Option<(Instant, usize, usize, u8)>,
+    /// Starting pixel of the current drag-selection (for sub-cell drag threshold).
+    drag_start: Option<(usize, usize)>,
     pub menu: ContextMenu,
     pub tabs: tabs::TabUi,
     last_autoscroll: Option<Instant>,
@@ -45,6 +47,11 @@ impl MouseUi {
     /// Clear remembered click anchor (called on tab/pane switch and selection clear).
     pub fn clear_last_click(&mut self) {
         self.last_click = None;
+    }
+
+    /// Clear drag-selection pixel start point.
+    pub fn clear_drag_start(&mut self) {
+        self.drag_start = None;
     }
 
     /// Chrome state for the renderer this frame.
@@ -64,6 +71,38 @@ pub fn clear_selection(app: &mut App) {
     app.win.selection.clear();
     app.win.selection.mode = SelMode::Char;
     app.win.mui.clear_last_click();
+    app.win.mui.clear_drag_start();
+}
+
+/// Synchronize `app.win.selection` against the active pane's eviction counter
+/// and invalidation epoch (scrollback eviction, reflow, alt-screen, clear).
+pub fn sync_selection(app: &mut App) -> bool {
+    let changed = app.win.selection.sync_terminal(&app.win.wm.active_pane().terminal);
+    if changed && !app.win.selection.active {
+        app.win.mui.clear_last_click();
+        app.win.mui.clear_drag_start();
+    }
+    changed
+}
+
+/// Scroll `term`'s viewport by `delta_visual` visual rows (`> 0` = up/older,
+/// `< 0` = down/newer), stepping atomically across collapsed command blocks.
+pub fn scroll_terminal_visual(term: &mut crate::terminal::Terminal, delta_visual: isize) {
+    if delta_visual == 0 || term.is_alt_screen() {
+        return;
+    }
+    let folds = crate::blocks_ui::view::folds_of(&term.blocks);
+    if folds.is_empty() {
+        if delta_visual > 0 {
+            term.scroll_view_up(delta_visual as usize);
+        } else {
+            term.scroll_view_down(delta_visual.unsigned_abs());
+        }
+    } else {
+        let total = term.scrollback.len() + term.grid.len();
+        let next = crate::blocks_ui::view::step_scroll_offset(total, term.scroll_offset, delta_visual, &folds);
+        term.scroll_offset = next.min(term.scrollback.len());
+    }
 }
 
 /// Whether a Shift+press should extend an existing selection / last click,
@@ -171,7 +210,7 @@ pub fn url_at_terminal_cell(
     let scheme_ok = |uri: &str| {
         ["http://", "https://", "mailto:", "file://", "ftp://"]
             .iter()
-            .any(|p| uri.as_bytes().len() >= p.len() && uri.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes()))
+            .any(|p| uri.len() >= p.len() && uri.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes()))
     };
     let folded = crate::blocks_ui::view::folded_view(t);
     if folded.is_none() {
@@ -214,10 +253,13 @@ pub fn url_at_cursor(app: &App) -> Option<String> {
 
 pub fn selection_text(app: &App) -> String {
     let t = &app.win.wm.active_pane().terminal;
-    app.win.selection.extract_text(|r| t.abs_line(r))
+    let mut sel = app.win.selection;
+    sel.sync_terminal(t);
+    sel.extract_text(|r| t.abs_line(r))
 }
 
 pub fn copy_selection(app: &mut App) -> bool {
+    sync_selection(app);
     if !app.win.selection.active {
         return false;
     }
@@ -225,12 +267,14 @@ pub fn copy_selection(app: &mut App) -> bool {
     if text.is_empty() {
         return false;
     }
-    selection::copy_to_clipboard(&text);
+    let masked = app.secret_mask.mask_cow(&text);
+    selection::copy_to_clipboard(&masked);
     true
 }
 
 /// Explicit copy (Cmd+C, right-click Copy): copy once and toast the char count.
 pub fn copy_selection_toast(app: &mut App) -> bool {
+    sync_selection(app);
     if !app.win.selection.active {
         return false;
     }
@@ -238,8 +282,14 @@ pub fn copy_selection_toast(app: &mut App) -> bool {
     if text.is_empty() {
         return false;
     }
-    let chars = selection::copy_and_count(&text);
-    app.toast(format!("Copied {chars} characters"), crate::ui::toast::ToastSeverity::Success);
+    let masked = app.secret_mask.mask_cow(&text);
+    let chars = selection::copy_and_count(&masked);
+    let suffix = if matches!(masked, std::borrow::Cow::Owned(_)) {
+        " (secrets masked)"
+    } else {
+        ""
+    };
+    app.toast(format!("Copied {chars} characters{suffix}"), crate::ui::toast::ToastSeverity::Success);
     true
 }
 
@@ -285,6 +335,7 @@ pub fn select_all(app: &mut App) {
     let t = &app.win.wm.active_pane().terminal;
     let (rows, cols) = (t.scrollback.len() + t.grid.len(), t.cols);
     app.win.selection.select_all(rows, cols);
+    app.win.selection.bind_terminal(t);
     app.request_redraw();
 }
 
@@ -316,6 +367,24 @@ fn ask_ai_about(app: &mut App, text: &str) {
 
 pub fn handle_wheel(app: &mut App, delta: MouseScrollDelta) {
     if app.win.mui.menu.visible || app.win.tab_menu.visible {
+        let lines = match delta {
+            MouseScrollDelta::LineDelta(_, y) => {
+                app.win.mui.scroll_accum = 0.0;
+                notch_lines(y)
+            }
+            MouseScrollDelta::PixelDelta(pos) => {
+                let ch = app.win.renderer.cell_height().max(1) as f64;
+                pixel_lines(&mut app.win.mui.scroll_accum, pos.y, ch)
+            }
+        };
+        if lines != 0 {
+            if app.win.mui.menu.visible {
+                app.win.mui.menu.handle_wheel(lines);
+            } else if app.win.tab_menu.visible {
+                app.win.tab_menu.handle_wheel(lines);
+            }
+            app.request_redraw();
+        }
         return;
     }
 
@@ -415,14 +484,11 @@ pub fn handle_wheel(app: &mut App, delta: MouseScrollDelta) {
         }
         return;
     }
-    // 3. Normal screen: scroll the hovered pane's scrollback without stealing focus.
+    // 3. Normal screen: scroll the hovered pane's scrollback without stealing focus
+    //    (jumping atomically across collapsed command blocks).
     if let Some(pane) = app.win.wm.active_tab_mut().pane_mut(target_idx) {
-        let term = &mut pane.terminal;
-        if up {
-            term.scroll_view_up(n);
-        } else {
-            term.scroll_view_down(n);
-        }
+        let delta_visual = if up { n as isize } else { -(n as isize) };
+        scroll_terminal_visual(&mut pane.terminal, delta_visual);
     }
     app.win.mui.scrollbar.note_activity(target_idx, Instant::now());
     app.request_redraw();
@@ -448,8 +514,9 @@ fn scrollable_panes(app: &App) -> Vec<(usize, PaneRect, usize, usize, usize)> {
 fn scrollbar_press(app: &mut App) -> bool {
     let (x, y) = (app.win.cursor_x, app.win.cursor_y);
     let cw = app.win.renderer.cell_width();
+    let scale = app.win.renderer.effective_scale();
     let hit = scrollable_panes(app).into_iter().find(|(_, rect, ..)| {
-        scrollbar::contains(scrollbar::hit_rect(*rect, cw), x, y)
+        scrollbar::contains(scrollbar::hit_rect_scaled(*rect, cw, scale), x, y)
     });
     let Some((idx, rect, rows, sb, off)) = hit else { return false };
 
@@ -457,7 +524,7 @@ fn scrollbar_press(app: &mut App) -> bool {
         panes::focus_pane_idx(app, idx);
     }
     let now = Instant::now();
-    match scrollbar::hit_track(rect.height, rows, sb, off, y - rect.y) {
+    match scrollbar::hit_track_scaled(rect.height, rows, sb, off, y - rect.y, scale) {
         Some(TrackHit::Thumb { grab }) => {
             app.win.mui.scrollbar.drag = Some(Drag { pane: idx, grab });
         }
@@ -486,10 +553,11 @@ fn scrollbar_drag(app: &mut App) {
         return;
     };
     let y = app.win.cursor_y;
+    let scale = app.win.renderer.effective_scale();
     if let Some(p) = app.win.wm.active_tab_mut().pane_mut(d.pane) {
         let t = &mut p.terminal;
         let top = y.saturating_sub(rect.y + d.grab);
-        t.scroll_offset = scrollbar::offset_for_thumb_top(rect.height, t.rows, t.scrollback_len(), top);
+        t.scroll_offset = scrollbar::offset_for_thumb_top_scaled(rect.height, t.rows, t.scrollback_len(), top, scale);
     }
     app.win.mui.scrollbar.note_activity(d.pane, Instant::now());
     app.request_redraw();
@@ -498,12 +566,13 @@ fn scrollbar_drag(app: &mut App) {
 fn scrollbar_hover(app: &mut App) {
     let (x, y) = (app.win.cursor_x, app.win.cursor_y);
     let cw = app.win.renderer.cell_width();
+    let scale = app.win.renderer.effective_scale();
     let hover = if y < app.tab_bar_height() {
         None
     } else {
         scrollable_panes(app)
             .into_iter()
-            .find(|(_, rect, ..)| scrollbar::contains(scrollbar::hit_rect(*rect, cw), x, y))
+            .find(|(_, rect, ..)| scrollbar::contains(scrollbar::hit_rect_scaled(*rect, cw, scale), x, y))
             .map(|(idx, ..)| idx)
     };
     if hover != app.win.mui.scrollbar.hover {
@@ -516,6 +585,7 @@ fn scrollbar_hover(app: &mut App) {
 
 /// Left press in terminal content that is not forwarded to the app.
 pub fn begin_selection(app: &mut App) {
+    sync_selection(app);
     let (x, y) = (app.win.cursor_x, app.win.cursor_y);
     let (row, col) = pixel_to_abs(app, x, y);
     let shift = app.win.modifiers.shift_key();
@@ -526,6 +596,8 @@ pub fn begin_selection(app: &mut App) {
     // bypassing terminal mouse reporting).
     if should_extend_selection(shift, app.win.selection.active, app.win.mui.last_click.is_some(), mouse_reporting) {
         app.win.selection.extend_from_click(row, col);
+        app.win.selection.bind_terminal(&app.win.wm.active_pane().terminal);
+        app.win.mui.drag_start = Some((x, y));
         app.request_redraw();
         return;
     }
@@ -542,6 +614,7 @@ pub fn begin_selection(app: &mut App) {
         None => 1,
     };
     app.win.mui.last_click = Some((now, x, y, count));
+    app.win.mui.drag_start = Some((x, y));
 
     match count {
         2 => {
@@ -561,12 +634,21 @@ pub fn begin_selection(app: &mut App) {
             }
         }
     }
+    app.win.selection.bind_terminal(&app.win.wm.active_pane().terminal);
     app.request_redraw();
 }
 
 /// Extend the selection to the pointer (all modes).
 pub fn drag_selection(app: &mut App) {
-    let (row, col) = pixel_to_abs(app, app.win.cursor_x, app.win.cursor_y);
+    sync_selection(app);
+    let (x, y) = (app.win.cursor_x, app.win.cursor_y);
+    if let Some((sx, sy)) = app.win.mui.drag_start {
+        let thresh = (3.0 * app.win.scale_factor).round().max(3.0) as usize;
+        if x.abs_diff(sx).max(y.abs_diff(sy)) >= thresh {
+            app.win.selection.mark_drag_moved();
+        }
+    }
+    let (row, col) = pixel_to_abs(app, x, y);
     match app.win.selection.mode {
         SelMode::Char | SelMode::Block => app.win.selection.extend_to(row, col),
         SelMode::Word => {
@@ -584,6 +666,8 @@ pub fn drag_selection(app: &mut App) {
 /// Mouse released after a selection drag: finalize and optionally copy
 /// (honoring `config.copy_on_select`).
 pub fn finish_selection(app: &mut App) {
+    sync_selection(app);
+    app.win.mui.clear_drag_start();
     app.win.selection.finish();
     if app.config.copy_on_select {
         copy_selection(app);
@@ -609,7 +693,7 @@ fn autoscroll(app: &mut App, now: Instant) -> Option<Instant> {
         app.win.mui.last_autoscroll = None;
         return None;
     };
-    let due = app.win.mui.last_autoscroll.map_or(true, |t| now.duration_since(t) >= AUTOSCROLL);
+    let due = app.win.mui.last_autoscroll.is_none_or(|t| now.duration_since(t) >= AUTOSCROLL);
     if due {
         let lines = (1 + dist / (ch * 2)).min(8);
         let t = &mut app.win.wm.active_pane_mut().terminal;
@@ -637,11 +721,13 @@ pub fn open_context_menu(app: &mut App) {
     if idx != app.win.wm.active_tab().active {
         panes::focus_pane_idx(app, idx);
     }
+    sync_selection(app);
     let link = url_at_cursor(app);
-    let items = context_menu::build_items_with_keymap(
+    let items = context_menu::build_items_with_keymap_ex(
         app.win.selection.active,
         link.as_deref(),
         app.win.wm.active_tab().is_zoomed(),
+        app.win.wm.active_tab().pane_count() > 1,
         &app.keymap,
     );
     app.win.mui.menu.open(x, y, items);
@@ -710,10 +796,14 @@ pub fn run_menu_cmd(app: &mut App, cmd: MenuCmd) {
                 crate::tools::url_detect::open_url(&url);
             }
         }
-        MenuCmd::CopyLink(url) => selection::copy_to_clipboard(&url),
+        MenuCmd::CopyLink(url) => {
+            let masked = app.secret_mask.mask_cow(&url);
+            selection::copy_to_clipboard(&masked);
+        }
         MenuCmd::SearchWeb => {
             let text = selection_text(app);
-            let q: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let masked = app.secret_mask.mask_cow(&text);
+            let q: String = masked.split_whitespace().collect::<Vec<_>>().join(" ");
             let q: String = q.chars().take(MAX_QUERY_CHARS).collect();
             if !q.is_empty() {
                 let url = format!("{WEB_SEARCH_URL}{}", crate::tools::codec::url_encode(&q));
@@ -735,8 +825,8 @@ pub fn handle_menu_key(app: &mut App, event: &KeyEvent) -> bool {
     let shift = app.win.modifiers.shift_key();
     match &event.logical_key {
         Key::Named(NamedKey::Escape) => app.win.mui.menu.close(),
-        Key::Named(NamedKey::Tab) if shift => app.win.mui.menu.move_sel(-1),
-        Key::Named(NamedKey::ArrowDown) | Key::Named(NamedKey::Tab) => app.win.mui.menu.move_sel(1),
+        Key::Named(NamedKey::Tab) => app.win.mui.menu.step_tab(shift),
+        Key::Named(NamedKey::ArrowDown) => app.win.mui.menu.move_sel(1),
         Key::Named(NamedKey::ArrowUp) => app.win.mui.menu.move_sel(-1),
         Key::Named(NamedKey::Home) => app.win.mui.menu.select_edge(false),
         Key::Named(NamedKey::End) => app.win.mui.menu.select_edge(true),
@@ -916,5 +1006,44 @@ mod tests {
         // X10 coordinates saturate instead of overflowing.
         let v = wheel_report(MouseEncoding::Default, true, 1000, 1000);
         assert_eq!((v[4], v[5]), (255, 255));
+    }
+
+    #[test]
+    fn scroll_terminal_visual_steps_atomically_over_collapsed_block() {
+        let mut pane = crate::window::Pane::scripted(0, 40, 4);
+        // Emit an OSC 133 block with 12 output lines and collapse it.
+        let mut s = String::from("\x1b]133;A\x07$ \x1b]133;B\x07seq 12\x1b]133;C\x07\r\n");
+        for i in 1..=12 {
+            s.push_str(&format!("line {i}\r\n"));
+        }
+        s.push_str("\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+        pane.feed(s.as_bytes());
+        assert!(pane.terminal.blocks.block_count() >= 1);
+        assert!(pane.terminal.scrollback.len() >= 8);
+        pane.terminal.blocks.toggle_collapse(0);
+        let folds = crate::blocks_ui::view::folds_of(&pane.terminal.blocks);
+        assert_eq!(folds.len(), 1);
+        let fold_hidden = folds[0].end - folds[0].start + 1;
+        assert!(fold_hidden >= 5);
+
+        // Step up one visual row at a time until we cross the collapsed block:
+        // the crossing step must jump by more than 1 raw row.
+        let mut max_jump = 0usize;
+        let mut steps = 0usize;
+        for _ in 0..8 {
+            let before = pane.terminal.scroll_offset;
+            scroll_terminal_visual(&mut pane.terminal, 1);
+            let jump = pane.terminal.scroll_offset.saturating_sub(before);
+            max_jump = max_jump.max(jump);
+            steps += 1;
+            if pane.terminal.scroll_offset >= pane.terminal.scrollback.len() {
+                break;
+            }
+        }
+        assert!(max_jump > 1, "visual scroll must jump atomically across folded block (max_jump={max_jump})");
+
+        // Scrolling back down the same number of visual steps returns to bottom (0).
+        scroll_terminal_visual(&mut pane.terminal, -(steps as isize));
+        assert_eq!(pane.terminal.scroll_offset, 0);
     }
 }

@@ -100,7 +100,6 @@ impl Selection {
 
     /// Mark that the pointer moved past a drag threshold (even within a single
     /// cell) so releasing inside the starting cell keeps a 1-cell selection.
-    #[allow(dead_code)] // Phase-3 hook for sub-cell drag threshold in app/mouse.rs
     pub fn mark_drag_moved(&mut self) {
         if self.dragging {
             self.drag_moved = true;
@@ -225,7 +224,6 @@ impl Selection {
     /// Shift absolute row coordinates down by `n` lines when lines are evicted
     /// from the front of scrollback. Clears the selection if all selected lines
     /// have scrolled off the top.
-    #[allow(dead_code)] // Phase-3 hook for eviction tracking in app/
     pub fn shift_lines(&mut self, n: usize) {
         if n == 0 {
             return;
@@ -267,7 +265,6 @@ impl Selection {
 
     /// Snapshot `term`'s current eviction counter and invalidation epoch when
     /// beginning a new selection on `term`.
-    #[allow(dead_code)] // Phase-3 hook for app/mouse.rs
     pub fn bind_terminal(&mut self, term: &crate::terminal::Terminal) {
         self.synced_evicted = Some(term.evicted_lines());
         self.synced_epoch = Some(term.selection_epoch());
@@ -277,7 +274,6 @@ impl Selection {
     /// width-changing reflow, alt-screen switch, `clear_scrollback`/`clear_buffer`,
     /// or RIS occurred, and shifts coordinates when scrollback lines were evicted.
     /// Returns `true` if the selection changed.
-    #[allow(dead_code)] // Phase-3 hook for app/lifecycle.rs & app/panes.rs
     pub fn sync_terminal(&mut self, term: &crate::terminal::Terminal) -> bool {
         let epoch = term.selection_epoch();
         let evicted = term.evicted_lines();
@@ -533,10 +529,11 @@ fn classify_cell(cell: &Cell) -> Class {
 
 /// Inclusive column range of the "word" under `col`.
 ///
-/// URLs are selected whole; otherwise the run of same-class characters
-/// (ASCII/Latin word chars / CJK / emoji / whitespace / punctuation) around
-/// `col`. The right half of a wide character (`'\0'`, not a spacer) belongs to
-/// the character on its left.
+/// URLs and path tokens (contiguous `Word | Cjk` runs containing a `/`
+/// separator adjacent to a non-`/` cell) are selected whole; otherwise the run
+/// of same-class characters (ASCII/Latin word chars / CJK / emoji / whitespace
+/// / punctuation) around `col`. The right half of a wide character (`'\0'`, not
+/// a spacer) belongs to the character on its left.
 pub fn word_range(cells: &[Cell], col: usize) -> (usize, usize) {
     if cells.is_empty() {
         return (0, 0);
@@ -563,6 +560,24 @@ pub fn word_range(cells: &[Cell], col: usize) -> (usize, usize) {
         }
     };
     let cls = class_at(col);
+    if matches!(cls, Class::Word | Class::Cjk) {
+        let is_path_member = |i: usize| matches!(class_at(i), Class::Word | Class::Cjk);
+        let mut ps = col;
+        while ps > 0 && is_path_member(ps - 1) {
+            ps -= 1;
+        }
+        let mut pe = col;
+        while pe + 1 < cells.len() && is_path_member(pe + 1) {
+            pe += 1;
+        }
+        let has_path_sep = (ps..=pe).any(|i| {
+            cells[i].c == '/'
+                && ((i > ps && cells[i - 1].c != '/') || (i < pe && cells[i + 1].c != '/'))
+        });
+        if has_path_sep {
+            return (ps, pe);
+        }
+    }
     let mut s = col;
     while s > 0 && class_at(s - 1) == cls {
         s -= 1;
@@ -755,7 +770,7 @@ fn pipe_to_cmd(program: &str, args: &[&str], text: &str) -> bool {
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(text.as_bytes());
     }
-    child.wait().map_or(false, |s| s.success())
+    child.wait().is_ok_and(|s| s.success())
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -810,7 +825,7 @@ pub fn copy_and_count(text: &str) -> usize {
 pub fn paste_from_clipboard() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
-        return macos_paste_native().or_else(|| read_from_cmd("pbpaste", &[]));
+        macos_paste_native().or_else(|| read_from_cmd("pbpaste", &[]))
     }
     #[cfg(target_os = "linux")]
     {
@@ -1330,10 +1345,15 @@ mod tests {
     #[test]
     fn word_at_follows_soft_wrapped_lines_and_separates_cjk_emoji_and_spacers() {
         use crate::terminal::{AnsiHandler, Terminal};
-        // CJK vs ASCII and Emoji vs punctuation are separate classes.
+        // CJK vs ASCII and Emoji vs punctuation are separate classes, while
+        // path tokens containing `/` (including CJK segments) stay intact.
         assert_eq!(word("foo中文bar", 0), "foo");
         assert_eq!(word("foo中文bar", 3), "中文");
         assert_eq!(word("foo中文bar", 7), "bar");
+        assert_eq!(word("中文路径/文件.txt 和 x", 1), "中文路径/文件.txt");
+        assert_eq!(word("中文路径/文件.txt 和 x", 8), "中文路径/文件.txt");
+        assert_eq!(word("中文路径/文件.txt 和 x", 15), "中文路径/文件.txt");
+        assert_eq!(word("/Users/文档/a.rs。", 7), "/Users/文档/a.rs");
         assert_eq!(word("[🚀]", 1), "🚀");
         assert_eq!(word("[🚀]", 0), "[");
 

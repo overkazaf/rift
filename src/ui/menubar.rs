@@ -107,6 +107,7 @@ pub struct AppMenuBar {
 }
 
 impl AppMenuBar {
+    #[allow(dead_code)]
     pub fn new() -> Self {
         Self::with_keymap(&crate::app::keymap::Keymap::default())
     }

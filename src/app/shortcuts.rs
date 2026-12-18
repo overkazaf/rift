@@ -31,7 +31,9 @@ pub fn set_effect(app: &mut App, kind: Option<EffectKind>) {
         ws.renderer.shader.set_effect(kind);
     }
     app.config.effect = kind;
-    super::window_ops::save_config_base(app);
+    if let Err(e) = super::window_ops::save_config_base(app) {
+        app.toast(format!("Failed to save config: {e}"), ToastSeverity::Danger);
+    }
     app.request_redraw_all();
 }
 
@@ -44,7 +46,9 @@ pub fn adjust_effect_intensity(app: &mut App, delta: f32) {
         ws.renderer.shader.set_intensity(v);
     }
     log::info!("Effect intensity: {v:.1}");
-    super::window_ops::save_config_base(app);
+    if let Err(e) = super::window_ops::save_config_base(app) {
+        app.toast(format!("Failed to save config: {e}"), ToastSeverity::Danger);
+    }
     app.request_redraw_all();
 }
 
@@ -110,12 +114,10 @@ pub fn handle_key_release(app: &mut App, event: &KeyEvent) {
 }
 
 /// Reset the cursor blink timer on user typing so Bar/Underline cursors stay
-/// solid while actively typing (without jumping active shader animations).
+/// solid while actively typing (without jumping active GPU shader animations).
 pub(super) fn reset_cursor_blink(app: &mut App) {
-    if app.config.effect.is_none() {
-        app.win.renderer.start_time = std::time::Instant::now();
-        app.win.sched.last_blink_phase = Some(0);
-    }
+    app.win.renderer.reset_cursor_blink();
+    app.win.sched.last_blink_phase = Some(0);
 }
 
 /// True while an active IME preedit owns text/editing/navigation keys.
@@ -190,6 +192,7 @@ fn run_action(app: &mut App, action: Action, event: &KeyEvent, event_loop: &Acti
         HistorySearch => {
             if app.win.history.visible {
                 app.win.history.visible = false;
+                app.win.history.cancel();
                 overlays::clear_ime(app);
             } else {
                 overlays::close_active_modals(app);
@@ -378,13 +381,15 @@ pub fn handle_key(app: &mut App, event: &KeyEvent, event_loop: &ActiveEventLoop)
         match event.logical_key {
             Key::Named(NamedKey::PageUp) => {
                 let rows = app.win.wm.active_pane().terminal.rows;
-                app.win.wm.active_pane_mut().terminal.scroll_view_up(rows / 2);
+                let step = (rows / 2).max(1) as isize;
+                super::mouse::scroll_terminal_visual(&mut app.win.wm.active_pane_mut().terminal, step);
                 app.request_redraw();
                 return;
             }
             Key::Named(NamedKey::PageDown) => {
                 let rows = app.win.wm.active_pane().terminal.rows;
-                app.win.wm.active_pane_mut().terminal.scroll_view_down(rows / 2);
+                let step = (rows / 2).max(1) as isize;
+                super::mouse::scroll_terminal_visual(&mut app.win.wm.active_pane_mut().terminal, -step);
                 app.request_redraw();
                 return;
             }
@@ -442,7 +447,7 @@ pub fn handle_key(app: &mut App, event: &KeyEvent, event_loop: &ActiveEventLoop)
                 }
                 if app.audit.enabled {
                     let pane_id = app.win.wm.active_pane().id;
-                    app.audit.log_command(&cmd, pane_id);
+                    app.audit.log_pane_command(pane_id, &cmd);
                 }
                 if crate::ai::consent::allowed(app) {
                     let config = app.llm.config.clone();
@@ -469,7 +474,7 @@ pub fn handle_key(app: &mut App, event: &KeyEvent, event_loop: &ActiveEventLoop)
             app.win.wm.active_pane_mut().write(&bytes);
         }
 
-        if app.win.wm.process_all_output() {
+        if app.process_all_output() {
             app.win.wm.flush_all_responses();
         }
         app.request_redraw();
@@ -675,8 +680,28 @@ pub fn handle_menu_action(app: &mut App, action: MenuAction, event_loop: &Active
                 app.win.heatmap.toggle();
             }
         }
-        MenuAction::SecretMask => app.secret_mask.toggle(),
-        MenuAction::AuditLog => app.audit.toggle(),
+        MenuAction::SecretMask => {
+            app.secret_mask.toggle();
+            let on = app.secret_mask.enabled;
+            for ws in app.all_window_states_mut() {
+                ws.renderer.set_secret_mask(on);
+            }
+            app.toast(
+                if on { "Secret masking ON" } else { "Secret masking OFF" },
+                ToastSeverity::Info,
+            );
+            app.update_title();
+            app.request_redraw_all();
+        }
+        MenuAction::AuditLog => {
+            app.audit.toggle();
+            let msg = if app.audit.enabled {
+                format!("Audit log ON ({})", app.audit.path().display())
+            } else {
+                "Audit log OFF".to_string()
+            };
+            app.toast(msg, ToastSeverity::Info);
+        }
         MenuAction::ReviewChanges => {
             overlays::close_active_modals(app);
             crate::review::open_changes(app);
@@ -722,6 +747,8 @@ pub fn handle_menu_action(app: &mut App, action: MenuAction, event_loop: &Active
             if app.win.hud_visible {
                 app.win.hud.set_cwd(overlays::active_cwd_path(app));
                 app.win.hud.update();
+            } else {
+                app.win.hud.cancel();
             }
             resize_from_window(app);
         }
@@ -830,6 +857,7 @@ pub(super) fn sync_webview_for_tab(app: &mut App) {
 }
 
 fn trigger_autocomplete(app: &mut App) {
+    let cwd = app.win.wm.active_local_cwd();
     let terminal = &app.win.wm.active_pane().terminal;
     if terminal.grid.is_empty() {
         return;
@@ -841,7 +869,7 @@ fn trigger_autocomplete(app: &mut App) {
         .trim_start()
         .to_string();
     if !line.is_empty() {
-        app.win.autocomplete.update(&line);
+        app.win.autocomplete.update_in(&line, cwd.as_deref().map(std::path::Path::new));
         app.request_redraw();
     }
 }

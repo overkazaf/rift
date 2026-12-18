@@ -162,6 +162,7 @@ pub fn spinner_char(elapsed_secs: f32) -> char {
 }
 
 /// Render an animated spinner with message
+#[allow(clippy::too_many_arguments)]
 pub fn render_spinner(
     buffer: &mut [u32], buf_width: usize,
     font: &mut FontManager,

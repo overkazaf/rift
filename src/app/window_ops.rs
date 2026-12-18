@@ -330,7 +330,7 @@ pub fn force_close_pane(app: &mut App, tab_idx: usize, pane_idx: usize) {
         app.win.wm.active_tab_mut().focus_pane(pane_idx);
     }
     super::mouse::clear_selection(app);
-    app.win.blocks_ui.selected = None;
+    app.win.blocks_ui.clear_interaction();
     app.win.mouse_tracker.reset();
     super::overlays::clear_ime(app);
     app.win.wm.close_current();
@@ -400,13 +400,22 @@ pub fn quit(app: &mut App, event_loop: &ActiveEventLoop) {
 
 /// Persist `app.config` using the non-zoomed `base_font_size` so temporary
 /// font zoom never corrupts the saved configuration.
-pub fn save_config_base(app: &mut App) {
+pub fn save_config_base(app: &mut App) -> Result<(), String> {
     app.config.font_size = app.win.base_font_size;
-    crate::config::toml::save_config(&app.config);
+    let res = crate::config::toml::try_save_config(&app.config);
+    match &res {
+        Ok(()) => {
+            for ws in app.all_window_states_mut() {
+                ws.prefs.mark_saved();
+            }
+        }
+        Err(e) => log::error!("Failed to save config: {e}"),
+    }
+    res
 }
 
 pub fn save_all(app: &mut App) {
-    save_config_base(app);
+    let _ = save_config_base(app);
     let windows = session_windows(app);
     let focused = app.windows.focused().and_then(|f| app.windows.ids().iter().position(|w| *w == f)).unwrap_or(0);
     if let Err(e) = crate::tools::session::save_windows(windows, focused) {
@@ -486,11 +495,12 @@ pub struct OpenSpec {
 
 impl OpenSpec {
     pub fn from_session(ws: WindowSession) -> Self {
+        let cwd = crate::tools::session::initial_window_cwd(&ws);
         let (size, position) = match ws.geometry {
             Some(g) => (Some((g.w, g.h)), Some((g.x, g.y))),
             None => (None, None),
         };
-        Self { cwd: None, session: Some(ws), size, position }
+        Self { cwd, session: Some(ws), size, position }
     }
 }
 
@@ -553,16 +563,19 @@ pub fn open_window(app: &mut App, event_loop: &ActiveEventLoop, spec: OpenSpec) 
     let inherited_font_size = app.win.active_font_size;
     let inherited_cursor_blink = app.win.cursor_blink;
     let proxy = app.win.wm.get_proxy();
+    let tab0_spawned_in_cwd = spec.cwd.is_some();
     let mut wm = WindowManager::for_window(proxy, cols, rows, id, spec.cwd.as_deref());
     wm.set_scrollback_lines(app.config.scrollback_lines);
     let mut queues = Vec::new();
     if let Some(ws) = &spec.session {
-        queues = crate::tools::session::restore_window(&mut wm, ws);
+        queues = crate::tools::session::restore_window_ex(&mut wm, ws, tab0_spawned_in_cwd);
     }
     wm.sync_theme_colors(&app.config.theme);
     app.workflows.queues.extend(queues);
 
-    let renderer = lifecycle::build_renderer(&app.config);
+    let mut renderer = lifecycle::build_renderer(&app.config);
+    renderer.set_cursor_blink(inherited_cursor_blink);
+    renderer.set_secret_mask(app.secret_mask.enabled);
     let mut state = WindowState::new(id, &app.config, renderer, wm, false);
     state.active_font_size = inherited_font_size;
     state.cursor_blink = inherited_cursor_blink;

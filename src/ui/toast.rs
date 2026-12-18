@@ -194,8 +194,8 @@ pub fn wrap_toast_lines(msg: &str, max_cols: usize, max_lines: usize) -> Vec<Str
     let mut cur_cols = 0usize;
 
     let clean: String = msg.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut words = clean.split(' ').peekable();
-    while let Some(word) = words.next() {
+    let words = clean.split(' ');
+    for word in words {
         let w_cols: usize = word.chars().map(|c| c.width().unwrap_or(0)).sum();
         let need = if cur.is_empty() { w_cols } else { cur_cols + 1 + w_cols };
         if need <= max_cols {

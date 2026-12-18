@@ -364,6 +364,16 @@ impl Pane {
     }
 
     pub fn process_output_budget(&mut self, budget: Duration) -> bool {
+        self.process_output_budget_with_sink(budget, |_| {})
+    }
+
+    /// Like [`process_output_budget`](Self::process_output_budget), also passing
+    /// each freshly read PTY chunk to `on_chunk` (used by `AuditLog`).
+    pub fn process_output_budget_with_sink(
+        &mut self,
+        budget: Duration,
+        mut on_chunk: impl FnMut(&[u8]),
+    ) -> bool {
         let start = Instant::now();
         let deadline = start + budget;
         let mut bytes = 0usize;
@@ -381,6 +391,7 @@ impl Pane {
             let from = if fresh { 0 } else { self.carry_pos };
             self.carry_pos = 0;
             if fresh {
+                on_chunk(&data);
                 if let Some(rec) = &mut self.recorder {
                     rec.record_output(&data);
                 }

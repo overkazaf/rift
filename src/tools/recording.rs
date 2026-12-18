@@ -47,7 +47,7 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    pub fn start(path: &PathBuf, cols: usize, rows: usize) -> std::io::Result<Self> {
+    pub fn start(path: &Path, cols: usize, rows: usize) -> std::io::Result<Self> {
         Self::start_with_limit(path, cols, rows, DEFAULT_MAX_RECORDING_BYTES)
     }
 

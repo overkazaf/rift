@@ -61,7 +61,7 @@ impl Perform for AnsiHandler<'_> {
             0x07 => self.terminal.bell = true,
             0x08 => self.terminal.backspace(),
             0x09 => self.terminal.tab(),
-            0x0A | 0x0B | 0x0C => self.terminal.linefeed(),
+            0x0A..=0x0C => self.terminal.linefeed(),
             0x0D => self.terminal.carriage_return(),
             0x0E => self.terminal.active_charset = 1, // SO → switch to G1
             0x0F => self.terminal.active_charset = 0, // SI → switch to G0
@@ -193,7 +193,7 @@ impl Perform for AnsiHandler<'_> {
             // DECSCUSR
             ([b' '], 'q') => {
                 t.cursor_style = match arg(ps, 0, 0) {
-                    0 | 1 | 2 => CursorStyle::Block,
+                    0..=2 => CursorStyle::Block,
                     3 | 4 => CursorStyle::Underline,
                     5 | 6 => CursorStyle::Bar,
                     _ => CursorStyle::Block,

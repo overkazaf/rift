@@ -12,7 +12,7 @@
 //!
 //! * [`bridge`]   `rift mcp`: pipes stdin/stdout to the socket.
 //! * [`server`]   Unix socket listener (0600, peer-UID checked), one thread per
-//!                client, newline-delimited JSON-RPC 2.0, rate limited.
+//!   client, newline-delimited JSON-RPC 2.0, rate limited.
 //! * [`protocol`] MCP framing/dispatch; pure, driven by a [`Backend`].
 //! * [`tools`]    Tool/resource definitions and their read-only implementations.
 //! * [`approval`] Race-free state machine behind `run_command` approvals.

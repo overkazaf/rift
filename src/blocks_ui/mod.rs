@@ -77,14 +77,12 @@ impl BlocksUi {
     }
 
     /// Clear selection/hover state (e.g. on tab close, pane close, or tab switch).
-    #[allow(dead_code)]
     pub fn clear_interaction(&mut self) {
         self.selected = None;
         self.hover = None;
     }
 
     /// Remap stored tab indices after closing tab `closed`.
-    #[allow(dead_code)]
     pub fn on_tab_closed(&mut self, closed: usize) {
         if let Some((t, p, b)) = self.selected {
             self.selected = crate::ui::tabbar::remap_after_close(t, closed).map(|nt| (nt, p, b));
@@ -96,7 +94,6 @@ impl BlocksUi {
     }
 
     /// Remap stored tab indices after moving a tab from `from` to `to`.
-    #[allow(dead_code)]
     pub fn on_tab_moved(&mut self, from: usize, to: usize) {
         if let Some((t, p, b)) = self.selected {
             self.selected = Some((crate::ui::tabbar::remap_after_move(t, from, to), p, b));
@@ -185,7 +182,7 @@ pub fn on_mouse_move(app: &mut App) -> bool {
         app.win.blocks_ui.hover = new;
         app.request_redraw();
     }
-    let interactive = hit.as_ref().map_or(false, |h| h.button.is_some() || h.in_gutter || h.in_view_folded);
+    let interactive = hit.as_ref().is_some_and(|h| h.button.is_some() || h.in_gutter || h.in_view_folded);
     if interactive {
         app.set_cursor(winit::window::CursorIcon::Pointer);
     }
@@ -474,8 +471,13 @@ fn run_button(app: &mut App, pane: usize, block: usize, btn: Button) {
                 .and_then(|p| p.terminal.blocks.get(block).map(|b| b.command.clone()));
             match cmd {
                 Some(c) if !c.is_empty() => {
-                    crate::window::selection::copy_to_clipboard(&c);
-                    app.win.blocks_ui.show_toast("Copied command");
+                    let masked = app.secret_mask.mask_cow(&c);
+                    crate::window::selection::copy_to_clipboard(&masked);
+                    app.win.blocks_ui.show_toast(if matches!(masked, std::borrow::Cow::Owned(_)) {
+                        "Copied command (secrets masked)"
+                    } else {
+                        "Copied command"
+                    });
                 }
                 _ => app.win.blocks_ui.show_toast("No command text"),
             }
@@ -523,9 +525,11 @@ fn copy_output(app: &mut App, pane: usize, block: usize) {
         app.win.blocks_ui.show_toast("No output to copy");
         return;
     }
-    let n = out.lines().count();
-    crate::window::selection::copy_to_clipboard(&out);
-    app.win.blocks_ui.show_toast(format!("Copied output \u{00B7} {n} line{}", if n == 1 { "" } else { "s" }));
+    let masked = app.secret_mask.mask_cow(&out);
+    let n = masked.lines().count();
+    crate::window::selection::copy_to_clipboard(&masked);
+    let suffix = if matches!(masked, std::borrow::Cow::Owned(_)) { " (secrets masked)" } else { "" };
+    app.win.blocks_ui.show_toast(format!("Copied output \u{00B7} {n} line{}{suffix}", if n == 1 { "" } else { "s" }));
     app.request_redraw();
 }
 
@@ -568,7 +572,7 @@ pub fn output_text(t: &Terminal, first: usize, last: usize) -> String {
         let row = if line < sb { t.scrollback.get(line) } else { t.grid.get(line - sb) };
         let Some(row) = row else { break };
         let seg: String = crate::terminal::grid::cells_text(row);
-        let wrapped = row.last().map_or(false, |c| c.wrap()) && line != last;
+        let wrapped = row.last().is_some_and(|c| c.wrap()) && line != last;
         if wrapped {
             out.push_str(&seg);
         } else {

@@ -192,6 +192,8 @@ fn backdrop(theme: &Theme, w: usize, h: usize) -> Vec<[f32; 3]> {
 }
 
 /// Compose the final image. `app` is the `app_size()` buffer (0x00RRGGBB);
+type MonoTitleFn<'a> = &'a mut dyn FnMut(&mut [u32], usize, &str, usize, usize, Rgb);
+
 /// returns tightly packed RGBA8.
 pub fn compose(
     geom: &FrameGeom,
@@ -199,7 +201,7 @@ pub fn compose(
     app: &[u32],
     title: &str,
     prop: Option<&PropFont>,
-    mono_title: &mut dyn FnMut(&mut [u32], usize, &str, usize, usize, Rgb),
+    mono_title: MonoTitleFn<'_>,
 ) -> Vec<u8> {
     let (iw, ih) = (geom.img_w, geom.img_h);
     let (aw, ah) = geom.app_size();
@@ -222,8 +224,8 @@ pub fn compose(
                 keep *= 1.0 - a;
             }
             let px = &mut bg[y * iw + x];
-            for k in 0..3 {
-                px[k] *= keep;
+            for ch in px.iter_mut() {
+                *ch *= keep;
             }
         }
     }

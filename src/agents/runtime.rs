@@ -450,6 +450,7 @@ fn update_badge(app: &mut App) {
 // ───────────────────────────── drawing ─────────────────────────────
 
 /// Dock, tab badges and amber pane borders on the output buffer.
+#[allow(clippy::too_many_arguments)]
 pub fn draw(
     reg: &AgentRegistry,
     ui_state: &mut AgentsUi,

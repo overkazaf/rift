@@ -841,9 +841,11 @@ data: [DONE]
 
     #[test]
     fn request_bodies_per_provider() {
-        let mut cfg = LlmConfig::default();
-        cfg.provider = "ollama".into();
-        cfg.api_url = "http://localhost:11434/".into();
+        let mut cfg = LlmConfig {
+            provider: "ollama".into(),
+            api_url: "http://localhost:11434/".into(),
+            ..LlmConfig::default()
+        };
         let msgs = vec![ApiMessage::new("system", "be \"brief\""), ApiMessage::new("user", "hi\n中")];
         let r = build_request(&cfg, &msgs);
         assert_eq!(r.url, "http://localhost:11434/api/chat");

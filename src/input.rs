@@ -554,7 +554,7 @@ fn alt_is_meta(i: &KeyInput, o: &EncodeOpts) -> bool {
 /// so macOS composed characters (a-ring) never leak into Meta chords.
 fn meta_text(i: &KeyInput) -> Option<String> {
     if let Some(t) = text_of(i) {
-        if single_char(&t).map_or(false, |c| c.is_ascii() && !c.is_ascii_control()) {
+        if single_char(&t).is_some_and(|c| c.is_ascii() && !c.is_ascii_control()) {
             return Some(t);
         }
     }
@@ -826,7 +826,7 @@ fn csi_u(code: u32, alts: Option<(Option<u32>, Option<u32>)>, bits: u32, ev: u32
             }
         }
     }
-    let has_text = text.map_or(false, |t| !t.is_empty());
+    let has_text = text.is_some_and(|t| !t.is_empty());
     if bits != 0 || ev != 1 || has_text {
         s.push(';');
         if bits != 0 || ev != 1 {

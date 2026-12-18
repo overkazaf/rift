@@ -207,7 +207,7 @@ pub fn refresh(app: &mut App, now: Instant) {
     if !any_dock_visible && !auto {
         return;
     }
-    let due = app.agents_rt.console.next_refresh.map_or(true, |t| now >= t);
+    let due = app.agents_rt.console.next_refresh.is_none_or(|t| now >= t);
     if !due && !arrived {
         return;
     }
@@ -231,7 +231,7 @@ pub fn refresh(app: &mut App, now: Instant) {
             if let Some(wm) = crate::app::window_ops::wm_in(&app.win, &app.parked, s.uid) {
                 if let Some(pane) = wm.locate_pane(s.uid).and_then(|(ti, pi)| wm.tabs[ti].pane(pi)) {
                     let bytes = pane.act.bytes;
-                    let stale = scan.at.map_or(true, |t| now.saturating_duration_since(t) >= REFRESH_EVERY);
+                    let stale = scan.at.is_none_or(|t| now.saturating_duration_since(t) >= REFRESH_EVERY);
                     if (scan.bytes != bytes || scan.waiting != waiting) && stale || scan.at.is_none() {
                         scan.bytes = bytes;
                         scan.waiting = waiting;

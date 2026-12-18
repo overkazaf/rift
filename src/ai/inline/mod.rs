@@ -273,42 +273,16 @@ impl Default for InlineAi {
 
 // ── Environment helpers ──
 
-/// Any modal overlay that should keep AI hotkeys out of the way. (The
-/// docked chat is deliberately not listed: it can stay open while you work.)
+/// Any modal overlay or transient popover that should keep AI hotkeys out of
+/// the way. Delegates full/blocking modals to `app::overlays::any_modal_open`
+/// as the single source of truth. (The docked chat is deliberately excluded.)
 pub fn overlay_open(app: &App) -> bool {
-    app.win.confirm.visible()
-        || app.win.exec_preview.visible
-        || app.win.timewarp_browser.active
+    crate::app::overlays::any_modal_open(app)
         || app.win.mui.menu.visible
         || app.win.tab_menu.visible
         || app.win.mui.tabs.editor.is_some()
         || app.win.browser.editing
-        || app.win.observer_summary.is_some()
-        || app.win.welcome.visible
-        || app.win.tutorial.visible()
-        || app.workflows.overlay_visible()
-        || app.review.ui.visible
-        || app.win.prefs.visible
-        || app.win.ssh_dialog.visible
-        || app.win.webview_dialog.visible
-        || app.win.compare_view.visible
-        || app.win.command_palette.visible
-        || app.win.search.visible
-        || app.win.file_manager.visible
-        || app.win.git_panel.visible
-        || app.win.cicd.visible
-        || app.win.heatmap.visible
-        || app.win.docker.visible
-        || app.win.network_monitor.visible
-        || app.win.process_tree.visible
-        || app.mcp.overlay.visible
-        || app.win.agents_ui.policy_log.visible
-        || app.win.system_info.visible
-        || app.win.port_dashboard.visible
-        || app.win.regex_playground.visible
-        || app.win.history.visible
         || app.win.autocomplete.visible
-        || crate::ui::kit::gallery::visible()
 }
 
 /// Gate for the inline AI paths (`#`, auto-fix, refine): provider usable AND

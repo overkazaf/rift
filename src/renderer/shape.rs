@@ -113,7 +113,7 @@ impl Shaper {
             return v;
         }
         let v = match self.face(f) {
-            Some(bf) => bf.tables().gsub.map_or(false, |gsub| {
+            Some(bf) => bf.tables().gsub.is_some_and(|gsub| {
                 gsub.features.into_iter().any(|feat| {
                     [b"liga", b"clig", b"calt", b"rlig"]
                         .iter()
@@ -275,10 +275,8 @@ impl Shaper {
             };
             let chars: [char; 62] = {
                 let mut arr = ['a'; 62];
-                let mut idx = 0;
-                for c in ('a'..='z').chain('A'..='Z').chain('0'..='9') {
+                for (idx, c) in ('a'..='z').chain('A'..='Z').chain('0'..='9').enumerate() {
                     arr[idx] = c;
-                    idx += 1;
                 }
                 arr
             };
@@ -315,9 +313,9 @@ impl Shaper {
 
                 let mut inert = true;
                 // Check triples of covered glyphs first (catches `www` immediately).
-                for i in 0..62 {
+                for (i, &ch) in chars.iter().enumerate() {
                     if (covered_mask >> i) & 1 != 0 && !plain(&[i, i, i]) {
-                        log::debug!("alnum triple {}{}{} is not inert", chars[i], chars[i], chars[i]);
+                        log::debug!("alnum triple {ch}{ch}{ch} is not inert");
                         inert = false;
                         break;
                     }

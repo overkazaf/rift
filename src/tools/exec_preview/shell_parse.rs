@@ -235,7 +235,7 @@ impl Parser {
                     self.skel_push("(");
                     // `name ()` function header: drop the name.
                     let mut k = 0;
-                    while self.peek(k).map_or(false, is_blank) {
+                    while self.peek(k).is_some_and(is_blank) {
                         k += 1;
                     }
                     if !cur.words.is_empty() && self.peek(k) == Some(')') {
@@ -314,7 +314,7 @@ impl Parser {
     /// immediately followed by a redirection operator.
     fn digits_then_redirect(&self) -> Option<(u32, usize)> {
         let mut k = 0;
-        while self.peek(k).map_or(false, |c| c.is_ascii_digit()) {
+        while self.peek(k).is_some_and(|c| c.is_ascii_digit()) {
             k += 1;
             if k > 4 {
                 return None;
@@ -389,10 +389,10 @@ impl Parser {
                 _ => {}
             }
         }
-        while self.peek(0).map_or(false, is_blank) {
+        while self.peek(0).is_some_and(is_blank) {
             self.pos += 1;
         }
-        let target = if self.peek(0).map_or(true, |c| is_word_end(c) && c != '<' && c != '>') {
+        let target = if self.peek(0).is_none_or(|c| is_word_end(c) && c != '<' && c != '>') {
             Word::default()
         } else {
             self.parse_word()

@@ -315,6 +315,7 @@ fn draw_strip(cx: &mut Ctx, r: Rect, chrome: Rgb, p: &Player, km: &Keymap) {
 /// Copy `stage` (`sw` wide, `vis_h` rows) into `buf` at (`x`, `y`), clipped
 /// to the buffer, with the two bottom corners rounded by `rad` (anti-aliased
 /// against what is already there).
+#[allow(clippy::too_many_arguments)]
 fn blit_rounded(buf: &mut [u32], w: usize, stage: &[u32], sw: usize, x: usize, y: usize, vis_h: usize, rad: usize) {
     if w == 0 || sw == 0 || vis_h == 0 || x >= w {
         return;
@@ -483,7 +484,7 @@ fn draw_rich(cx: &mut Ctx, r: Rect, segs: &[Seg], draw: bool) -> usize {
     }
     let space = tk.cw;
     let chip_w = |cx: &Ctx, k: &str| cx.kbd_hint_w(k, "").saturating_sub(tk.sp.sm);
-    let lh = caption_lh(&tk);
+    let lh = caption_lh(tk);
     let max_lines = (r.h / lh).max(1);
     let mut used = 0usize;
     let (mut x, mut line) = (r.x, 0usize);

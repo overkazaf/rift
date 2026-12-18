@@ -13,7 +13,8 @@ pub fn detect(dir: &std::path::Path) -> DetectedEnv {
         env_file: dir.join(".env").exists(),
     };
 
-    let checks: &[(&str, &str, Option<(&str, &str)>)] = &[
+    type EnvRule<'a> = (&'a str, &'a str, Option<(&'a str, &'a str)>);
+    let checks: &[EnvRule<'_>] = &[
         ("Cargo.toml", "rust", None),
         (
             "package.json",

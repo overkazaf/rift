@@ -230,6 +230,7 @@ impl Review {
     }
 
     /// Chips (and the toast, when the overlay is closed) over the panes of the active tab.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_chips(
         &mut self,
         wm: &WindowManager,
@@ -326,7 +327,7 @@ mod tests {
         each_theme("review-msg", |b, w, h, f, t| rv.render(b, w, h, f, t));
         rv.ui.view = ViewState::Error("git timed out".into());
         each_theme("review-error", |b, w, h, f, t| rv.render(b, w, h, f, t));
-        rv.ui.view = ViewState::Ready(Box::new(Default::default()));
+        rv.ui.view = ViewState::Ready(Box::default());
         each_theme("review-empty", |b, w, h, f, t| rv.render(b, w, h, f, t));
     }
 }

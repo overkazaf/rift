@@ -36,7 +36,7 @@ impl AliasSuggestor {
                 });
             }
         }
-        self.suggestions.sort_by(|a, b| b.times_used.cmp(&a.times_used));
+        self.suggestions.sort_by_key(|a| std::cmp::Reverse(a.times_used));
         self.suggestions.clone()
     }
 

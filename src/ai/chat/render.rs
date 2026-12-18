@@ -196,6 +196,7 @@ fn pack_rows(widths: &[usize], max_w: usize, gap: usize) -> Vec<Vec<usize>> {
 
 /// Fill `[x, x+w) x [y, y+h)` (y may be negative) clipped to `clip`; corners
 /// that were cut off by the clip are squared so the shape looks continuous.
+#[allow(clippy::too_many_arguments)]
 fn fill_clipped(cx: &mut Ctx, clip: Rect, x: usize, y: isize, w: usize, h: usize, rad: usize, c: Rgb, mask: u8) {
     let top = y.max(clip.y as isize);
     let bot = (y + h as isize).min(clip.bottom() as isize);
@@ -767,11 +768,12 @@ fn build_message_items(
                         wrapped[skip..].to_vec()
                     };
                     out.push(Item::Thinking(preview_lines));
-                } else if let Some(it) = out[start..].iter_mut().rev().find(|i| matches!(i, Item::Text { .. } | Item::Code { .. })) {
-                    match it {
-                        Item::Text { cursor, .. } | Item::Code { cursor, .. } => *cursor = true,
-                        _ => {}
-                    }
+                } else if let Some(Item::Text { cursor, .. } | Item::Code { cursor, .. }) = out[start..]
+                    .iter_mut()
+                    .rev()
+                    .find(|i| matches!(i, Item::Text { .. } | Item::Code { .. }))
+                {
+                    *cursor = true;
                 }
             }
             out.push(Item::Gap(ms.md));
@@ -820,7 +822,7 @@ fn draw_item(
     let right = x0 + inner_w;
     let text_dy = (ms.lh.saturating_sub(ms.ch) / 2) as isize;
     // Blinking caret shared by text and code items.
-    let blink_on = (elapsed * 2.0) as u32 % 2 == 0;
+    let blink_on = ((elapsed * 2.0) as u32).is_multiple_of(2);
     match it {
         Item::Gap(_) => {}
         Item::Thinking(notes) => {

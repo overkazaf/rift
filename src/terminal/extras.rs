@@ -79,7 +79,7 @@ impl Terminal {
     /// 150 ms safety timeout has not elapsed. The renderer / app should skip
     /// presenting a frame while this is true.
     pub fn sync_pending(&self) -> bool {
-        self.sync_output && self.sync_since.map_or(false, |t| t.elapsed() < SYNC_TIMEOUT)
+        self.sync_output && self.sync_since.is_some_and(|t| t.elapsed() < SYNC_TIMEOUT)
     }
 
     /// Time left until a pending synchronized-output frame is force-presented.
@@ -405,7 +405,7 @@ impl Terminal {
                 if params.len() >= 2 {
                     let body = text(&params[1..].join(&b';'));
                     // ConEmu extensions (9;4 progress, 9;9 cwd, ...) are not notifications.
-                    let conemu = body.split(';').next().map_or(false, |h| !h.is_empty() && h.len() <= 2 && h.bytes().all(|b| b.is_ascii_digit()))
+                    let conemu = body.split(';').next().is_some_and(|h| !h.is_empty() && h.len() <= 2 && h.bytes().all(|b| b.is_ascii_digit()))
                         && body.contains(';');
                     if !body.is_empty() && !conemu {
                         self.push_notification(String::new(), body);

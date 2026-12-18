@@ -332,7 +332,7 @@ pub fn chord_of(event: &KeyEvent, m: ModifiersState) -> Option<Chord> {
     let mut key = event.key_without_modifiers();
     // Some platforms report control characters / empty for the unmodified key.
     if let Key::Character(s) = &key {
-        if s.chars().next().map_or(true, |c| (c as u32) < 0x20) {
+        if s.chars().next().is_none_or(|c| (c as u32) < 0x20) {
             key = event.logical_key.clone();
         }
     }

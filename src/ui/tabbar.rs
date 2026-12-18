@@ -364,6 +364,7 @@ fn blend(color: Rgb, base: u32, cov: u32) -> u32 {
 
 /// Draw `text` with one or two cells per char (CJK / emoji aware) at (x, y),
 /// clipped to `clip_x1` and the buffer. Returns the x after the last glyph.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_text(
     buffer: &mut [u32],
     buf_w: usize,
@@ -522,6 +523,7 @@ pub fn editor_rect(tab: (usize, usize), bar_h: usize) -> (usize, usize, usize, u
 }
 
 /// Draw the rename field (with caret and IME preedit) over the tab bar.
+#[allow(clippy::too_many_arguments)]
 pub fn render_editor(
     buffer: &mut [u32],
     buf_w: usize,

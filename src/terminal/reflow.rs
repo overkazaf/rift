@@ -279,7 +279,7 @@ impl Terminal {
             Some(f) if f <= cursor_abs && f < all.len() => f,
             _ => all.len(),
         };
-        while tail > 0 && tail < all.len() && all[tail - 1].last().map_or(false, |c| c.wrap()) {
+        while tail > 0 && tail < all.len() && all[tail - 1].last().is_some_and(|c| c.wrap()) {
             tail -= 1;
         }
 
@@ -307,7 +307,7 @@ impl Terminal {
             }
             let start = i;
             let mut end = i;
-            while end + 1 < all.len() && all[end].last().map_or(false, |c| c.wrap()) {
+            while end + 1 < all.len() && all[end].last().is_some_and(|c| c.wrap()) {
                 end += 1;
             }
             let has_cursor = cursor_abs >= start && cursor_abs <= end;
@@ -333,8 +333,8 @@ impl Terminal {
             }
             units.clear();
             let mut cursor_unit = 0usize;
-            for r in start..=end {
-                let row = &all[r];
+            for (off, row) in all[start..=end].iter().enumerate() {
+                let r = start + off;
                 if has_cursor && r == cursor_abs {
                     let limit = if wrap_next { row.len() } else { cursor_col.min(row.len()) };
                     cursor_unit = units.len() + row[..limit].iter().filter(|c| !c.is_continuation()).count();
@@ -344,8 +344,7 @@ impl Terminal {
                 } else {
                     row.len()
                 };
-                for j in 0..take {
-                    let c = row[j];
+                for (j, &c) in row[..take].iter().enumerate() {
                     if c.is_continuation() {
                         continue;
                     }

@@ -184,7 +184,7 @@ fn commit_text(app: &mut App, text: &str) {
     } else {
         app.win.wm.active_pane_mut().write(bytes);
     }
-    if app.win.wm.process_all_output() {
+    if app.process_all_output() {
         app.win.wm.flush_all_responses();
     }
     app.request_redraw();
@@ -406,6 +406,7 @@ pub fn render_preedit_clipped(
 /// Draw the in-progress composition inline at the terminal cursor, strictly
 /// clipped to the active split `pane_rect` (never bleeding across split
 /// dividers) and hidden when the cursor is scrolled off-screen.
+#[allow(clippy::too_many_arguments)]
 pub fn render_preedit(
     wm: &WindowManager,
     renderer: &mut Renderer,

@@ -44,11 +44,10 @@ fn is_non_interactive(kind: AgentKind, rest: &[String]) -> bool {
             return true;
         }
     }
-    if !sp.non_interactive_flags.is_empty() {
-        if rest.iter().any(|a| a.starts_with('-') && sp.non_interactive_flags.contains(&a.to_ascii_lowercase().as_str())) {
+    if !sp.non_interactive_flags.is_empty()
+        && rest.iter().any(|a| a.starts_with('-') && sp.non_interactive_flags.contains(&a.to_ascii_lowercase().as_str())) {
             return true;
         }
-    }
     false
 }
 

@@ -484,7 +484,7 @@ impl Host {
     }
 
     fn user_text(&mut self, now: Instant) -> Option<String> {
-        let stale = self.user.as_ref().map_or(true, |(t, _)| now.saturating_duration_since(*t) >= RELOAD_EVERY);
+        let stale = self.user.as_ref().is_none_or(|(t, _)| now.saturating_duration_since(*t) >= RELOAD_EVERY);
         if stale {
             let text = read_limited(&self.paths.policy);
             if self.user.as_ref().map(|(_, t)| t) != Some(&text) {
@@ -503,7 +503,7 @@ impl Host {
         let mut repo_hash: Option<String> = None;
         let mut need: Option<TrustNeed> = None;
         if let Some(r) = root {
-            let stale = self.repos.get(r).map_or(true, |f| now.saturating_duration_since(f.checked) >= RELOAD_EVERY);
+            let stale = self.repos.get(r).is_none_or(|f| now.saturating_duration_since(f.checked) >= RELOAD_EVERY);
             if stale {
                 let text = read_limited(&Path::new(r).join(".rift").join("policy.toml"));
                 let hash = text.as_deref().map(|t| policy::sha256_hex(t.as_bytes())).unwrap_or_default();
@@ -942,9 +942,8 @@ fn fire(app: &mut App, uid: usize, pend: Pending, now: Instant) {
         FireCheck::Dismiss(_) => app.win.agents_ui.auto.dismiss(uid, &pend.sig),
         FireCheck::Send(option) => {
             let Some(p) = prompt else { return };
-            match super::console::send_verified(app, uid, &p, option, true) {
-                Ok(()) => finish(app, &s, &pend),
-                Err(_) => {} // the next pass re-evaluates whatever is on screen now
+            if super::console::send_verified(app, uid, &p, option, true).is_ok() {
+                finish(app, &s, &pend);
             }
         }
     }

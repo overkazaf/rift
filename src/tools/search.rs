@@ -346,7 +346,7 @@ impl SearchOverlay {
                     pos.push((i, col, next));
                     col = next;
                 }
-                let wraps = row.last().map_or(false, |c| c.wrap());
+                let wraps = row.last().is_some_and(|c| c.wrap());
                 if !wraps {
                     for col in row.len()..cols {
                         chars.push(' ');
@@ -414,6 +414,7 @@ impl SearchOverlay {
     /// Render the floating find bar anchored at `top_y` (e.g. `tab_bar_height() + 8`)
     /// with optional IME composition `preedit`. Returns the input caret `Rect`
     /// for OS IME candidate-window placement.
+    #[allow(clippy::too_many_arguments)]
     pub fn render_at(
         &self,
         buffer: &mut [u32],

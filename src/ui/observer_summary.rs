@@ -95,6 +95,7 @@ impl ObserverSummaryState {
 }
 
 /// Render the observer summary modal at scroll offset 0 (backwards-compatible entry point).
+#[allow(dead_code)]
 pub fn render(
     buffer: &mut [u32],
     w: usize,

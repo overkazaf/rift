@@ -111,6 +111,7 @@ impl DataDetector {
 pub struct ChartRenderer;
 
 impl ChartRenderer {
+    #[allow(clippy::too_many_arguments)]
     pub fn render_bar(
         buffer: &mut [u32],
         buf_width: usize,
@@ -189,6 +190,7 @@ impl ChartRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render_sparkline(
         buffer: &mut [u32],
         buf_width: usize,

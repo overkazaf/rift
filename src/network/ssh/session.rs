@@ -278,6 +278,7 @@ impl russh::client::Handler for Handler {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn ssh_main(
     config: SshConfig,
     cols: u16,
@@ -295,6 +296,7 @@ async fn ssh_main(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn ssh_run(
     config: SshConfig,
     cols: u16,

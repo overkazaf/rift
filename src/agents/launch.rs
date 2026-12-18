@@ -438,7 +438,7 @@ pub fn grid_steps(cols: usize, rows: usize) -> Vec<GridStep> {
     let (cols, rows) = (cols.max(1), rows.max(1));
     let mut v = vec![GridStep::NewColumn; cols - 1];
     for col in 0..cols {
-        v.extend(std::iter::repeat(GridStep::NewRow { col }).take(rows - 1));
+        v.extend(std::iter::repeat_n(GridStep::NewRow { col }, rows - 1));
     }
     v
 }

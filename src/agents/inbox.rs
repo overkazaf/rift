@@ -109,6 +109,6 @@ mod tests {
         assert!(mine.len() <= MAX_QUEUED);
         assert_eq!(mine.last(), Some(&(BASE + MAX_QUEUED + 9)));
         assert!(mine.windows(2).all(|w| w[1] == w[0] + 1), "order preserved");
-        assert!(drain().into_iter().all(|e| e.pane_id.map_or(true, |p| p < BASE)));
+        assert!(drain().into_iter().all(|e| e.pane_id.is_none_or(|p| p < BASE)));
     }
 }
