@@ -1,0 +1,537 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Rift Architecture Diagram</title>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js" integrity="sha384-ZZ1pncU3bQe8y31yfZdMFdSpttDoPmOZg2wguVK9almUodir1PghgT0eY7Mrty8H" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.2/dist/jspdf.umd.min.js" integrity="sha384-en/ztfPSRkGfME4KIm05joYXynqzUgbsG5nMrj/xEFAHXkeZfO3yMK8QQ+mP7p1/" crossorigin="anonymous"></script>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+    
+    body {
+      font-family: 'JetBrains Mono', 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', monospace;
+      background: #020617;
+      min-height: 100vh;
+      padding: 2rem;
+      color: white;
+    }
+    
+    .container {
+      max-width: 1320px;
+      margin: 0 auto;
+    }
+    
+    .header {
+      margin-bottom: 2rem;
+    }
+    
+    .header-row {
+      display: flex;
+      align-items: center;
+      gap: 1rem;
+      margin-bottom: 0.5rem;
+    }
+    
+    .pulse-dot {
+      width: 12px;
+      height: 12px;
+      background: #22d3ee;
+      border-radius: 50%;
+      animation: pulse 2s infinite;
+    }
+    
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.5; }
+    }
+    
+    h1 {
+      font-size: 1.5rem;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+    }
+    
+    .subtitle {
+      color: #94a3b8;
+      font-size: 0.875rem;
+      margin-left: 1.75rem;
+    }
+    
+    .diagram-container {
+      background: rgba(15, 23, 42, 0.5);
+      border-radius: 1rem;
+      border: 1px solid #1e293b;
+      padding: 1.5rem;
+      overflow-x: auto;
+    }
+    
+    svg {
+      width: 100%;
+      min-width: 1100px;
+      display: block;
+    }
+    
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 1rem;
+      margin-top: 2rem;
+    }
+    
+    .card {
+      background: rgba(15, 23, 42, 0.5);
+      border-radius: 0.75rem;
+      border: 1px solid #1e293b;
+      padding: 1.25rem;
+    }
+    
+    .card-header {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      margin-bottom: 0.75rem;
+    }
+    
+    .card-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+    }
+    
+    .card-dot.cyan { background: #22d3ee; }
+    .card-dot.emerald { background: #34d399; }
+    .card-dot.violet { background: #a78bfa; }
+    .card-dot.amber { background: #fbbf24; }
+    .card-dot.rose { background: #fb7185; }
+    
+    .card h3 {
+      font-size: 0.875rem;
+      font-weight: 600;
+    }
+    
+    .card ul {
+      list-style: none;
+      color: #94a3b8;
+      font-size: 0.75rem;
+    }
+    
+    .card li {
+      margin-bottom: 0.375rem;
+    }
+    
+    .footer {
+      text-align: center;
+      margin-top: 1.5rem;
+      color: #475569;
+      font-size: 0.75rem;
+    }
+
+    .toolbar {
+      display: flex;
+      gap: 0.5rem;
+      margin-left: auto;
+      flex-shrink: 0;
+      align-items: center;
+    }
+    .toolbar-toggle {
+      background: transparent;
+      border: none;
+      color: #475569;
+      cursor: pointer;
+      font-size: 1.25rem;
+      line-height: 1;
+      padding: 0.25rem 0.5rem;
+      border-radius: 0.375rem;
+      transition: color 0.2s, background 0.2s;
+    }
+    .toolbar-toggle:hover { color: #94a3b8; background: rgba(30, 41, 59, 0.5); }
+    .toolbar-actions {
+      display: none;
+      gap: 0.5rem;
+    }
+    .toolbar.expanded .toolbar-actions { display: flex; }
+    .toolbar-actions button {
+      background: rgba(30, 41, 59, 0.8);
+      border: 1px solid #334155;
+      color: #94a3b8;
+      padding: 0.375rem 0.75rem;
+      border-radius: 0.375rem;
+      font-family: inherit;
+      font-size: 0.75rem;
+      cursor: pointer;
+      transition: all 0.2s;
+      white-space: nowrap;
+    }
+    .toolbar-actions button:hover {
+      background: rgba(51, 65, 85, 0.8);
+      color: white;
+      border-color: #475569;
+    }
+
+    @media print {
+      body { background: #020617; padding: 1rem; }
+      .toolbar { display: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container" id="report-container">
+    <!-- Header -->
+    <div class="header">
+      <div class="header-row">
+        <div class="pulse-dot"></div>
+        <h1>Rift 核心架构</h1>
+        <div class="toolbar">
+          <div class="toolbar-actions">
+            <button onclick="copyAsImage(this)">📋 Copy</button>
+            <button onclick="downloadPNG(this)">🖼️ PNG</button>
+            <button onclick="downloadPDF(this)">📄 PDF</button>
+          </div>
+          <button class="toolbar-toggle" onclick="this.parentElement.classList.toggle('expanded')" title="Export options" aria-label="Export options">⋯</button>
+        </div>
+      </div>
+      <p class="subtitle">Rust 终端模拟器 · 单 UI 线程 + 后台线程 · PTY → VT → Grid → CPU/GPU 渲染 · AI 代理操作台 · 内置 MCP</p>
+    </div>
+
+    <!-- Main Diagram -->
+    <div class="diagram-container">
+      <svg viewBox="0 0 1200 860">
+<defs>
+<marker id="arrowhead" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><polygon points="0 0, 10 3.5, 0 7" fill="#64748b" /></marker>
+<pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1e293b" stroke-width="0.5"/></pattern>
+</defs>
+<rect width="100%" height="100%" fill="url(#grid)" />
+<!-- Boundaries -->
+<rect x="170" y="40" width="820" height="770" rx="12" fill="rgba(34, 211, 238, 0.03)" stroke="#22d3ee" stroke-width="1" stroke-dasharray="8,4"/>
+<text x="182" y="56" fill="#22d3ee" font-size="10" font-weight="600">Rift 进程 · 单 crate Rust · v0.5.0</text>
+<rect x="188" y="80" width="194" height="715" rx="8" fill="transparent" stroke="#64748b" stroke-width="1" stroke-dasharray="4,4"/>
+<text x="196" y="789" fill="#94a3b8" font-size="8">后台线程 (std::thread / tokio)</text>
+<rect x="440" y="80" width="532" height="715" rx="8" fill="transparent" stroke="#64748b" stroke-width="1" stroke-dasharray="4,4"/>
+<text x="448" y="93" fill="#94a3b8" font-size="8">UI 主线程 · winit 事件循环 · 唯一修改 App 状态的线程</text>
+<!-- Arrows (behind boxes) -->
+<line x1="150" y1="230" x2="453" y2="230" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<text x="300" y="224" fill="#94a3b8" font-size="8" text-anchor="middle">按键</text>
+<line x1="150" y1="345" x2="203" y2="330" stroke="#94a3b8" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<text x="176" y="318" fill="#94a3b8" font-size="8" text-anchor="middle">PTY</text>
+<line x1="203" y1="430" x2="150" y2="415" stroke="#94a3b8" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="150" y1="530" x2="203" y2="530" stroke="#94a3b8" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<text x="176" y="524" fill="#94a3b8" font-size="8" text-anchor="middle">SSH</text>
+<line x1="150" y1="630" x2="203" y2="630" stroke="#fb7185" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<text x="176" y="624" fill="#94a3b8" font-size="8" text-anchor="middle">JSON-RPC</text>
+<line x1="150" y1="725" x2="203" y2="650" stroke="#fb7185" stroke-width="1.5" stroke-dasharray="5,5" marker-end="url(#arrowhead)"/>
+<text x="160" y="690" fill="#fb7185" font-size="7">hooks</text>
+<line x1="365" y1="130" x2="393" y2="130" stroke="#fb923c" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="365" y1="330" x2="393" y2="330" stroke="#fb923c" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="365" y1="530" x2="393" y2="530" stroke="#fb923c" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="365" y1="630" x2="393" y2="630" stroke="#fb923c" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="365" y1="730" x2="393" y2="730" stroke="#fb923c" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="395" y1="430" x2="367" y2="430" stroke="#fb923c" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="419" y1="130" x2="453" y2="130" stroke="#fb923c" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="419" y1="330" x2="453" y2="330" stroke="#fb923c" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<text x="436" y="324" fill="#94a3b8" font-size="8" text-anchor="middle">字节</text>
+<line x1="419" y1="530" x2="453" y2="530" stroke="#fb923c" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="605" y1="230" x2="628" y2="230" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="780" y1="230" x2="803" y2="230" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<path d="M 880 200 L 880 180 L 421 180" fill="none" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<text x="600" y="176" fill="#94a3b8" font-size="8">编码后字节 → pty-writer / ssh</text>
+<line x1="605" y1="330" x2="628" y2="330" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="780" y1="330" x2="803" y2="330" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<path d="M 805 352 L 792 352 L 792 680 L 770 680 L 770 698" fill="none" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<text x="796" y="670" fill="#94a3b8" font-size="8">可见行</text>
+<line x1="780" y1="730" x2="803" y2="730" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="680" y1="360" x2="560" y2="398" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<text x="640" y="384" fill="#94a3b8" font-size="8" text-anchor="start">活跃度 · 屏幕</text>
+<line x1="605" y1="430" x2="628" y2="430" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<path d="M 530 460 L 530 480 L 880 480 L 880 462" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<text x="640" y="476" fill="#94a3b8" font-size="8">AgentEvent → Review / Workflow</text>
+<line x1="560" y1="460" x2="690" y2="498" stroke="#fb7185" stroke-width="1.5" stroke-dasharray="5,5" marker-end="url(#arrowhead)"/>
+<line x1="605" y1="530" x2="628" y2="530" stroke="#fb7185" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<text x="545" y="578" fill="#94a3b8" font-size="8" text-anchor="middle">run_command 审批</text>
+<path d="M 955 530 L 965 530 L 965 72 L 285 72 L 285 98" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<text x="600" y="68" fill="#94a3b8" font-size="8">AskRequest (经 secret_mask)</text>
+<path d="M 330 100 L 330 62 L 995 62 L 995 110 L 1008 110" fill="none" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<text x="980" y="58" fill="#94a3b8" font-size="8">HTTPS</text>
+<path d="M 955 140 L 985 140 L 985 340 L 1008 340" fill="none" stroke="#a78bfa" stroke-width="1.5" stroke-dasharray="5,5" marker-end="url(#arrowhead)"/>
+<text x="1000" y="290" fill="#94a3b8" font-size="8">load_config</text>
+<path d="M 285 760 L 285 780 L 1095 780 L 1095 742" fill="none" stroke="#a78bfa" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<text x="600" y="776" fill="#94a3b8" font-size="8">git plumbing (临时 index)</text>
+<!-- Components -->
+<rect x="20" y="200" width="130" height="60" rx="6" fill="#0f172a"/>
+<rect x="20" y="200" width="130" height="60" rx="6" fill="rgba(30, 41, 59, 0.5)" stroke="#94a3b8" stroke-width="1.5"/>
+<text x="85.0" y="220" fill="white" font-size="11" font-weight="600" text-anchor="middle">用户</text>
+<text x="85.0" y="235" fill="#94a3b8" font-size="9" text-anchor="middle">键盘 · 鼠标 · IME</text>
+<rect x="20" y="310" width="130" height="140" rx="6" fill="#0f172a"/>
+<rect x="20" y="310" width="130" height="140" rx="6" fill="rgba(30, 41, 59, 0.5)" stroke="#94a3b8" stroke-width="1.5"/>
+<text x="85.0" y="330" fill="white" font-size="11" font-weight="600" text-anchor="middle">子进程</text>
+<text x="85.0" y="345" fill="#94a3b8" font-size="9" text-anchor="middle">shell (zsh/bash/fish)</text>
+<text x="85.0" y="358" fill="#94a3b8" font-size="9" text-anchor="middle">Claude Code · Codex</text>
+<text x="85.0" y="371" fill="#94a3b8" font-size="9" text-anchor="middle">Gemini · agy · Aider</text>
+<text x="85.0" y="384" fill="#94a3b8" font-size="9" text-anchor="middle">+ 自定义代理</text>
+<text x="85.0" y="443" fill="#94a3b8" font-size="7" text-anchor="middle">OSC 133 / 7 / 9 / 777</text>
+<rect x="20" y="500" width="130" height="60" rx="6" fill="#0f172a"/>
+<rect x="20" y="500" width="130" height="60" rx="6" fill="rgba(30, 41, 59, 0.5)" stroke="#94a3b8" stroke-width="1.5"/>
+<text x="85.0" y="520" fill="white" font-size="11" font-weight="600" text-anchor="middle">SSH 远程主机</text>
+<text x="85.0" y="535" fill="#94a3b8" font-size="9" text-anchor="middle">known_hosts 校验</text>
+<rect x="20" y="600" width="130" height="60" rx="6" fill="#0f172a"/>
+<rect x="20" y="600" width="130" height="60" rx="6" fill="rgba(30, 41, 59, 0.5)" stroke="#94a3b8" stroke-width="1.5"/>
+<text x="85.0" y="620" fill="white" font-size="11" font-weight="600" text-anchor="middle">外部 MCP 客户端</text>
+<text x="85.0" y="635" fill="#94a3b8" font-size="9" text-anchor="middle">via `rift mcp` 桥</text>
+<rect x="20" y="700" width="130" height="60" rx="6" fill="#0f172a"/>
+<rect x="20" y="700" width="130" height="60" rx="6" fill="rgba(30, 41, 59, 0.5)" stroke="#94a3b8" stroke-width="1.5"/>
+<text x="85.0" y="720" fill="white" font-size="11" font-weight="600" text-anchor="middle">代理 Hooks</text>
+<text x="85.0" y="735" fill="#94a3b8" font-size="9" text-anchor="middle">`rift agent-event`</text>
+<rect x="205" y="100" width="160" height="60" rx="6" fill="#0f172a"/>
+<rect x="205" y="100" width="160" height="60" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="285.0" y="120" fill="white" font-size="11" font-weight="600" text-anchor="middle">ai::backend</text>
+<text x="285.0" y="135" fill="#94a3b8" font-size="9" text-anchor="middle">SSE / NDJSON 流式</text>
+<rect x="205" y="300" width="160" height="60" rx="6" fill="#0f172a"/>
+<rect x="205" y="300" width="160" height="60" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="285.0" y="320" fill="white" font-size="11" font-weight="600" text-anchor="middle">pty-reader</text>
+<text x="285.0" y="335" fill="#94a3b8" font-size="9" text-anchor="middle">poll · ≤64KB/次</text>
+<rect x="205" y="400" width="160" height="60" rx="6" fill="#0f172a"/>
+<rect x="205" y="400" width="160" height="60" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="285.0" y="420" fill="white" font-size="11" font-weight="600" text-anchor="middle">pty-writer</text>
+<text x="285.0" y="435" fill="#94a3b8" font-size="9" text-anchor="middle">顺序写 · 4MB 高水位</text>
+<rect x="205" y="500" width="160" height="60" rx="6" fill="#0f172a"/>
+<rect x="205" y="500" width="160" height="60" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="285.0" y="520" fill="white" font-size="11" font-weight="600" text-anchor="middle">SSH 会话</text>
+<text x="285.0" y="535" fill="#94a3b8" font-size="9" text-anchor="middle">russh + tokio</text>
+<rect x="205" y="600" width="160" height="60" rx="6" fill="#0f172a"/>
+<rect x="205" y="600" width="160" height="60" rx="6" fill="rgba(136, 19, 55, 0.4)" stroke="#fb7185" stroke-width="1.5"/>
+<text x="285.0" y="620" fill="white" font-size="11" font-weight="600" text-anchor="middle">MCP server</text>
+<text x="285.0" y="635" fill="#94a3b8" font-size="9" text-anchor="middle">Unix socket 0600</text>
+<text x="285.0" y="653" fill="#fb7185" font-size="7" text-anchor="middle">peer-UID 校验 · 限流</text>
+<rect x="205" y="700" width="160" height="60" rx="6" fill="#0f172a"/>
+<rect x="205" y="700" width="160" height="60" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="285.0" y="720" fill="white" font-size="11" font-weight="600" text-anchor="middle">git worker</text>
+<text x="285.0" y="735" fill="#94a3b8" font-size="9" text-anchor="middle">review / gitops · 超时</text>
+<rect x="395" y="100" width="24" height="660" rx="4" fill="#0f172a"/>
+<rect x="395" y="100" width="24" height="660" rx="4" fill="rgba(251, 146, 60, 0.3)" stroke="#fb923c" stroke-width="1"/>
+<text x="411" y="430" fill="#fb923c" font-size="8" text-anchor="middle" transform="rotate(-90 411 430)">mpsc channels + wake::wake() · 空闲零轮询</text>
+<rect x="455" y="100" width="500" height="60" rx="6" fill="#0f172a"/>
+<rect x="455" y="100" width="500" height="60" rx="6" fill="rgba(8, 51, 68, 0.4)" stroke="#22d3ee" stroke-width="1.5"/>
+<text x="705.0" y="120" fill="white" font-size="11" font-weight="600" text-anchor="middle">App · ApplicationHandler</text>
+<text x="705.0" y="135" fill="#94a3b8" font-size="9" text-anchor="middle">about_to_wait: mcp → update → review → workflow → agents → 各 Pane 按时间预算解析 → redraw</text>
+<rect x="455" y="200" width="150" height="60" rx="6" fill="#0f172a"/>
+<rect x="455" y="200" width="150" height="60" rx="6" fill="rgba(8, 51, 68, 0.4)" stroke="#22d3ee" stroke-width="1.5"/>
+<text x="530.0" y="220" fill="white" font-size="11" font-weight="600" text-anchor="middle">输入分层</text>
+<text x="530.0" y="235" fill="#94a3b8" font-size="9" text-anchor="middle">overlay › keymap › AI</text>
+<rect x="630" y="200" width="150" height="60" rx="6" fill="#0f172a"/>
+<rect x="630" y="200" width="150" height="60" rx="6" fill="rgba(136, 19, 55, 0.4)" stroke="#fb7185" stroke-width="1.5"/>
+<text x="705.0" y="220" fill="white" font-size="11" font-weight="600" text-anchor="middle">Exec Preview</text>
+<text x="705.0" y="235" fill="#94a3b8" font-size="9" text-anchor="middle">危险命令回车拦截</text>
+<rect x="805" y="200" width="150" height="60" rx="6" fill="#0f172a"/>
+<rect x="805" y="200" width="150" height="60" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="880.0" y="220" fill="white" font-size="11" font-weight="600" text-anchor="middle">input.rs 编码</text>
+<text x="880.0" y="235" fill="#94a3b8" font-size="9" text-anchor="middle">xterm / kitty 协议</text>
+<rect x="455" y="300" width="150" height="60" rx="6" fill="#0f172a"/>
+<rect x="455" y="300" width="150" height="60" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="530.0" y="320" fill="white" font-size="11" font-weight="600" text-anchor="middle">WindowManager</text>
+<text x="530.0" y="335" fill="#94a3b8" font-size="9" text-anchor="middle">Tab · PaneNode 分屏树</text>
+<rect x="630" y="300" width="150" height="60" rx="6" fill="#0f172a"/>
+<rect x="630" y="300" width="150" height="60" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="705.0" y="320" fill="white" font-size="11" font-weight="600" text-anchor="middle">Pane</text>
+<text x="705.0" y="335" fill="#94a3b8" font-size="9" text-anchor="middle">PtyKind: Local·Ssh·Inert</text>
+<rect x="805" y="300" width="150" height="60" rx="6" fill="#0f172a"/>
+<rect x="805" y="300" width="150" height="60" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="880.0" y="320" fill="white" font-size="11" font-weight="600" text-anchor="middle">Terminal</text>
+<text x="880.0" y="335" fill="#94a3b8" font-size="9" text-anchor="middle">vte · Grid · scrollback</text>
+<rect x="455" y="400" width="150" height="60" rx="6" fill="#0f172a"/>
+<rect x="455" y="400" width="150" height="60" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="530.0" y="420" fill="white" font-size="11" font-weight="600" text-anchor="middle">AgentRegistry</text>
+<text x="530.0" y="435" fill="#94a3b8" font-size="9" text-anchor="middle">Mission Control · 状态推导</text>
+<rect x="630" y="400" width="150" height="60" rx="6" fill="#0f172a"/>
+<rect x="630" y="400" width="150" height="60" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="705.0" y="420" fill="white" font-size="11" font-weight="600" text-anchor="middle">Review</text>
+<text x="705.0" y="435" fill="#94a3b8" font-size="9" text-anchor="middle">git 检查点 · 每轮 diff</text>
+<rect x="805" y="400" width="150" height="60" rx="6" fill="#0f172a"/>
+<rect x="805" y="400" width="150" height="60" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="880.0" y="420" fill="white" font-size="11" font-weight="600" text-anchor="middle">Workflow</text>
+<text x="880.0" y="435" fill="#94a3b8" font-size="9" text-anchor="middle">Best-of-N · 写审 · 修测试</text>
+<rect x="455" y="500" width="150" height="60" rx="6" fill="#0f172a"/>
+<rect x="455" y="500" width="150" height="60" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="530.0" y="520" fill="white" font-size="11" font-weight="600" text-anchor="middle">MCP host</text>
+<text x="530.0" y="535" fill="#94a3b8" font-size="9" text-anchor="middle">Job 队列 · 只读工具</text>
+<rect x="630" y="500" width="150" height="60" rx="6" fill="#0f172a"/>
+<rect x="630" y="500" width="150" height="60" rx="6" fill="rgba(136, 19, 55, 0.4)" stroke="#fb7185" stroke-width="1.5"/>
+<text x="705.0" y="520" fill="white" font-size="11" font-weight="600" text-anchor="middle">Autopilot / 审批</text>
+<text x="705.0" y="535" fill="#94a3b8" font-size="9" text-anchor="middle">policy.toml · 倒计时</text>
+<rect x="805" y="500" width="150" height="60" rx="6" fill="#0f172a"/>
+<rect x="805" y="500" width="150" height="60" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="880.0" y="520" fill="white" font-size="11" font-weight="600" text-anchor="middle">AI Hub</text>
+<text x="880.0" y="535" fill="#94a3b8" font-size="9" text-anchor="middle">chat · inline · # NL · 修复</text>
+<rect x="455" y="600" width="150" height="60" rx="6" fill="#0f172a"/>
+<rect x="455" y="600" width="150" height="60" rx="6" fill="rgba(136, 19, 55, 0.4)" stroke="#fb7185" stroke-width="1.5"/>
+<text x="530.0" y="620" fill="white" font-size="11" font-weight="600" text-anchor="middle">secret_mask</text>
+<text x="530.0" y="635" fill="#94a3b8" font-size="9" text-anchor="middle">外发脱敏 · 尺寸上限</text>
+<rect x="630" y="600" width="150" height="60" rx="6" fill="#0f172a"/>
+<rect x="630" y="600" width="150" height="60" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="705.0" y="620" fill="white" font-size="11" font-weight="600" text-anchor="middle">Tools ×30+</text>
+<text x="705.0" y="635" fill="#94a3b8" font-size="9" text-anchor="middle">搜索·HUD·TimeWarp·会话</text>
+<rect x="805" y="600" width="150" height="60" rx="6" fill="#0f172a"/>
+<rect x="805" y="600" width="150" height="60" rx="6" fill="rgba(8, 51, 68, 0.4)" stroke="#22d3ee" stroke-width="1.5"/>
+<text x="880.0" y="620" fill="white" font-size="11" font-weight="600" text-anchor="middle">UI · blocks_ui</text>
+<text x="880.0" y="635" fill="#94a3b8" font-size="9" text-anchor="middle">标签栏 · 弹窗 · 命令块</text>
+<rect x="455" y="700" width="325" height="60" rx="6" fill="#0f172a"/>
+<rect x="455" y="700" width="325" height="60" rx="6" fill="rgba(8, 51, 68, 0.4)" stroke="#22d3ee" stroke-width="1.5"/>
+<text x="617.5" y="720" fill="white" font-size="11" font-weight="600" text-anchor="middle">Renderer</text>
+<text x="617.5" y="735" fill="#94a3b8" font-size="9" text-anchor="middle">font · rustybuzz · atlas · cells</text>
+<text x="617.5" y="753" fill="#22d3ee" font-size="7" text-anchor="middle">CPU softbuffer 脏区  |  wgpu 实例化 + WGSL 特效</text>
+<rect x="805" y="700" width="150" height="60" rx="6" fill="#0f172a"/>
+<rect x="805" y="700" width="150" height="60" rx="6" fill="rgba(8, 51, 68, 0.4)" stroke="#22d3ee" stroke-width="1.5"/>
+<text x="880.0" y="720" fill="white" font-size="11" font-weight="600" text-anchor="middle">OS 窗口</text>
+<text x="880.0" y="735" fill="#94a3b8" font-size="9" text-anchor="middle">winit · present</text>
+<rect x="1010" y="70" width="170" height="90" rx="6" fill="#0f172a"/>
+<rect x="1010" y="70" width="170" height="90" rx="6" fill="rgba(120, 53, 15, 0.3)" stroke="#fbbf24" stroke-width="1.5"/>
+<text x="1095.0" y="90" fill="white" font-size="11" font-weight="600" text-anchor="middle">LLM 服务</text>
+<text x="1095.0" y="105" fill="#94a3b8" font-size="9" text-anchor="middle">云端 API (需同意)</text>
+<text x="1095.0" y="118" fill="#94a3b8" font-size="9" text-anchor="middle">本地 Ollama · LM Studio</text>
+<text x="1095.0" y="131" fill="#94a3b8" font-size="9" text-anchor="middle">llama.cpp · Jan · vLLM</text>
+<text x="1095.0" y="153" fill="#fbbf24" font-size="7" text-anchor="middle">隐私账本统计外发字节</text>
+<rect x="1010" y="300" width="170" height="100" rx="6" fill="#0f172a"/>
+<rect x="1010" y="300" width="170" height="100" rx="6" fill="rgba(76, 29, 149, 0.4)" stroke="#a78bfa" stroke-width="1.5"/>
+<text x="1095.0" y="320" fill="white" font-size="11" font-weight="600" text-anchor="middle">~/.config/rift</text>
+<text x="1095.0" y="335" fill="#94a3b8" font-size="9" text-anchor="middle">config.toml · [llm] · [mcp]</text>
+<text x="1095.0" y="348" fill="#94a3b8" font-size="9" text-anchor="middle">session.json 多窗口会话</text>
+<text x="1095.0" y="361" fill="#94a3b8" font-size="9" text-anchor="middle">policy.toml · workflows.toml</text>
+<text x="1095.0" y="393" fill="#a78bfa" font-size="7" text-anchor="middle">手写 TOML / JSON 解析</text>
+<rect x="1010" y="660" width="170" height="80" rx="6" fill="#0f172a"/>
+<rect x="1010" y="660" width="170" height="80" rx="6" fill="rgba(76, 29, 149, 0.4)" stroke="#a78bfa" stroke-width="1.5"/>
+<text x="1095.0" y="680" fill="white" font-size="11" font-weight="600" text-anchor="middle">Git 仓库</text>
+<text x="1095.0" y="695" fill="#94a3b8" font-size="9" text-anchor="middle">worktree (Best-of-N)</text>
+<text x="1095.0" y="708" fill="#94a3b8" font-size="9" text-anchor="middle">tree 对象检查点</text>
+<text x="1095.0" y="733" fill="#a78bfa" font-size="7" text-anchor="middle">不碰用户 index / stash</text>
+<!-- Legend -->
+<text x="20" y="840" fill="white" font-size="10" font-weight="600">Legend</text>
+<rect x="90" y="831" width="16" height="10" rx="2" fill="rgba(8, 51, 68, 0.4)" stroke="#22d3ee" stroke-width="1"/>
+<text x="112" y="839" fill="#94a3b8" font-size="8">UI / 渲染</text>
+<rect x="215" y="831" width="16" height="10" rx="2" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1"/>
+<text x="237" y="839" fill="#94a3b8" font-size="8">核心 / 功能模块</text>
+<rect x="340" y="831" width="16" height="10" rx="2" fill="rgba(136, 19, 55, 0.4)" stroke="#fb7185" stroke-width="1"/>
+<text x="362" y="839" fill="#94a3b8" font-size="8">安全边界</text>
+<rect x="465" y="831" width="16" height="10" rx="2" fill="rgba(76, 29, 149, 0.4)" stroke="#a78bfa" stroke-width="1"/>
+<text x="487" y="839" fill="#94a3b8" font-size="8">持久化</text>
+<rect x="590" y="831" width="16" height="10" rx="2" fill="rgba(120, 53, 15, 0.3)" stroke="#fbbf24" stroke-width="1"/>
+<text x="612" y="839" fill="#94a3b8" font-size="8">外部服务</text>
+<rect x="715" y="831" width="16" height="10" rx="2" fill="rgba(251, 146, 60, 0.3)" stroke="#fb923c" stroke-width="1"/>
+<text x="737" y="839" fill="#94a3b8" font-size="8">跨线程通道</text>
+<rect x="840" y="831" width="16" height="10" rx="2" fill="rgba(30, 41, 59, 0.5)" stroke="#94a3b8" stroke-width="1"/>
+<text x="862" y="839" fill="#94a3b8" font-size="8">外部参与者</text>
+<line x1="965" y1="836" x2="981" y2="836" stroke="#fb7185" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="987" y="839" fill="#94a3b8" font-size="8">审批 / Hook 流</text>
+</svg>
+    </div>
+
+    <!-- Info Cards -->
+    <div class="cards">
+      <div class="card">
+        <div class="card-header">
+          <div class="card-dot cyan"></div>
+          <h3>线程模型与背压</h3>
+        </div>
+        <ul>
+          <li>• UI 主线程独占 App 状态，后台结果经 channel + wake() 回传</li>
+          <li>• pty-reader 有界 channel (~4MB/pane) → 内核缓冲 → 子进程自然限流</li>
+          <li>• pty-writer 独立线程，输入永不阻塞 UI；超 4MB 丢弃并 Toast</li>
+          <li>• 解析按时间预算分片 (carry/backlog)，渲染按 8ms 帧间隔节流</li>
+        </ul>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div class="card-dot rose"></div>
+          <h3>安全边界</h3>
+        </div>
+        <ul>
+          <li>• Exec Preview：危险命令在回车前拦截，Critical 需输入 yes</li>
+          <li>• MCP：socket 0600 + peer-UID 校验 + 限流；run_command 必须审批</li>
+          <li>• Autopilot：policy.toml 规则 + 安全引擎严重度下限，可取消倒计时</li>
+          <li>• secret_mask 对外发内容脱敏；Review 回滚限定在仓库根目录内</li>
+        </ul>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div class="card-dot emerald"></div>
+          <h3>AI 代理操作台</h3>
+        </div>
+        <ul>
+          <li>• AgentRegistry 融合 OSC / hook / 前台进程 / 屏幕模式推导状态</li>
+          <li>• AgentEvent: TurnStarted · NeedsUser · TurnFinished · Exited</li>
+          <li>• Review 每轮 git tree 快照并 diff；Workflow 编排多代理</li>
+          <li>• 纯函数状态机 + 显式 Instant，可用合成时间线单测</li>
+        </ul>
+      </div>
+    </div>
+
+    <!-- Footer -->
+    <p class="footer">
+      Rift v0.5.0 • ~130k LOC • 特性: gpu (默认) · webview · plugins • 详见 ARCHITECTURE.md
+    </p>
+  </div>
+
+  <script>
+    async function copyAsImage(btn) {
+      const orig = btn.textContent;
+      try {
+        const el = document.getElementById('report-container');
+        const r = el.getBoundingClientRect();
+        const pad = 32;
+        const canvas = await html2canvas(document.body, { backgroundColor: '#020617', scale: 2, useCORS: true, ignoreElements: (e) => e.classList && e.classList.contains('toolbar'), x: r.left + window.scrollX - pad, y: r.top + window.scrollY - pad, width: r.width + pad * 2, height: r.height + pad * 2 });
+        const blob = await new Promise(r => canvas.toBlob(r, 'image/png'));
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+        btn.textContent = '✓ Copied!';
+      } catch (e) {
+        btn.textContent = '✗ Failed';
+      }
+      setTimeout(() => btn.textContent = orig, 2000);
+    }
+
+    async function downloadPNG(btn) {
+      const orig = btn.textContent;
+      btn.textContent = '⏳ ...';
+      try {
+        const el = document.getElementById('report-container');
+        const r = el.getBoundingClientRect();
+        const pad = 32;
+        const canvas = await html2canvas(document.body, { backgroundColor: '#020617', scale: 2, useCORS: true, ignoreElements: (e) => e.classList && e.classList.contains('toolbar'), x: r.left + window.scrollX - pad, y: r.top + window.scrollY - pad, width: r.width + pad * 2, height: r.height + pad * 2 });
+        const link = document.createElement('a');
+        link.download = 'rift-architecture.png';
+        link.href = canvas.toDataURL('image/png');
+        link.click();
+        btn.textContent = '✓ Done!';
+      } catch (e) {
+        btn.textContent = '✗ Failed';
+      }
+      setTimeout(() => btn.textContent = orig, 2000);
+    }
+
+    async function downloadPDF(btn) {
+      const orig = btn.textContent;
+      btn.textContent = '⏳ ...';
+      try {
+        const el = document.getElementById('report-container');
+        const r = el.getBoundingClientRect();
+        const pad = 32;
+        const canvas = await html2canvas(document.body, { backgroundColor: '#020617', scale: 2, useCORS: true, ignoreElements: (e) => e.classList && e.classList.contains('toolbar'), x: r.left + window.scrollX - pad, y: r.top + window.scrollY - pad, width: r.width + pad * 2, height: r.height + pad * 2 });
+        const imgData = canvas.toDataURL('image/png');
+        const { jsPDF } = window.jspdf;
+        const orientation = canvas.width > canvas.height ? 'landscape' : 'portrait';
+        const pdf = new jsPDF({ orientation, unit: 'px', format: [canvas.width, canvas.height], hotfixes: ['px_scaling'] });
+        pdf.addImage(imgData, 'PNG', 0, 0, canvas.width, canvas.height);
+        pdf.save('rift-architecture.pdf');
+        btn.textContent = '✓ Done!';
+      } catch (e) {
+        btn.textContent = '✗ Failed';
+      }
+      setTimeout(() => btn.textContent = orig, 2000);
+    }
+  </script>
+</body>
+</html>
