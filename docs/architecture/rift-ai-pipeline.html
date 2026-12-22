@@ -1,0 +1,492 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Rift 本地优先 AI 子系统架构</title>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js" integrity="sha384-ZZ1pncU3bQe8y31yfZdMFdSpttDoPmOZg2wguVK9almUodir1PghgT0eY7Mrty8H" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.2/dist/jspdf.umd.min.js" integrity="sha384-en/ztfPSRkGfME4KIm05joYXynqzUgbsG5nMrj/xEFAHXkeZfO3yMK8QQ+mP7p1/" crossorigin="anonymous"></script>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+    
+    body {
+      font-family: 'JetBrains Mono', 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', monospace;
+      background: #020617;
+      min-height: 100vh;
+      padding: 2rem;
+      color: white;
+    }
+    
+    .container {
+      max-width: 1320px;
+      margin: 0 auto;
+    }
+    
+    .header {
+      margin-bottom: 2rem;
+    }
+    
+    .header-row {
+      display: flex;
+      align-items: center;
+      gap: 1rem;
+      margin-bottom: 0.5rem;
+    }
+    
+    .pulse-dot {
+      width: 12px;
+      height: 12px;
+      background: #22d3ee;
+      border-radius: 50%;
+      animation: pulse 2s infinite;
+    }
+    
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.5; }
+    }
+    
+    h1 {
+      font-size: 1.5rem;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+    }
+    
+    .subtitle {
+      color: #94a3b8;
+      font-size: 0.875rem;
+      margin-left: 1.75rem;
+    }
+    
+    .diagram-container {
+      background: rgba(15, 23, 42, 0.5);
+      border-radius: 1rem;
+      border: 1px solid #1e293b;
+      padding: 1.5rem;
+      overflow-x: auto;
+    }
+    
+    svg {
+      width: 100%;
+      min-width: 1100px;
+      display: block;
+    }
+    
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 1rem;
+      margin-top: 2rem;
+    }
+    
+    .card {
+      background: rgba(15, 23, 42, 0.5);
+      border-radius: 0.75rem;
+      border: 1px solid #1e293b;
+      padding: 1.25rem;
+    }
+    
+    .card-header {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      margin-bottom: 0.75rem;
+    }
+    
+    .card-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+    }
+    
+    .card-dot.cyan { background: #22d3ee; }
+    .card-dot.emerald { background: #34d399; }
+    .card-dot.violet { background: #a78bfa; }
+    .card-dot.amber { background: #fbbf24; }
+    .card-dot.rose { background: #fb7185; }
+    
+    .card h3 {
+      font-size: 0.875rem;
+      font-weight: 600;
+    }
+    
+    .card ul {
+      list-style: none;
+      color: #94a3b8;
+      font-size: 0.75rem;
+    }
+    
+    .card li {
+      margin-bottom: 0.375rem;
+    }
+    
+    .footer {
+      text-align: center;
+      margin-top: 1.5rem;
+      color: #475569;
+      font-size: 0.75rem;
+    }
+
+    .toolbar {
+      display: flex;
+      gap: 0.5rem;
+      margin-left: auto;
+      flex-shrink: 0;
+      align-items: center;
+    }
+    .toolbar-toggle {
+      background: transparent;
+      border: none;
+      color: #475569;
+      cursor: pointer;
+      font-size: 1.25rem;
+      line-height: 1;
+      padding: 0.25rem 0.5rem;
+      border-radius: 0.375rem;
+      transition: color 0.2s, background 0.2s;
+    }
+    .toolbar-toggle:hover { color: #94a3b8; background: rgba(30, 41, 59, 0.5); }
+    .toolbar-actions {
+      display: none;
+      gap: 0.5rem;
+    }
+    .toolbar.expanded .toolbar-actions { display: flex; }
+    .toolbar-actions button {
+      background: rgba(30, 41, 59, 0.8);
+      border: 1px solid #334155;
+      color: #94a3b8;
+      padding: 0.375rem 0.75rem;
+      border-radius: 0.375rem;
+      font-family: inherit;
+      font-size: 0.75rem;
+      cursor: pointer;
+      transition: all 0.2s;
+      white-space: nowrap;
+    }
+    .toolbar-actions button:hover {
+      background: rgba(51, 65, 85, 0.8);
+      color: white;
+      border-color: #475569;
+    }
+
+    @media print {
+      body { background: #020617; padding: 1rem; }
+      .toolbar { display: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container" id="report-container">
+    <!-- Header -->
+    <div class="header">
+      <div class="header-row">
+        <div class="pulse-dot"></div>
+        <h1>Rift 本地优先 AI 子系统架构</h1>
+        <div class="toolbar">
+          <div class="toolbar-actions">
+            <button onclick="copyAsImage(this)">📋 Copy</button>
+            <button onclick="downloadPNG(this)">🖼️ PNG</button>
+            <button onclick="downloadPDF(this)">📄 PDF</button>
+          </div>
+          <button class="toolbar-toggle" onclick="this.parentElement.classList.toggle('expanded')" title="Export options" aria-label="Export options">⋯</button>
+        </div>
+      </div>
+      <p class="subtitle">src/ai/ —— 统一 AskRequest 入口、功能级本地优先路由、云端同意与脱敏双门禁、隐私字节账本与流式侧栏</p>
+    </div>
+
+    <!-- Main Diagram -->
+    <div class="diagram-container">
+      <svg viewBox="0 0 1220 740">
+<defs>
+<marker id="arrowhead" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><polygon points="0 0, 10 3.5, 0 7" fill="#64748b" /></marker>
+<pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1e293b" stroke-width="0.5"/></pattern>
+</defs>
+<rect width="100%" height="100%" fill="url(#grid)" />
+<!-- Boundaries -->
+<rect x="20" y="40" width="260" height="635" rx="12" fill="transparent" stroke="#22d3ee" stroke-width="1" stroke-dasharray="8,4"/>
+<text x="32" y="56" fill="#22d3ee" font-size="9" font-weight="600">UI 触发入口 (随处可问)</text>
+<rect x="305" y="40" width="645" height="635" rx="12" fill="transparent" stroke="#34d399" stroke-width="1" stroke-dasharray="8,4"/>
+<text x="317" y="56" fill="#34d399" font-size="9" font-weight="600">AI 调度、路由与隐私边界 (src/ai/)</text>
+<rect x="975" y="40" width="225" height="635" rx="12" fill="transparent" stroke="#fbbf24" stroke-width="1" stroke-dasharray="8,4"/>
+<text x="987" y="56" fill="#fbbf24" font-size="9" font-weight="600">模型后端与持久化</text>
+<!-- Arrows (behind boxes) -->
+<line x1="260" y1="112" x2="290" y2="112" stroke="#22d3ee" stroke-width="1.5"/>
+<line x1="260" y1="217" x2="290" y2="217" stroke="#22d3ee" stroke-width="1.5"/>
+<line x1="260" y1="322" x2="290" y2="322" stroke="#22d3ee" stroke-width="1.5"/>
+<line x1="260" y1="427" x2="290" y2="427" stroke="#22d3ee" stroke-width="1.5"/>
+<line x1="260" y1="532" x2="290" y2="532" stroke="#22d3ee" stroke-width="1.5"/>
+<path d="M 290 112 L 290 532" fill="none" stroke="#22d3ee" stroke-width="1.5"/>
+<line x1="290" y1="115" x2="323" y2="115" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<path d="M 260 427 L 290 427" fill="none" stroke="#22d3ee" stroke-width="1.5"/>
+<line x1="605" y1="115" x2="638" y2="115" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="465" y1="155" x2="465" y2="193" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="638" y1="242" x2="607" y2="242" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="465" y1="290" x2="465" y2="328" stroke="#fb7185" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="605" y1="377" x2="638" y2="377" stroke="#fb7185" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="465" y1="425" x2="465" y2="453" stroke="#fb923c" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="785" y1="425" x2="785" y2="453" stroke="#fb923c" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="465" y1="479" x2="465" y2="508" stroke="#fb923c" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="785" y1="508" x2="785" y2="479" stroke="#fb923c" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="605" y1="580" x2="638" y2="580" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<path d="M 930 230 L 962 230 L 962 145 L 993 145" fill="none" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<path d="M 560 650 L 560 665 L 960 665 L 960 320 L 993 320" fill="none" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<path d="M 960 320 L 960 185 L 993 185" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="930" y1="560" x2="993" y2="490" stroke="#a78bfa" stroke-width="1.5" stroke-dasharray="5,5" marker-end="url(#arrowhead)"/>
+<path d="M 930 390 L 952 390 L 952 610 L 993 610" fill="none" stroke="#a78bfa" stroke-width="1.5" stroke-dasharray="5,5" marker-end="url(#arrowhead)"/>
+<!-- Components -->
+<rect x="40" y="75" width="220" height="75" rx="6" fill="#0f172a"/>
+<rect x="40" y="75" width="220" height="75" rx="6" fill="rgba(8, 51, 68, 0.4)" stroke="#22d3ee" stroke-width="1.5"/>
+<text x="150.0" y="94" fill="white" font-size="11" font-weight="600" text-anchor="middle">Cmd+K 浮层 (inline/)</text>
+<text x="150.0" y="109" fill="#94a3b8" font-size="9" text-anchor="middle">就近锚定选区 / 悬停块 / 末块</text>
+<text x="150.0" y="122" fill="#94a3b8" font-size="9" text-anchor="middle">回车经 hub::ask 发送</text>
+<text x="150.0" y="143" fill="#22d3ee" font-size="7" text-anchor="middle">inline/context.rs 自动装配上下文</text>
+<rect x="40" y="180" width="220" height="75" rx="6" fill="#0f172a"/>
+<rect x="40" y="180" width="220" height="75" rx="6" fill="rgba(8, 51, 68, 0.4)" stroke="#22d3ee" stroke-width="1.5"/>
+<text x="150.0" y="199" fill="white" font-size="11" font-weight="600" text-anchor="middle">主动报错修复 (inline/fix)</text>
+<text x="150.0" y="214" fill="#94a3b8" font-size="9" text-anchor="middle">OSC 133 非零退出自动触发</text>
+<text x="150.0" y="227" fill="#94a3b8" font-size="9" text-anchor="middle">提示栏 Tab 填入 · Esc 忽略</text>
+<text x="150.0" y="248" fill="#22d3ee" font-size="7" text-anchor="middle">后台非流式请求，不打断输入</text>
+<rect x="40" y="285" width="220" height="75" rx="6" fill="#0f172a"/>
+<rect x="40" y="285" width="220" height="75" rx="6" fill="rgba(8, 51, 68, 0.4)" stroke="#22d3ee" stroke-width="1.5"/>
+<text x="150.0" y="304" fill="white" font-size="11" font-weight="600" text-anchor="middle"># 自然语言命令 (inline/nl)</text>
+<text x="150.0" y="319" fill="#94a3b8" font-size="9" text-anchor="middle">拦截 `# ...` 回车</text>
+<text x="150.0" y="332" fill="#94a3b8" font-size="9" text-anchor="middle">擦除原行并回填命令 (永不自执行)</text>
+<text x="150.0" y="353" fill="#22d3ee" font-size="7" text-anchor="middle">用户确认后自行回车</text>
+<rect x="40" y="390" width="220" height="75" rx="6" fill="#0f172a"/>
+<rect x="40" y="390" width="220" height="75" rx="6" fill="rgba(8, 51, 68, 0.4)" stroke="#22d3ee" stroke-width="1.5"/>
+<text x="150.0" y="409" fill="white" font-size="11" font-weight="600" text-anchor="middle">停靠聊天侧栏 (ai/chat/)</text>
+<text x="150.0" y="424" fill="#94a3b8" font-size="9" text-anchor="middle">窗口最右停靠 · 浏览器让位</text>
+<text x="150.0" y="437" fill="#94a3b8" font-size="9" text-anchor="middle">Markdown + CJK 折行 · 多行输入</text>
+<text x="150.0" y="458" fill="#22d3ee" font-size="7" text-anchor="middle">支持右键菜单 / 块工具栏 / 面板 ?</text>
+<rect x="40" y="495" width="220" height="75" rx="6" fill="#0f172a"/>
+<rect x="40" y="495" width="220" height="75" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="150.0" y="514" fill="white" font-size="11" font-weight="600" text-anchor="middle">环境智能体</text>
+<text x="150.0" y="529" fill="#94a3b8" font-size="9" text-anchor="middle">observer · advisor</text>
+<text x="150.0" y="542" fill="#94a3b8" font-size="9" text-anchor="middle">autocomplete · profile · knowledge</text>
+<text x="150.0" y="563" fill="#34d399" font-size="7" text-anchor="middle">按用户画像与知识库增强</text>
+<rect x="40" y="595" width="220" height="60" rx="6" fill="#0f172a"/>
+<rect x="40" y="595" width="220" height="60" rx="6" fill="rgba(30, 41, 59, 0.5)" stroke="#94a3b8" stroke-width="1.5"/>
+<text x="150.0" y="614" fill="white" font-size="11" font-weight="600" text-anchor="middle">用户 / 终端上下文</text>
+<text x="150.0" y="629" fill="#94a3b8" font-size="9" text-anchor="middle">屏幕文本 · 失败块 · CWD · Git</text>
+<rect x="325" y="75" width="280" height="80" rx="6" fill="#0f172a"/>
+<rect x="325" y="75" width="280" height="80" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="465.0" y="94" fill="white" font-size="11" font-weight="600" text-anchor="middle">ai::hub::ask(AskRequest)</text>
+<text x="465.0" y="109" fill="#94a3b8" font-size="9" text-anchor="middle">全应用唯一“询问 AI”入口</text>
+<text x="465.0" y="122" fill="#94a3b8" font-size="9" text-anchor="middle">调用方不直接耦合 ChatUi 状态</text>
+<text x="465.0" y="148" fill="#34d399" font-size="7" text-anchor="middle">统一注入 context.rs 上下文</text>
+<rect x="640" y="75" width="290" height="80" rx="6" fill="#0f172a"/>
+<rect x="640" y="75" width="290" height="80" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="785.0" y="94" fill="white" font-size="11" font-weight="600" text-anchor="middle">LlmManager (ai/mod.rs)</text>
+<text x="785.0" y="109" fill="#94a3b8" font-size="9" text-anchor="middle">持有 active config · cloud 备份 · last_local</text>
+<text x="785.0" y="122" fill="#94a3b8" font-size="9" text-anchor="middle">支持一键在本地与云端模型间往返切换</text>
+<text x="785.0" y="148" fill="#34d399" font-size="7" text-anchor="middle">local/picker.rs 驱动 AI: Select Model</text>
+<rect x="325" y="195" width="280" height="95" rx="6" fill="#0f172a"/>
+<rect x="325" y="195" width="280" height="95" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="465.0" y="214" fill="white" font-size="11" font-weight="600" text-anchor="middle">ai::local::routing · 功能级路由</text>
+<text x="465.0" y="229" fill="#94a3b8" font-size="9" text-anchor="middle">auto-fix / # NL 优先走本地模型 (低延迟零外发)</text>
+<text x="465.0" y="242" fill="#94a3b8" font-size="9" text-anchor="middle">Chat 使用用户选定的默认模型</text>
+<text x="465.0" y="255" fill="#94a3b8" font-size="9" text-anchor="middle">依据 discovery 探测结果动态回退</text>
+<text x="465.0" y="283" fill="#34d399" font-size="7" text-anchor="middle">本地优先 (Local-First)</text>
+<rect x="640" y="195" width="290" height="95" rx="6" fill="#0f172a"/>
+<rect x="640" y="195" width="290" height="95" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="785.0" y="214" fill="white" font-size="11" font-weight="600" text-anchor="middle">ai::local::discovery · 后台探测</text>
+<text x="785.0" y="229" fill="#94a3b8" font-size="9" text-anchor="middle">启动即探测 loopback 本地推理服务</text>
+<text x="785.0" y="242" fill="#94a3b8" font-size="9" text-anchor="middle">Ollama · LM Studio · llama.cpp · Jan · vLLM</text>
+<text x="785.0" y="255" fill="#94a3b8" font-size="9" text-anchor="middle">PROBE_TIMEOUT 300ms · 冷却 5s</text>
+<text x="785.0" y="283" fill="#34d399" font-size="7" text-anchor="middle">非阻塞缓存，首跑即知可用模型</text>
+<rect x="325" y="330" width="280" height="95" rx="6" fill="#0f172a"/>
+<rect x="325" y="330" width="280" height="95" rx="6" fill="rgba(136, 19, 55, 0.4)" stroke="#fb7185" stroke-width="1.5"/>
+<text x="465.0" y="349" fill="white" font-size="11" font-weight="600" text-anchor="middle">ai::consent · 云端同意门禁</text>
+<text x="465.0" y="364" fill="#94a3b8" font-size="9" text-anchor="middle">首次外发云端前弹出 ConfirmModal</text>
+<text x="465.0" y="377" fill="#94a3b8" font-size="9" text-anchor="middle">状态: Unset → Local / Cloud / Declined</text>
+<text x="465.0" y="390" fill="#94a3b8" font-size="9" text-anchor="middle">Declined 时连本地探测也可关闭</text>
+<text x="465.0" y="418" fill="#fb7185" font-size="7" text-anchor="middle">绝不静默上传终端内容</text>
+<rect x="640" y="330" width="290" height="95" rx="6" fill="#0f172a"/>
+<rect x="640" y="330" width="290" height="95" rx="6" fill="rgba(136, 19, 55, 0.4)" stroke="#fb7185" stroke-width="1.5"/>
+<text x="785.0" y="349" fill="white" font-size="11" font-weight="600" text-anchor="middle">secret_mask + local::usage</text>
+<text x="785.0" y="364" fill="#94a3b8" font-size="9" text-anchor="middle">外发前经 tools::secret_mask 正则脱敏密钥/Token</text>
+<text x="785.0" y="377" fill="#94a3b8" font-size="9" text-anchor="middle">隐私账本统计发往非 loopback 端点的字节数</text>
+<text x="785.0" y="390" fill="#94a3b8" font-size="9" text-anchor="middle">保留 30 天 / 200 条 → 隐私报告</text>
+<text x="785.0" y="418" fill="#fb7185" font-size="7" text-anchor="middle">实现“0 bytes left this machine”证明</text>
+<rect x="325" y="455" width="605" height="24" rx="4" fill="#0f172a"/>
+<rect x="325" y="455" width="605" height="24" rx="4" fill="rgba(251, 146, 60, 0.3)" stroke="#fb923c" stroke-width="1"/>
+<text x="627.5" y="470.0" fill="#fb923c" font-size="8" text-anchor="middle">后台 std::thread 请求 (ureq HTTP) + mpsc 流式回传 + wake::wake()</text>
+<rect x="325" y="510" width="280" height="140" rx="6" fill="#0f172a"/>
+<rect x="325" y="510" width="280" height="140" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="465.0" y="529" fill="white" font-size="11" font-weight="600" text-anchor="middle">ai::backend · 多协议适配</text>
+<text x="465.0" y="544" fill="#94a3b8" font-size="9" text-anchor="middle">OpenAI-Compatible (/v1/chat/completions)</text>
+<text x="465.0" y="557" fill="#94a3b8" font-size="9" text-anchor="middle">支持 DeepSeek / GLM (/v4) / 网关</text>
+<text x="465.0" y="570" fill="#94a3b8" font-size="9" text-anchor="middle">Ollama 原生 (/api/chat NDJSON)</text>
+<text x="465.0" y="583" fill="#94a3b8" font-size="9" text-anchor="middle">支持非流式 JSON 与流式 chunk</text>
+<text x="465.0" y="643" fill="#34d399" font-size="7" text-anchor="middle">零 async 运行时依赖 (纯 ureq)</text>
+<rect x="640" y="510" width="290" height="140" rx="6" fill="#0f172a"/>
+<rect x="640" y="510" width="290" height="140" rx="6" fill="rgba(8, 51, 68, 0.4)" stroke="#22d3ee" stroke-width="1.5"/>
+<text x="785.0" y="529" fill="white" font-size="11" font-weight="600" text-anchor="middle">chat::stream & render</text>
+<text x="785.0" y="544" fill="#94a3b8" font-size="9" text-anchor="middle">SSE (data: ...) 与 NDJSON 增量状态机</text>
+<text x="785.0" y="557" fill="#94a3b8" font-size="9" text-anchor="middle">流式 Markdown 块/行内解析 + CJK 宽度折行</text>
+<text x="785.0" y="570" fill="#94a3b8" font-size="9" text-anchor="middle">点击代码块可插入/复制/运行</text>
+<text x="785.0" y="643" fill="#22d3ee" font-size="7" text-anchor="middle">session.rs 负责历史裁剪与持久化</text>
+<rect x="995" y="80" width="185" height="130" rx="6" fill="#0f172a"/>
+<rect x="995" y="80" width="185" height="130" rx="6" fill="rgba(120, 53, 15, 0.3)" stroke="#fbbf24" stroke-width="1.5"/>
+<text x="1087.5" y="99" fill="white" font-size="11" font-weight="600" text-anchor="middle">本地推理服务</text>
+<text x="1087.5" y="114" fill="#94a3b8" font-size="9" text-anchor="middle">127.0.0.1 / localhost</text>
+<text x="1087.5" y="127" fill="#94a3b8" font-size="9" text-anchor="middle">• Ollama (:11434)</text>
+<text x="1087.5" y="140" fill="#94a3b8" font-size="9" text-anchor="middle">• LM Studio (:1234)</text>
+<text x="1087.5" y="153" fill="#94a3b8" font-size="9" text-anchor="middle">• llama.cpp / Jan / vLLM</text>
+<text x="1087.5" y="203" fill="#fbbf24" font-size="7" text-anchor="middle">外发字节 = 0</text>
+<rect x="995" y="260" width="185" height="120" rx="6" fill="#0f172a"/>
+<rect x="995" y="260" width="185" height="120" rx="6" fill="rgba(120, 53, 15, 0.3)" stroke="#fbbf24" stroke-width="1.5"/>
+<text x="1087.5" y="279" fill="white" font-size="11" font-weight="600" text-anchor="middle">云端 LLM API</text>
+<text x="1087.5" y="294" fill="#94a3b8" font-size="9" text-anchor="middle">HTTPS 外发 (需 Consent)</text>
+<text x="1087.5" y="307" fill="#94a3b8" font-size="9" text-anchor="middle">• OpenAI / 兼容端点</text>
+<text x="1087.5" y="320" fill="#94a3b8" font-size="9" text-anchor="middle">• OpenRouter / LiteLLM</text>
+<text x="1087.5" y="333" fill="#94a3b8" font-size="9" text-anchor="middle">• DeepSeek / GLM (拒原生 Anthropic)</text>
+<text x="1087.5" y="373" fill="#fbbf24" font-size="7" text-anchor="middle">经 secret_mask + 账本记账</text>
+<rect x="995" y="440" width="185" height="95" rx="6" fill="#0f172a"/>
+<rect x="995" y="440" width="185" height="95" rx="6" fill="rgba(76, 29, 149, 0.4)" stroke="#a78bfa" stroke-width="1.5"/>
+<text x="1087.5" y="459" fill="white" font-size="11" font-weight="600" text-anchor="middle">会话与知识存储</text>
+<text x="1087.5" y="474" fill="#94a3b8" font-size="9" text-anchor="middle">~/.config/rift/</text>
+<text x="1087.5" y="487" fill="#94a3b8" font-size="9" text-anchor="middle">聊天会话持久化</text>
+<text x="1087.5" y="500" fill="#94a3b8" font-size="9" text-anchor="middle">用户画像 · 知识库</text>
+<text x="1087.5" y="528" fill="#a78bfa" font-size="7" text-anchor="middle">手写 JSON/TOML 读写</text>
+<rect x="995" y="565" width="185" height="90" rx="6" fill="#0f172a"/>
+<rect x="995" y="565" width="185" height="90" rx="6" fill="rgba(76, 29, 149, 0.4)" stroke="#a78bfa" stroke-width="1.5"/>
+<text x="1087.5" y="584" fill="white" font-size="11" font-weight="600" text-anchor="middle">隐私账本存储</text>
+<text x="1087.5" y="599" fill="#94a3b8" font-size="9" text-anchor="middle">usage.json</text>
+<text x="1087.5" y="612" fill="#94a3b8" font-size="9" text-anchor="middle">近 30 天外发字节统计</text>
+<text x="1087.5" y="625" fill="#94a3b8" font-size="9" text-anchor="middle">按端点分类聚合</text>
+<!-- Labels & legend -->
+<text x="306" y="108" fill="#94a3b8" font-size="8" text-anchor="middle">Ask</text>
+<text x="495" y="314" fill="#94a3b8" font-size="8" text-anchor="middle">云端判定</text>
+<text x="621" y="370" fill="#94a3b8" font-size="8" text-anchor="middle">放行</text>
+<text x="621" y="572" fill="#94a3b8" font-size="8" text-anchor="middle">流</text>
+<text x="20" y="714" fill="white" font-size="10" font-weight="600">Legend</text>
+<rect x="90" y="705" width="16" height="10" rx="2" fill="rgba(8, 51, 68, 0.4)" stroke="#22d3ee" stroke-width="1"/>
+<text x="112" y="713" fill="#94a3b8" font-size="8">UI / 渲染</text>
+<rect x="215" y="705" width="16" height="10" rx="2" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1"/>
+<text x="237" y="713" fill="#94a3b8" font-size="8">核心 / 功能模块</text>
+<rect x="340" y="705" width="16" height="10" rx="2" fill="rgba(136, 19, 55, 0.4)" stroke="#fb7185" stroke-width="1"/>
+<text x="362" y="713" fill="#94a3b8" font-size="8">安全边界</text>
+<rect x="465" y="705" width="16" height="10" rx="2" fill="rgba(76, 29, 149, 0.4)" stroke="#a78bfa" stroke-width="1"/>
+<text x="487" y="713" fill="#94a3b8" font-size="8">持久化</text>
+<rect x="590" y="705" width="16" height="10" rx="2" fill="rgba(120, 53, 15, 0.3)" stroke="#fbbf24" stroke-width="1"/>
+<text x="612" y="713" fill="#94a3b8" font-size="8">外部服务</text>
+<rect x="715" y="705" width="16" height="10" rx="2" fill="rgba(251, 146, 60, 0.3)" stroke="#fb923c" stroke-width="1"/>
+<text x="737" y="713" fill="#94a3b8" font-size="8">跨线程通道</text>
+<rect x="840" y="705" width="16" height="10" rx="2" fill="rgba(30, 41, 59, 0.5)" stroke="#94a3b8" stroke-width="1"/>
+<text x="862" y="713" fill="#94a3b8" font-size="8">外部参与者</text>
+</svg>
+    </div>
+
+    <!-- Info Cards -->
+    <div class="cards">
+      <div class="card">
+        <div class="card-header">
+          <div class="card-dot emerald"></div>
+          <h3>本地优先与自动发现</h3>
+        </div>
+        <ul>
+          <li>• 启动后台以 300ms 超时探测 Ollama / LM Studio / llama.cpp / Jan / vLLM</li>
+          <li>• routing 按场景路由：报错修复与 # 命令优先本地，Chat 用选定模型</li>
+          <li>• LlmManager 同时记住云端与本地配置，切换零丢失</li>
+          <li>• 纯 ureq 同步客户端放后台线程，不拖入重型 HTTP 异步框架</li>
+        </ul>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div class="card-dot rose"></div>
+          <h3>隐私与零静默外发</h3>
+        </div>
+        <ul>
+          <li>• 任何云端调用必须通过 ai::consent 显式同意</li>
+          <li>• 出站请求经 secret_mask 脱敏 API Key / Token / 密码</li>
+          <li>• local::usage 统计发往非 loopback 主机的字节数（近 30 天）</li>
+          <li>• 全本地模式下展示“0 bytes left this machine”隐私报告</li>
+        </ul>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div class="card-dot cyan"></div>
+          <h3>随处可问的体验</h3>
+        </div>
+        <ul>
+          <li>• Cmd+K 浮层按 选区 › 选中块 › 末块 › 屏幕 自动收集上下文</li>
+          <li>• 命令块退出码非零时自动在后台生成修复建议，Tab 填入</li>
+          <li>• # 自然语言将描述转命令后仅回填不执行，防误操作</li>
+          <li>• ChatUi 停靠右缘，与 BrowserLayout 协同计算宽度</li>
+        </ul>
+      </div>
+    </div>
+
+    <!-- Footer -->
+    <p class="footer">
+      Rift v0.5.0 • src/ai (13.2k LOC, 30 files) • 详见 docs/architecture/04-ai.md
+    </p>
+  </div>
+
+  <script>
+    async function copyAsImage(btn) {
+      const orig = btn.textContent;
+      try {
+        const el = document.getElementById('report-container');
+        const r = el.getBoundingClientRect();
+        const pad = 32;
+        const canvas = await html2canvas(document.body, { backgroundColor: '#020617', scale: 2, useCORS: true, ignoreElements: (e) => e.classList && e.classList.contains('toolbar'), x: r.left + window.scrollX - pad, y: r.top + window.scrollY - pad, width: r.width + pad * 2, height: r.height + pad * 2 });
+        const blob = await new Promise(r => canvas.toBlob(r, 'image/png'));
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+        btn.textContent = '✓ Copied!';
+      } catch (e) {
+        btn.textContent = '✗ Failed';
+      }
+      setTimeout(() => btn.textContent = orig, 2000);
+    }
+
+    async function downloadPNG(btn) {
+      const orig = btn.textContent;
+      btn.textContent = '⏳ ...';
+      try {
+        const el = document.getElementById('report-container');
+        const r = el.getBoundingClientRect();
+        const pad = 32;
+        const canvas = await html2canvas(document.body, { backgroundColor: '#020617', scale: 2, useCORS: true, ignoreElements: (e) => e.classList && e.classList.contains('toolbar'), x: r.left + window.scrollX - pad, y: r.top + window.scrollY - pad, width: r.width + pad * 2, height: r.height + pad * 2 });
+        const link = document.createElement('a');
+        link.download = 'rift-ai-pipeline.png';
+        link.href = canvas.toDataURL('image/png');
+        link.click();
+        btn.textContent = '✓ Done!';
+      } catch (e) {
+        btn.textContent = '✗ Failed';
+      }
+      setTimeout(() => btn.textContent = orig, 2000);
+    }
+
+    async function downloadPDF(btn) {
+      const orig = btn.textContent;
+      btn.textContent = '⏳ ...';
+      try {
+        const el = document.getElementById('report-container');
+        const r = el.getBoundingClientRect();
+        const pad = 32;
+        const canvas = await html2canvas(document.body, { backgroundColor: '#020617', scale: 2, useCORS: true, ignoreElements: (e) => e.classList && e.classList.contains('toolbar'), x: r.left + window.scrollX - pad, y: r.top + window.scrollY - pad, width: r.width + pad * 2, height: r.height + pad * 2 });
+        const imgData = canvas.toDataURL('image/png');
+        const { jsPDF } = window.jspdf;
+        const orientation = canvas.width > canvas.height ? 'landscape' : 'portrait';
+        const pdf = new jsPDF({ orientation, unit: 'px', format: [canvas.width, canvas.height], hotfixes: ['px_scaling'] });
+        pdf.addImage(imgData, 'PNG', 0, 0, canvas.width, canvas.height);
+        pdf.save('rift-ai-pipeline.pdf');
+        btn.textContent = '✓ Done!';
+      } catch (e) {
+        btn.textContent = '✗ Failed';
+      }
+      setTimeout(() => btn.textContent = orig, 2000);
+    }
+  </script>
+</body>
+</html>

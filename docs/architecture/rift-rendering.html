@@ -1,0 +1,480 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Rift 双路径渲染引擎架构</title>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js" integrity="sha384-ZZ1pncU3bQe8y31yfZdMFdSpttDoPmOZg2wguVK9almUodir1PghgT0eY7Mrty8H" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.2/dist/jspdf.umd.min.js" integrity="sha384-en/ztfPSRkGfME4KIm05joYXynqzUgbsG5nMrj/xEFAHXkeZfO3yMK8QQ+mP7p1/" crossorigin="anonymous"></script>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+    
+    body {
+      font-family: 'JetBrains Mono', 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', monospace;
+      background: #020617;
+      min-height: 100vh;
+      padding: 2rem;
+      color: white;
+    }
+    
+    .container {
+      max-width: 1320px;
+      margin: 0 auto;
+    }
+    
+    .header {
+      margin-bottom: 2rem;
+    }
+    
+    .header-row {
+      display: flex;
+      align-items: center;
+      gap: 1rem;
+      margin-bottom: 0.5rem;
+    }
+    
+    .pulse-dot {
+      width: 12px;
+      height: 12px;
+      background: #22d3ee;
+      border-radius: 50%;
+      animation: pulse 2s infinite;
+    }
+    
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.5; }
+    }
+    
+    h1 {
+      font-size: 1.5rem;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+    }
+    
+    .subtitle {
+      color: #94a3b8;
+      font-size: 0.875rem;
+      margin-left: 1.75rem;
+    }
+    
+    .diagram-container {
+      background: rgba(15, 23, 42, 0.5);
+      border-radius: 1rem;
+      border: 1px solid #1e293b;
+      padding: 1.5rem;
+      overflow-x: auto;
+    }
+    
+    svg {
+      width: 100%;
+      min-width: 1100px;
+      display: block;
+    }
+    
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 1rem;
+      margin-top: 2rem;
+    }
+    
+    .card {
+      background: rgba(15, 23, 42, 0.5);
+      border-radius: 0.75rem;
+      border: 1px solid #1e293b;
+      padding: 1.25rem;
+    }
+    
+    .card-header {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      margin-bottom: 0.75rem;
+    }
+    
+    .card-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+    }
+    
+    .card-dot.cyan { background: #22d3ee; }
+    .card-dot.emerald { background: #34d399; }
+    .card-dot.violet { background: #a78bfa; }
+    .card-dot.amber { background: #fbbf24; }
+    .card-dot.rose { background: #fb7185; }
+    
+    .card h3 {
+      font-size: 0.875rem;
+      font-weight: 600;
+    }
+    
+    .card ul {
+      list-style: none;
+      color: #94a3b8;
+      font-size: 0.75rem;
+    }
+    
+    .card li {
+      margin-bottom: 0.375rem;
+    }
+    
+    .footer {
+      text-align: center;
+      margin-top: 1.5rem;
+      color: #475569;
+      font-size: 0.75rem;
+    }
+
+    .toolbar {
+      display: flex;
+      gap: 0.5rem;
+      margin-left: auto;
+      flex-shrink: 0;
+      align-items: center;
+    }
+    .toolbar-toggle {
+      background: transparent;
+      border: none;
+      color: #475569;
+      cursor: pointer;
+      font-size: 1.25rem;
+      line-height: 1;
+      padding: 0.25rem 0.5rem;
+      border-radius: 0.375rem;
+      transition: color 0.2s, background 0.2s;
+    }
+    .toolbar-toggle:hover { color: #94a3b8; background: rgba(30, 41, 59, 0.5); }
+    .toolbar-actions {
+      display: none;
+      gap: 0.5rem;
+    }
+    .toolbar.expanded .toolbar-actions { display: flex; }
+    .toolbar-actions button {
+      background: rgba(30, 41, 59, 0.8);
+      border: 1px solid #334155;
+      color: #94a3b8;
+      padding: 0.375rem 0.75rem;
+      border-radius: 0.375rem;
+      font-family: inherit;
+      font-size: 0.75rem;
+      cursor: pointer;
+      transition: all 0.2s;
+      white-space: nowrap;
+    }
+    .toolbar-actions button:hover {
+      background: rgba(51, 65, 85, 0.8);
+      color: white;
+      border-color: #475569;
+    }
+
+    @media print {
+      body { background: #020617; padding: 1rem; }
+      .toolbar { display: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container" id="report-container">
+    <!-- Header -->
+    <div class="header">
+      <div class="header-row">
+        <div class="pulse-dot"></div>
+        <h1>Rift 双路径渲染引擎架构</h1>
+        <div class="toolbar">
+          <div class="toolbar-actions">
+            <button onclick="copyAsImage(this)">📋 Copy</button>
+            <button onclick="downloadPNG(this)">🖼️ PNG</button>
+            <button onclick="downloadPDF(this)">📄 PDF</button>
+          </div>
+          <button class="toolbar-toggle" onclick="this.parentElement.classList.toggle('expanded')" title="Export options" aria-label="Export options">⋯</button>
+        </div>
+      </div>
+      <p class="subtitle">renderer/ · effects/ · blocks_ui/ · ui/ · screenshot/ —— 共享单元格解析与字形图集，wgpu 3-Pass 与 softbuffer 脏区双路径一致输出</p>
+    </div>
+
+    <!-- Main Diagram -->
+    <div class="diagram-container">
+      <svg viewBox="0 0 1220 760">
+<defs>
+<marker id="arrowhead" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><polygon points="0 0, 10 3.5, 0 7" fill="#64748b" /></marker>
+<pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1e293b" stroke-width="0.5"/></pattern>
+</defs>
+<rect width="100%" height="100%" fill="url(#grid)" />
+<!-- Boundaries -->
+<rect x="20" y="35" width="360" height="665" rx="12" fill="transparent" stroke="#22d3ee" stroke-width="1" stroke-dasharray="8,4"/>
+<text x="32" y="51" fill="#22d3ee" font-size="9" font-weight="600">前端视图与共享单元格解析</text>
+<rect x="405" y="35" width="595" height="340" rx="12" fill="transparent" stroke="#34d399" stroke-width="1" stroke-dasharray="8,4"/>
+<text x="417" y="51" fill="#34d399" font-size="9" font-weight="600">GPU 路径 · wgpu (默认特性 --features gpu)</text>
+<rect x="405" y="395" width="595" height="305" rx="12" fill="transparent" stroke="#fbbf24" stroke-width="1" stroke-dasharray="8,4"/>
+<text x="417" y="411" fill="#fbbf24" font-size="9" font-weight="600">CPU 回退路径 · softbuffer (含无头 --screenshot)</text>
+<!-- Arrows (behind boxes) -->
+<line x1="190" y1="105" x2="208" y2="105" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="115" y1="140" x2="115" y2="178" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="285" y1="140" x2="285" y2="178" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="115" y1="250" x2="115" y2="288" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="285" y1="250" x2="285" y2="288" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="190" y1="330" x2="208" y2="330" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="200" y1="370" x2="200" y2="408" stroke="#a78bfa" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<path d="M 360 205 L 390 205 L 390 110 L 423 110" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<path d="M 360 440 L 396 440 L 396 145 L 423 145" fill="none" stroke="#a78bfa" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<path d="M 360 545 L 400 545 L 400 280 L 423 280" fill="none" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<path d="M 600 130 L 620 130 L 620 185 L 638 185" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<path d="M 600 280 L 620 280 L 620 225 L 638 225" fill="none" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="805" y1="205" x2="833" y2="205" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="980" y1="205" x2="1028" y2="205" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<path d="M 360 460 L 423 460" fill="none" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<path d="M 360 560 L 615 560 L 615 485 L 633 485" fill="none" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="600" y1="485" x2="633" y2="485" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="810" y1="485" x2="833" y2="485" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<path d="M 907 535 L 907 558 L 617 558 L 617 578" fill="none" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="980" y1="485" x2="1028" y2="485" stroke="#94a3b8" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="810" y1="622" x2="1028" y2="622" stroke="#a78bfa" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<!-- Components -->
+<rect x="40" y="70" width="150" height="70" rx="6" fill="#0f172a"/>
+<rect x="40" y="70" width="150" height="70" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="115.0" y="89" fill="white" font-size="11" font-weight="600" text-anchor="middle">Terminal Grid</text>
+<text x="115.0" y="104" fill="#94a3b8" font-size="9" text-anchor="middle">visible_rows() · cursor</text>
+<text x="115.0" y="117" fill="#94a3b8" font-size="9" text-anchor="middle">selection · search</text>
+<text x="115.0" y="133" fill="#34d399" font-size="7" text-anchor="middle">scrollback / alt_grid</text>
+<rect x="210" y="70" width="150" height="70" rx="6" fill="#0f172a"/>
+<rect x="210" y="70" width="150" height="70" rx="6" fill="rgba(8, 51, 68, 0.4)" stroke="#22d3ee" stroke-width="1.5"/>
+<text x="285.0" y="89" fill="white" font-size="11" font-weight="600" text-anchor="middle">blocks_ui::view</text>
+<text x="285.0" y="104" fill="#94a3b8" font-size="9" text-anchor="middle">OSC 133 命令块折叠</text>
+<text x="285.0" y="117" fill="#94a3b8" font-size="9" text-anchor="middle">folded_view() 占位行</text>
+<text x="285.0" y="133" fill="#22d3ee" font-size="7" text-anchor="middle">共享 hit-testing 几何</text>
+<rect x="40" y="180" width="320" height="70" rx="6" fill="#0f172a"/>
+<rect x="40" y="180" width="320" height="70" rx="6" fill="rgba(8, 51, 68, 0.4)" stroke="#22d3ee" stroke-width="1.5"/>
+<text x="200.0" y="199" fill="white" font-size="11" font-weight="600" text-anchor="middle">renderer/cells.rs · 共享逐行解析</text>
+<text x="200.0" y="214" fill="#94a3b8" font-size="9" text-anchor="middle">有效前/背景色 · 光标形状 · 下划线装饰 · 连字分组</text>
+<text x="200.0" y="243" fill="#22d3ee" font-size="7" text-anchor="middle">CPU 与 GPU 共享，gamma 空间混合误差在舍入内一致</text>
+<rect x="40" y="290" width="150" height="80" rx="6" fill="#0f172a"/>
+<rect x="40" y="290" width="150" height="80" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="115.0" y="309" fill="white" font-size="11" font-weight="600" text-anchor="middle">font.rs · 回退链</text>
+<text x="115.0" y="324" fill="#94a3b8" font-size="9" text-anchor="middle">Nerd / CJK / Emoji</text>
+<text x="115.0" y="337" fill="#94a3b8" font-size="9" text-anchor="middle">后台 prewarm_fallbacks</text>
+<text x="115.0" y="363" fill="#34d399" font-size="7" text-anchor="middle">Narrow 4096 · Wide 2048</text>
+<rect x="210" y="290" width="150" height="80" rx="6" fill="#0f172a"/>
+<rect x="210" y="290" width="150" height="80" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="285.0" y="309" fill="white" font-size="11" font-weight="600" text-anchor="middle">shape.rs · 文本整形</text>
+<text x="285.0" y="324" fill="#94a3b8" font-size="9" text-anchor="middle">rustybuzz 连字整形</text>
+<text x="285.0" y="337" fill="#94a3b8" font-size="9" text-anchor="middle">fontdue 字形光栅化</text>
+<text x="285.0" y="363" fill="#34d399" font-size="7" text-anchor="middle">GID_CACHE 2048</text>
+<rect x="40" y="410" width="320" height="70" rx="6" fill="#0f172a"/>
+<rect x="40" y="410" width="320" height="70" rx="6" fill="rgba(76, 29, 149, 0.4)" stroke="#a78bfa" stroke-width="1.5"/>
+<text x="200.0" y="429" fill="white" font-size="11" font-weight="600" text-anchor="middle">atlas.rs · 字形图集</text>
+<text x="200.0" y="444" fill="#94a3b8" font-size="9" text-anchor="middle">货架打包 (Shelf Packing) · 仅上传新增字形 (Upload)</text>
+<text x="200.0" y="473" fill="#a78bfa" font-size="7" text-anchor="middle">支持 MASK 灰度字形 + COLOR 彩色 Emoji</text>
+<rect x="40" y="520" width="320" height="70" rx="6" fill="#0f172a"/>
+<rect x="40" y="520" width="320" height="70" rx="6" fill="rgba(8, 51, 68, 0.4)" stroke="#22d3ee" stroke-width="1.5"/>
+<text x="200.0" y="539" fill="white" font-size="11" font-weight="600" text-anchor="middle">UI 叠加层 · ui/ · ui/kit/</text>
+<text x="200.0" y="554" fill="#94a3b8" font-size="9" text-anchor="middle">标签栏 · 分屏边框 · blocks_ui · HUD · AI Chat · 弹窗</text>
+<text x="200.0" y="583" fill="#22d3ee" font-size="7" text-anchor="middle">严格 z-order: BlockingModal › FullOverlay › Dock › Panes</text>
+<rect x="40" y="615" width="320" height="68" rx="6" fill="#0f172a"/>
+<rect x="40" y="615" width="320" height="68" rx="6" fill="rgba(30, 41, 59, 0.5)" stroke="#94a3b8" stroke-width="1.5"/>
+<text x="200.0" y="634" fill="white" font-size="11" font-weight="600" text-anchor="middle">Profiler (6 阶段计时)</text>
+<text x="200.0" y="649" fill="#94a3b8" font-size="9" text-anchor="middle">pty · render_tabbed · overlays</text>
+<text x="200.0" y="662" fill="#94a3b8" font-size="9" text-anchor="middle">present · gpu_inst · gpu_ui</text>
+<rect x="425" y="75" width="175" height="110" rx="6" fill="#0f172a"/>
+<rect x="425" y="75" width="175" height="110" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="512.5" y="94" fill="white" font-size="11" font-weight="600" text-anchor="middle">Pass 1 · 终端层</text>
+<text x="512.5" y="109" fill="#94a3b8" font-size="9" text-anchor="middle">gpu_text.rs Inst 实例</text>
+<text x="512.5" y="122" fill="#94a3b8" font-size="9" text-anchor="middle">SOLID / MASK / COLOR</text>
+<text x="512.5" y="135" fill="#94a3b8" font-size="9" text-anchor="middle">仅变更行重新上传</text>
+<text x="512.5" y="148" fill="#94a3b8" font-size="9" text-anchor="middle">无变化整 Pass 跳过</text>
+<text x="512.5" y="178" fill="#34d399" font-size="7" text-anchor="middle">TEXT_WGSL → Rgba8Unorm</text>
+<rect x="425" y="225" width="175" height="115" rx="6" fill="#0f172a"/>
+<rect x="425" y="225" width="175" height="115" rx="6" fill="rgba(8, 51, 68, 0.4)" stroke="#22d3ee" stroke-width="1.5"/>
+<text x="512.5" y="244" fill="white" font-size="11" font-weight="600" text-anchor="middle">Pass 2 · UI 叠加层</text>
+<text x="512.5" y="259" fill="#94a3b8" font-size="9" text-anchor="middle">CPU 帧缓冲绘制 UI</text>
+<text x="512.5" y="272" fill="#94a3b8" font-size="9" text-anchor="middle">KEY=0xFF00_0000 透明</text>
+<text x="512.5" y="285" fill="#94a3b8" font-size="9" text-anchor="middle">按行 memcmp diff</text>
+<text x="512.5" y="298" fill="#94a3b8" font-size="9" text-anchor="middle">仅上传脏矩形切片</text>
+<text x="512.5" y="333" fill="#22d3ee" font-size="7" text-anchor="middle">32 行分块上传</text>
+<rect x="640" y="145" width="165" height="120" rx="6" fill="#0f172a"/>
+<rect x="640" y="145" width="165" height="120" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="722.5" y="164" fill="white" font-size="11" font-weight="600" text-anchor="middle">Pass 3 · 合成+特效</text>
+<text x="722.5" y="179" fill="#94a3b8" font-size="9" text-anchor="middle">全屏四边形 BLIT/FX</text>
+<text x="722.5" y="192" fill="#94a3b8" font-size="9" text-anchor="middle">合成终端层 + UI 层</text>
+<text x="722.5" y="205" fill="#94a3b8" font-size="9" text-anchor="middle">6 种 WGSL 后处理:</text>
+<text x="722.5" y="218" fill="#94a3b8" font-size="9" text-anchor="middle">CRT·Glitch·Neon</text>
+<text x="722.5" y="231" fill="#94a3b8" font-size="9" text-anchor="middle">Matrix·Amber·Holo</text>
+<text x="722.5" y="258" fill="#34d399" font-size="7" text-anchor="middle">不污染 CPU 脏区缓存</text>
+<rect x="835" y="160" width="145" height="90" rx="6" fill="#0f172a"/>
+<rect x="835" y="160" width="145" height="90" rx="6" fill="rgba(8, 51, 68, 0.4)" stroke="#22d3ee" stroke-width="1.5"/>
+<text x="907.5" y="179" fill="white" font-size="11" font-weight="600" text-anchor="middle">wgpu Surface</text>
+<text x="907.5" y="194" fill="#94a3b8" font-size="9" text-anchor="middle">Swapchain Present</text>
+<text x="907.5" y="207" fill="#94a3b8" font-size="9" text-anchor="middle">掉设备自动回退 CPU</text>
+<text x="907.5" y="243" fill="#22d3ee" font-size="7" text-anchor="middle">OffscreenGpu 供单测</text>
+<rect x="425" y="435" width="175" height="100" rx="6" fill="#0f172a"/>
+<rect x="425" y="435" width="175" height="100" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="512.5" y="454" fill="white" font-size="11" font-weight="600" text-anchor="middle">行哈希脏区跟踪</text>
+<text x="512.5" y="469" fill="#94a3b8" font-size="9" text-anchor="middle">FxHasher 逐行内容哈希</text>
+<text x="512.5" y="482" fill="#94a3b8" font-size="9" text-anchor="middle">仅重绘哈希变化行</text>
+<text x="512.5" y="495" fill="#94a3b8" font-size="9" text-anchor="middle">TILE_CACHE 4096 块</text>
+<text x="512.5" y="528" fill="#34d399" font-size="7" text-anchor="middle">渲染节流 PTY_FRAME 8ms</text>
+<rect x="635" y="435" width="175" height="100" rx="6" fill="#0f172a"/>
+<rect x="635" y="435" width="175" height="100" rx="6" fill="rgba(8, 51, 68, 0.4)" stroke="#22d3ee" stroke-width="1.5"/>
+<text x="722.5" y="454" fill="white" font-size="11" font-weight="600" text-anchor="middle">CPU 叠加绘制</text>
+<text x="722.5" y="469" fill="#94a3b8" font-size="9" text-anchor="middle">blocks_ui::draw</text>
+<text x="722.5" y="482" fill="#94a3b8" font-size="9" text-anchor="middle">UI Kit 原语 · 图片</text>
+<text x="722.5" y="495" fill="#94a3b8" font-size="9" text-anchor="middle">透明度整数混合</text>
+<text x="722.5" y="528" fill="#22d3ee" font-size="7" text-anchor="middle">每帧重绘叠加不污缓存</text>
+<rect x="835" y="435" width="145" height="100" rx="6" fill="#0f172a"/>
+<rect x="835" y="435" width="145" height="100" rx="6" fill="rgba(120, 53, 15, 0.3)" stroke="#fbbf24" stroke-width="1.5"/>
+<text x="907.5" y="454" fill="white" font-size="11" font-weight="600" text-anchor="middle">CPU 特效管线</text>
+<text x="907.5" y="469" fill="#94a3b8" font-size="9" text-anchor="middle">effects/ShaderPipeline</text>
+<text x="907.5" y="482" fill="#94a3b8" font-size="9" text-anchor="middle">CRT · Amber · Holo</text>
+<text x="907.5" y="495" fill="#94a3b8" font-size="9" text-anchor="middle">(其余 3 种仅 GPU)</text>
+<text x="907.5" y="528" fill="#fbbf24" font-size="7" text-anchor="middle">无 GPU 环境降级</text>
+<rect x="425" y="580" width="385" height="85" rx="6" fill="#0f172a"/>
+<rect x="425" y="580" width="385" height="85" rx="6" fill="rgba(8, 51, 68, 0.4)" stroke="#22d3ee" stroke-width="1.5"/>
+<text x="617.5" y="599" fill="white" font-size="11" font-weight="600" text-anchor="middle">softbuffer 帧提交 / 无头截图</text>
+<text x="617.5" y="614" fill="#94a3b8" font-size="9" text-anchor="middle">GUI: softbuffer Surface::present() 直接推送像素缓冲</text>
+<text x="617.5" y="627" fill="#94a3b8" font-size="9" text-anchor="middle">CLI --screenshot: screenshot/scenes.rs → png.rs 离线编码</text>
+<text x="617.5" y="658" fill="#22d3ee" font-size="7" text-anchor="middle">复用真实 VT + render_tabbed_with_cmd + UI 代码路径</text>
+<rect x="1030" y="160" width="170" height="90" rx="6" fill="#0f172a"/>
+<rect x="1030" y="160" width="170" height="90" rx="6" fill="rgba(30, 41, 59, 0.5)" stroke="#94a3b8" stroke-width="1.5"/>
+<text x="1115.0" y="179" fill="white" font-size="11" font-weight="600" text-anchor="middle">显示器 (GPU)</text>
+<text x="1115.0" y="194" fill="#94a3b8" font-size="9" text-anchor="middle">60/120Hz VSync</text>
+<text x="1115.0" y="207" fill="#94a3b8" font-size="9" text-anchor="middle">高 DPI scale_factor</text>
+<rect x="1030" y="440" width="170" height="90" rx="6" fill="#0f172a"/>
+<rect x="1030" y="440" width="170" height="90" rx="6" fill="rgba(30, 41, 59, 0.5)" stroke="#94a3b8" stroke-width="1.5"/>
+<text x="1115.0" y="459" fill="white" font-size="11" font-weight="600" text-anchor="middle">显示器 (CPU)</text>
+<text x="1115.0" y="474" fill="#94a3b8" font-size="9" text-anchor="middle">softbuffer 窗口</text>
+<text x="1115.0" y="487" fill="#94a3b8" font-size="9" text-anchor="middle">兼容无 GPU / 虚拟机</text>
+<rect x="1030" y="580" width="170" height="85" rx="6" fill="#0f172a"/>
+<rect x="1030" y="580" width="170" height="85" rx="6" fill="rgba(76, 29, 149, 0.4)" stroke="#a78bfa" stroke-width="1.5"/>
+<text x="1115.0" y="599" fill="white" font-size="11" font-weight="600" text-anchor="middle">营销截图 PNG</text>
+<text x="1115.0" y="614" fill="#94a3b8" font-size="9" text-anchor="middle">docs/screenshots/</text>
+<text x="1115.0" y="627" fill="#94a3b8" font-size="9" text-anchor="middle">无窗口 / 无权限依赖</text>
+<!-- Labels & legend -->
+<text x="819" y="199" fill="#94a3b8" font-size="8" text-anchor="middle">FX</text>
+<text x="915" y="616" fill="#94a3b8" font-size="8" text-anchor="middle">PNG</text>
+<text x="20" y="737" fill="white" font-size="10" font-weight="600">Legend</text>
+<rect x="90" y="728" width="16" height="10" rx="2" fill="rgba(8, 51, 68, 0.4)" stroke="#22d3ee" stroke-width="1"/>
+<text x="112" y="736" fill="#94a3b8" font-size="8">UI / 渲染</text>
+<rect x="215" y="728" width="16" height="10" rx="2" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1"/>
+<text x="237" y="736" fill="#94a3b8" font-size="8">核心 / 功能模块</text>
+<rect x="340" y="728" width="16" height="10" rx="2" fill="rgba(76, 29, 149, 0.4)" stroke="#a78bfa" stroke-width="1"/>
+<text x="362" y="736" fill="#94a3b8" font-size="8">持久化</text>
+<rect x="465" y="728" width="16" height="10" rx="2" fill="rgba(120, 53, 15, 0.3)" stroke="#fbbf24" stroke-width="1"/>
+<text x="487" y="736" fill="#94a3b8" font-size="8">外部服务</text>
+<rect x="590" y="728" width="16" height="10" rx="2" fill="rgba(30, 41, 59, 0.5)" stroke="#94a3b8" stroke-width="1"/>
+<text x="612" y="736" fill="#94a3b8" font-size="8">外部参与者</text>
+</svg>
+    </div>
+
+    <!-- Info Cards -->
+    <div class="cards">
+      <div class="card">
+        <div class="card-header">
+          <div class="card-dot emerald"></div>
+          <h3>wgpu 3-Pass 管线</h3>
+        </div>
+        <ul>
+          <li>• Pass 1: gpu_text 实例化绘制终端网格，行未变零上传</li>
+          <li>• Pass 2: UI 层用 0xFF 透明键挖空终端区，按行 diff 上传脏矩形</li>
+          <li>• Pass 3: 全屏合成 + 6 种 WGSL 赛博特效，不破坏行缓存</li>
+          <li>• Rgba8Unorm gamma 空间混合，与 CPU 整数混合视觉一致</li>
+        </ul>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div class="card-dot amber"></div>
+          <h3>CPU 脏区与无头截图</h3>
+        </div>
+        <ul>
+          <li>• FxHasher 对每行内容算哈希，未变化行跳过光栅化</li>
+          <li>• blocks_ui 在后备缓冲之上纯叠加绘制，不污染脏区状态</li>
+          <li>• 折叠命令块通过 blocks_ui::view::folded_view 透明替换可见行</li>
+          <li>• --screenshot 复用真实渲染管线，零窗口/零 GPU 产出 PNG</li>
+        </ul>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div class="card-dot cyan"></div>
+          <h3>字体整形与图集</h3>
+        </div>
+        <ul>
+          <li>• 启动即后台 prewarm_fallbacks 预热 Nerd/CJK/Emoji 回退链</li>
+          <li>• rustybuzz 负责连字整形，fontdue 光栅化并写入分层 LRU 缓存</li>
+          <li>• atlas.rs 增量上传新增字形，同时支持单通道掩码与彩色 Emoji</li>
+          <li>• 6 阶段 Profiler 每 120 帧汇总，定位渲染瓶颈</li>
+        </ul>
+      </div>
+    </div>
+
+    <!-- Footer -->
+    <p class="footer">
+      Rift v0.5.0 • src/renderer (10.4k) · src/ui (7.9k) · src/screenshot (2.9k) · src/blocks_ui (1.7k) • 详见 docs/architecture/02-rendering.md
+    </p>
+  </div>
+
+  <script>
+    async function copyAsImage(btn) {
+      const orig = btn.textContent;
+      try {
+        const el = document.getElementById('report-container');
+        const r = el.getBoundingClientRect();
+        const pad = 32;
+        const canvas = await html2canvas(document.body, { backgroundColor: '#020617', scale: 2, useCORS: true, ignoreElements: (e) => e.classList && e.classList.contains('toolbar'), x: r.left + window.scrollX - pad, y: r.top + window.scrollY - pad, width: r.width + pad * 2, height: r.height + pad * 2 });
+        const blob = await new Promise(r => canvas.toBlob(r, 'image/png'));
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+        btn.textContent = '✓ Copied!';
+      } catch (e) {
+        btn.textContent = '✗ Failed';
+      }
+      setTimeout(() => btn.textContent = orig, 2000);
+    }
+
+    async function downloadPNG(btn) {
+      const orig = btn.textContent;
+      btn.textContent = '⏳ ...';
+      try {
+        const el = document.getElementById('report-container');
+        const r = el.getBoundingClientRect();
+        const pad = 32;
+        const canvas = await html2canvas(document.body, { backgroundColor: '#020617', scale: 2, useCORS: true, ignoreElements: (e) => e.classList && e.classList.contains('toolbar'), x: r.left + window.scrollX - pad, y: r.top + window.scrollY - pad, width: r.width + pad * 2, height: r.height + pad * 2 });
+        const link = document.createElement('a');
+        link.download = 'rift-rendering.png';
+        link.href = canvas.toDataURL('image/png');
+        link.click();
+        btn.textContent = '✓ Done!';
+      } catch (e) {
+        btn.textContent = '✗ Failed';
+      }
+      setTimeout(() => btn.textContent = orig, 2000);
+    }
+
+    async function downloadPDF(btn) {
+      const orig = btn.textContent;
+      btn.textContent = '⏳ ...';
+      try {
+        const el = document.getElementById('report-container');
+        const r = el.getBoundingClientRect();
+        const pad = 32;
+        const canvas = await html2canvas(document.body, { backgroundColor: '#020617', scale: 2, useCORS: true, ignoreElements: (e) => e.classList && e.classList.contains('toolbar'), x: r.left + window.scrollX - pad, y: r.top + window.scrollY - pad, width: r.width + pad * 2, height: r.height + pad * 2 });
+        const imgData = canvas.toDataURL('image/png');
+        const { jsPDF } = window.jspdf;
+        const orientation = canvas.width > canvas.height ? 'landscape' : 'portrait';
+        const pdf = new jsPDF({ orientation, unit: 'px', format: [canvas.width, canvas.height], hotfixes: ['px_scaling'] });
+        pdf.addImage(imgData, 'PNG', 0, 0, canvas.width, canvas.height);
+        pdf.save('rift-rendering.pdf');
+        btn.textContent = '✓ Done!';
+      } catch (e) {
+        btn.textContent = '✗ Failed';
+      }
+      setTimeout(() => btn.textContent = orig, 2000);
+    }
+  </script>
+</body>
+</html>

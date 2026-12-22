@@ -18,7 +18,27 @@
 > 配色语义：青色 = UI/渲染 · 绿色 = 核心/功能模块 · 玫红 = 安全边界 · 紫色 = 持久化 ·
 > 琥珀 = 外部服务 · 橙色 = 跨线程通道 · 灰色 = 外部参与者。
 
-下面各节用 Mermaid 图逐层展开。
+下面先给出**分模块深度文档与专题架构图索引**，随后各节用 12 张 Mermaid 图快速串起全栈主干。
+
+### 深度架构文档索引（7 篇 · 共 6,100+ 行 · 106 张 Mermaid 图）
+
+| 章节 | 覆盖源码 | 核心主题 | 图表数 | 专题海报（Cocoon-AI 风格） |
+|---|---|---|---:|---|
+| [01 · 终端核心](docs/architecture/01-terminal-core.md) | `pty.rs` · `terminal/` · `window/` · `input.rs` · `shell_integration/` | 三线程 PTY 双向 4 MiB 背压、SWAR/SGR 热路径、16B `Cell` + Clock `Interner`、Reflow、OSC 133/633 命令块、Kitty 键盘/图像协议、分屏树与 6ms/8ms 轮询预算 | 13 | [PNG](docs/architecture/rift-terminal-core.png) · [HTML](docs/architecture/rift-terminal-core.html) |
+| [02 · 渲染引擎与 UI](docs/architecture/02-rendering.md) | `renderer/` · `effects/` · `blocks_ui/` · `ui/` · `screenshot/` | wgpu 3-Pass 管线（实例化终端 + UI 透明键 `0xFF00_0000` 行 Diff + WGSL 特效）、softbuffer `FxHasher` 脏区与滚屏复用、8 级字体回退 + `rustybuzz` + 图集、`blocks_ui` 折叠、UI Kit 与无头截图 | 13 | [PNG](docs/architecture/rift-rendering.png) · [HTML](docs/architecture/rift-rendering.html) |
+| [03 · 应用层与事件循环](docs/architecture/03-app-and-event-loop.md) | `main.rs` · `app/` · `wake.rs` · `config/` · `session.rs` · `update/` · `platform/` | 启动防爆初始化、多窗口 Active/Parked 热交换、`about_to_wait` 与 `ControlFlow` 状态机、5 层 `OverlayLayer` 与 7 步键盘派发、手写 TOML/JSON、SHA-256 原子自升级 | 13 | [PNG](docs/architecture/rift-event-loop.png) · [HTML](docs/architecture/rift-event-loop.html) |
+| [04 · AI 子系统](docs/architecture/04-ai.md) | `ai/` · `secret_mask.rs` · `error_detect.rs` | `hub::ask` 唯一入口、停靠侧栏 SSE/NDJSON 流式状态机、Cmd+K / 报错自动修复 / `#` 自然语言、Loopback 本地模型探测、功能级路由、`Consent` 门禁与隐私字节账本 | 25 | [PNG](docs/architecture/rift-ai-pipeline.png) · [HTML](docs/architecture/rift-ai-pipeline.html) |
+| [05 · AI 代理监管](docs/architecture/05-agents.md) | `agents/` | 14 内置 + 自定义 `AgentSpec`、三级代理检测、6 态 `AgentState` 与轮次事件、`rift agent-event` Hook、4 布局审批解析与 `send_verified`、Autopilot 策略/1500ms 倒计时/SHA-256 仓库信任 | 14 | [PNG](docs/architecture/rift-agents.png) · [HTML](docs/architecture/rift-agents.html) |
+| [06 · 变更审查 · 工作流 · MCP](docs/architecture/06-review-workflow-mcp.md) | `review/` · `workflow/` · `mcp/` | 临时 `GIT_INDEX_FILE` 悬空 tree 检查点与仓库内安全回滚、Best-of-N / WriteReview / FixTests / TaskQueue 4 个纯状态机、`deliver.rs`、MCP Unix socket 0600 + 限流 + 单赢家 `ApprovalCell` | 15 | [PNG](docs/architecture/rift-agents.png) · [HTML](docs/architecture/rift-agents.html) |
+| [07 · 工具生态 · 网络 · 插件 · 审计](docs/architecture/07-tools-network-plugins.md) | `tools/` · `network/` · `plugin/` · `audit/` | 40 个内置工具盘点、`exec_preview` 危险命令拦截、命令面板/正则/TimeWarp/教程播放器、异步面板轮询模式、`russh` SSH 与 `known_hosts`、`wry` 浏览器、`wasmtime` 插件沙盒与 11 项对抗性测试 | 13 | — |
+
+> **专题架构海报总览（共 6 套 Cocoon-AI 风格 HTML/SVG + PNG）**：
+> [全景总图](docs/architecture/rift-architecture.html) ·
+> [终端核心](docs/architecture/rift-terminal-core.html) ·
+> [双路径渲染](docs/architecture/rift-rendering.html) ·
+> [应用与事件循环](docs/architecture/rift-event-loop.html) ·
+> [本地优先 AI](docs/architecture/rift-ai-pipeline.html) ·
+> [AI 代理操作台](docs/architecture/rift-agents.html)
 
 ---
 
@@ -495,3 +515,15 @@ flowchart LR
     Repo --> APm
     SES <--> Sess["tools::session (手写 JSON)"]
 ```
+
+---
+
+## 12. 跨子系统关键不变量与设计取舍
+
+1. **UI 线程永不阻塞**：任何可能阻塞的 I/O（PTY 读写、SSH、HTTP/LLM、git 子进程、MCP socket、系统面板采集）均在独立后台线程运行，通过有界或限流 channel 回传并调用 `wake::wake()` 唤醒主循环；空闲时主线程处于 `ControlFlow::Wait`，零 CPU 轮询。
+2. **有界内存与自然背压**：输出侧 `64 × 64 KiB`（约 4 MiB/Pane）有界通道配合缓冲池回收，让内核反压节流刷屏子进程；输入侧 `pty-writer` 设 4 MiB 高水位防 OOM；`TimeWarp` 设 16 MiB 增量预算；Kitty 图像缓存设 256 MiB LRU。
+3. **解析与渲染解耦**：`WindowManager` 轮询解析受 8 ms 总预算 / 6 ms 单 Pane 预算约束，未解析字节暂存 `carry` 并标记 `backlog`；画面重绘独立受 `PTY_FRAME_INTERVAL = 8 ms` 节流，确保洪水输出下键鼠交互仍毫秒级响应。
+4. **纯函数状态机 + 薄胶水层**：`agents::state`、`agents::control`、`agents::autopilot`、`workflow::{bestof,review_loop,fixtests,queue}`、`mcp::{protocol,approval}`、`ai::inline::{context,fix,nl,json}` 等核心状态机全部脱离窗口与系统时钟（显式传入 `Instant`），可直接用合成时间线确定性测试。
+5. **纵深安全边界**：出站 AI/MCP 内容统一过 `secret_mask::redact` 与尺寸截断；云端 LLM 需显式 `Consent` 且经隐私账本记账；危险 shell 命令在回车前经 `exec_preview` 拦截；MCP socket 以 `0600` + 同 UID 校验 + 令牌桶限流 + 单赢家 `ApprovalCell` 防竞态；Autopilot 以安全引擎 `Severity::Critical` 为不可逾越硬下限、支持 1500 ms 可取消倒计时并发送前复验屏幕；Review 检查点通过临时 `GIT_INDEX_FILE` 写入悬空 tree 对象，回滚限定在仓库根内且强制先拍 `"Before revert"` 快照。
+6. **克制外部依赖**：全仓无 `serde` / `clap`，TOML、JSON、SHA-256、PNG 解码与 Thompson NFA 正则均针对自身需求轻量手写，保持单 crate 编译可控与极小的攻击面。
+

@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Rift 终端核心与双向流控架构</title>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js" integrity="sha384-ZZ1pncU3bQe8y31yfZdMFdSpttDoPmOZg2wguVK9almUodir1PghgT0eY7Mrty8H" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.2/dist/jspdf.umd.min.js" integrity="sha384-en/ztfPSRkGfME4KIm05joYXynqzUgbsG5nMrj/xEFAHXkeZfO3yMK8QQ+mP7p1/" crossorigin="anonymous"></script>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+    
+    body {
+      font-family: 'JetBrains Mono', 'PingFang SC', 'Noto Sans CJK SC', 'Microsoft YaHei', monospace;
+      background: #020617;
+      min-height: 100vh;
+      padding: 2rem;
+      color: white;
+    }
+    
+    .container {
+      max-width: 1320px;
+      margin: 0 auto;
+    }
+    
+    .header {
+      margin-bottom: 2rem;
+    }
+    
+    .header-row {
+      display: flex;
+      align-items: center;
+      gap: 1rem;
+      margin-bottom: 0.5rem;
+    }
+    
+    .pulse-dot {
+      width: 12px;
+      height: 12px;
+      background: #22d3ee;
+      border-radius: 50%;
+      animation: pulse 2s infinite;
+    }
+    
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.5; }
+    }
+    
+    h1 {
+      font-size: 1.5rem;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+    }
+    
+    .subtitle {
+      color: #94a3b8;
+      font-size: 0.875rem;
+      margin-left: 1.75rem;
+    }
+    
+    .diagram-container {
+      background: rgba(15, 23, 42, 0.5);
+      border-radius: 1rem;
+      border: 1px solid #1e293b;
+      padding: 1.5rem;
+      overflow-x: auto;
+    }
+    
+    svg {
+      width: 100%;
+      min-width: 1100px;
+      display: block;
+    }
+    
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 1rem;
+      margin-top: 2rem;
+    }
+    
+    .card {
+      background: rgba(15, 23, 42, 0.5);
+      border-radius: 0.75rem;
+      border: 1px solid #1e293b;
+      padding: 1.25rem;
+    }
+    
+    .card-header {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      margin-bottom: 0.75rem;
+    }
+    
+    .card-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+    }
+    
+    .card-dot.cyan { background: #22d3ee; }
+    .card-dot.emerald { background: #34d399; }
+    .card-dot.violet { background: #a78bfa; }
+    .card-dot.amber { background: #fbbf24; }
+    .card-dot.rose { background: #fb7185; }
+    
+    .card h3 {
+      font-size: 0.875rem;
+      font-weight: 600;
+    }
+    
+    .card ul {
+      list-style: none;
+      color: #94a3b8;
+      font-size: 0.75rem;
+    }
+    
+    .card li {
+      margin-bottom: 0.375rem;
+    }
+    
+    .footer {
+      text-align: center;
+      margin-top: 1.5rem;
+      color: #475569;
+      font-size: 0.75rem;
+    }
+
+    .toolbar {
+      display: flex;
+      gap: 0.5rem;
+      margin-left: auto;
+      flex-shrink: 0;
+      align-items: center;
+    }
+    .toolbar-toggle {
+      background: transparent;
+      border: none;
+      color: #475569;
+      cursor: pointer;
+      font-size: 1.25rem;
+      line-height: 1;
+      padding: 0.25rem 0.5rem;
+      border-radius: 0.375rem;
+      transition: color 0.2s, background 0.2s;
+    }
+    .toolbar-toggle:hover { color: #94a3b8; background: rgba(30, 41, 59, 0.5); }
+    .toolbar-actions {
+      display: none;
+      gap: 0.5rem;
+    }
+    .toolbar.expanded .toolbar-actions { display: flex; }
+    .toolbar-actions button {
+      background: rgba(30, 41, 59, 0.8);
+      border: 1px solid #334155;
+      color: #94a3b8;
+      padding: 0.375rem 0.75rem;
+      border-radius: 0.375rem;
+      font-family: inherit;
+      font-size: 0.75rem;
+      cursor: pointer;
+      transition: all 0.2s;
+      white-space: nowrap;
+    }
+    .toolbar-actions button:hover {
+      background: rgba(51, 65, 85, 0.8);
+      color: white;
+      border-color: #475569;
+    }
+
+    @media print {
+      body { background: #020617; padding: 1rem; }
+      .toolbar { display: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container" id="report-container">
+    <!-- Header -->
+    <div class="header">
+      <div class="header-row">
+        <div class="pulse-dot"></div>
+        <h1>Rift 终端核心与双向流控架构</h1>
+        <div class="toolbar">
+          <div class="toolbar-actions">
+            <button onclick="copyAsImage(this)">📋 Copy</button>
+            <button onclick="downloadPNG(this)">🖼️ PNG</button>
+            <button onclick="downloadPDF(this)">📄 PDF</button>
+          </div>
+          <button class="toolbar-toggle" onclick="this.parentElement.classList.toggle('expanded')" title="Export options" aria-label="Export options">⋯</button>
+        </div>
+      </div>
+      <p class="subtitle">pty.rs · terminal/ · window/ · input.rs · shell_integration/ —— 4MB 双向背压、6ms 解析预算、OSC 133 语义块与双协议输入</p>
+    </div>
+
+    <!-- Main Diagram -->
+    <div class="diagram-container">
+      <svg viewBox="0 0 1220 740">
+<defs>
+<marker id="arrowhead" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><polygon points="0 0, 10 3.5, 0 7" fill="#64748b" /></marker>
+<pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1e293b" stroke-width="0.5"/></pattern>
+</defs>
+<rect width="100%" height="100%" fill="url(#grid)" />
+<!-- Boundaries -->
+<rect x="20" y="40" width="320" height="640" rx="12" fill="transparent" stroke="#fbbf24" stroke-width="1" stroke-dasharray="8,4"/>
+<text x="32" y="56" fill="#fbbf24" font-size="9" font-weight="600">I/O 线程层 (零阻塞 · 双向流控)</text>
+<rect x="400" y="40" width="800" height="640" rx="12" fill="transparent" stroke="#22d3ee" stroke-width="1" stroke-dasharray="8,4"/>
+<text x="412" y="56" fill="#22d3ee" font-size="9" font-weight="600">UI 主线程 · 终端核心状态机 (window/ · terminal/ · input.rs)</text>
+<!-- Arrows (behind boxes) -->
+<line x1="180" y1="150" x2="180" y2="188" stroke="#94a3b8" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<path d="M 180 320 L 180 295 L 332 295 L 332 112 L 322 112" fill="none" stroke="#fb7185" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="320" y1="235" x2="356" y2="235" stroke="#fb923c" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="356" y1="365" x2="322" y2="365" stroke="#fb7185" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="320" y1="495" x2="356" y2="495" stroke="#fb923c" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="384" y1="120" x2="418" y2="120" stroke="#fb923c" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="780" y1="120" x2="808" y2="120" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="600" y1="170" x2="600" y2="208" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="780" y1="260" x2="808" y2="260" stroke="#a78bfa" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="600" y1="310" x2="600" y2="348" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="995" y1="170" x2="995" y2="208" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="995" y1="310" x2="995" y2="348" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<line x1="810" y1="300" x2="792" y2="300" stroke="#22d3ee" stroke-width="1.5"/>
+<path d="M 792 300 L 792 540 L 782 540" fill="none" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<path d="M 320 620 L 356 620" fill="none" stroke="#22d3ee" stroke-width="1.5"/>
+<path d="M 384 620 L 995 620 L 995 592" fill="none" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<path d="M 995 620 L 995 665 L 370 665 L 370 662" fill="none" stroke="#fb7185" stroke-width="1.5"/>
+<path d="M 810 540 L 795 540 L 795 650 L 386 650 L 386 365 L 384 365" fill="none" stroke="#fb7185" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<!-- Components -->
+<rect x="40" y="75" width="280" height="75" rx="6" fill="#0f172a"/>
+<rect x="40" y="75" width="280" height="75" rx="6" fill="rgba(30, 41, 59, 0.5)" stroke="#94a3b8" stroke-width="1.5"/>
+<text x="180.0" y="94" fill="white" font-size="11" font-weight="600" text-anchor="middle">子进程 / Shell</text>
+<text x="180.0" y="109" fill="#94a3b8" font-size="9" text-anchor="middle">zsh (ZDOTDIR) · bash (--rcfile) · fish</text>
+<text x="180.0" y="122" fill="#94a3b8" font-size="9" text-anchor="middle">注入 OSC 133 语义提示符 + OSC 7 工作目录</text>
+<text x="180.0" y="143" fill="#94a3b8" font-size="7" text-anchor="middle">不改写用户 rc 文件</text>
+<rect x="40" y="190" width="280" height="90" rx="6" fill="#0f172a"/>
+<rect x="40" y="190" width="280" height="90" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="180.0" y="209" fill="white" font-size="11" font-weight="600" text-anchor="middle">pty-reader 线程 (src/pty.rs)</text>
+<text x="180.0" y="224" fill="#94a3b8" font-size="9" text-anchor="middle">poll(master_fd, shutdown_pipe, -1) 空闲零唤醒</text>
+<text x="180.0" y="237" fill="#94a3b8" font-size="9" text-anchor="middle">自适应块大小 4KB → READ_CHUNK (64KB)</text>
+<text x="180.0" y="250" fill="#94a3b8" font-size="9" text-anchor="middle">零分配对象池 pool_rx 复用 Vec&lt;u8&gt;</text>
+<text x="180.0" y="273" fill="#34d399" font-size="7" text-anchor="middle">关闭通过 1 字节 self-pipe 立即退出</text>
+<rect x="40" y="320" width="280" height="90" rx="6" fill="#0f172a"/>
+<rect x="40" y="320" width="280" height="90" rx="6" fill="rgba(136, 19, 55, 0.4)" stroke="#fb7185" stroke-width="1.5"/>
+<text x="180.0" y="339" fill="white" font-size="11" font-weight="600" text-anchor="middle">pty-writer 线程 (防死锁设计)</text>
+<text x="180.0" y="354" fill="#94a3b8" font-size="9" text-anchor="middle">顺序排空输入队列写入 master_fd</text>
+<text x="180.0" y="367" fill="#94a3b8" font-size="9" text-anchor="middle">UI 线程永不直接 write_all(master)</text>
+<text x="180.0" y="380" fill="#94a3b8" font-size="9" text-anchor="middle">超 INPUT_HIGH_WATER (4MB) 丢弃尾部 + Toast</text>
+<text x="180.0" y="403" fill="#fb7185" font-size="7" text-anchor="middle">根治 178s 主线程写阻塞死锁</text>
+<rect x="40" y="450" width="280" height="90" rx="6" fill="#0f172a"/>
+<rect x="40" y="450" width="280" height="90" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="180.0" y="469" fill="white" font-size="11" font-weight="600" text-anchor="middle">SSH 后台会话 (russh + tokio)</text>
+<text x="180.0" y="484" fill="#94a3b8" font-size="9" text-anchor="middle">SshPty 与 Local Pty 统一封装为 PtyKind</text>
+<text x="180.0" y="497" fill="#94a3b8" font-size="9" text-anchor="middle">known_hosts 校验 · 未知主机弹 HostKeyPrompt</text>
+<text x="180.0" y="533" fill="#34d399" font-size="7" text-anchor="middle">另含 PtyKind::Inert 供无头截图</text>
+<rect x="40" y="580" width="280" height="80" rx="6" fill="#0f172a"/>
+<rect x="40" y="580" width="280" height="80" rx="6" fill="rgba(30, 41, 59, 0.5)" stroke="#94a3b8" stroke-width="1.5"/>
+<text x="180.0" y="599" fill="white" font-size="11" font-weight="600" text-anchor="middle">OS 键盘 / 鼠标事件</text>
+<text x="180.0" y="614" fill="#94a3b8" font-size="9" text-anchor="middle">winit KeyEvent → KeyInput 纯数据视图</text>
+<text x="180.0" y="627" fill="#94a3b8" font-size="9" text-anchor="middle">支持单元测试黄金字节序列验证</text>
+<rect x="358" y="75" width="26" height="585" rx="4" fill="#0f172a"/>
+<rect x="358" y="75" width="26" height="585" rx="4" fill="rgba(251, 146, 60, 0.3)" stroke="#fb923c" stroke-width="1"/>
+<text x="371.0" y="370.5" fill="#fb923c" font-size="8" text-anchor="middle" transform="rotate(-90 371.0 370.5)">有界 sync_channel (64×64KB ≈ 4MB 背压) + wake::wake()</text>
+<rect x="420" y="75" width="360" height="95" rx="6" fill="#0f172a"/>
+<rect x="420" y="75" width="360" height="95" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="600.0" y="94" fill="white" font-size="11" font-weight="600" text-anchor="middle">WindowManager · 公平轮询与解析预算</text>
+<text x="600.0" y="109" fill="#94a3b8" font-size="9" text-anchor="middle">tabs: Vec&lt;Tab&gt; · rr_next 防单窗格饿死</text>
+<text x="600.0" y="122" fill="#94a3b8" font-size="9" text-anchor="middle">单次解析上限 PARSE_BUDGET = 6ms</text>
+<text x="600.0" y="135" fill="#94a3b8" font-size="9" text-anchor="middle">未解析完留存 Pane.carry + backlog=true</text>
+<text x="600.0" y="163" fill="#34d399" font-size="7" text-anchor="middle">渲染与解析解耦，渲染按 8ms 节流</text>
+<rect x="810" y="75" width="370" height="95" rx="6" fill="#0f172a"/>
+<rect x="810" y="75" width="370" height="95" rx="6" fill="rgba(8, 51, 68, 0.4)" stroke="#22d3ee" stroke-width="1.5"/>
+<text x="995.0" y="94" fill="white" font-size="11" font-weight="600" text-anchor="middle">Tab · PaneNode&lt;Pane&gt; 二叉分屏树</text>
+<text x="995.0" y="109" fill="#94a3b8" font-size="9" text-anchor="middle">Leaf(Pane) | Split(dir, ratio, first, second)</text>
+<text x="995.0" y="122" fill="#94a3b8" font-size="9" text-anchor="middle">zoomed 单窗格放大 · 非活动 Tab 延迟 reflow</text>
+<text x="995.0" y="135" fill="#94a3b8" font-size="9" text-anchor="middle">Pane.id 跨 Tab 稳定 (pane_uid)</text>
+<text x="995.0" y="163" fill="#22d3ee" font-size="7" text-anchor="middle">TIOCSWINSZ 同时上报行列与像素尺寸</text>
+<rect x="420" y="210" width="360" height="100" rx="6" fill="#0f172a"/>
+<rect x="420" y="210" width="360" height="100" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="600.0" y="229" fill="white" font-size="11" font-weight="600" text-anchor="middle">VT 解析 · vte::Parser + fastpath.rs</text>
+<text x="600.0" y="244" fill="#94a3b8" font-size="9" text-anchor="middle">ASCII 打印字符快速路径绕过逐字符开销</text>
+<text x="600.0" y="257" fill="#94a3b8" font-size="9" text-anchor="middle">ansi.rs 实现 Perform: CSI / OSC / DCS / ESC</text>
+<text x="600.0" y="270" fill="#94a3b8" font-size="9" text-anchor="middle">OSC 52 剪贴板策略 · OSC 7/1337 CWD · OSC 9/777</text>
+<text x="600.0" y="303" fill="#34d399" font-size="7" text-anchor="middle">response_queue 回写终端查询应答</text>
+<rect x="810" y="210" width="370" height="100" rx="6" fill="#0f172a"/>
+<rect x="810" y="210" width="370" height="100" rx="6" fill="rgba(76, 29, 149, 0.4)" stroke="#a78bfa" stroke-width="1.5"/>
+<text x="995.0" y="229" fill="white" font-size="11" font-weight="600" text-anchor="middle">Terminal · 双网格与滚动历史</text>
+<text x="995.0" y="244" fill="#94a3b8" font-size="9" text-anchor="middle">grid (主屏) ⇄ alt_grid (全屏 TUI 如 vim/tmux)</text>
+<text x="995.0" y="257" fill="#94a3b8" font-size="9" text-anchor="middle">scrollback: VecDeque 淘汰计数 evicted_lines</text>
+<text x="995.0" y="270" fill="#94a3b8" font-size="9" text-anchor="middle">epoch 版本号在 reflow/切屏时自动失效选区</text>
+<text x="995.0" y="303" fill="#a78bfa" font-size="7" text-anchor="middle">extras.rs 稀疏存储组合字符与超链接</text>
+<rect x="420" y="350" width="360" height="100" rx="6" fill="#0f172a"/>
+<rect x="420" y="350" width="360" height="100" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="600.0" y="369" fill="white" font-size="11" font-weight="600" text-anchor="middle">semantic.rs · OSC 133 命令块状态机</text>
+<text x="600.0" y="384" fill="#94a3b8" font-size="9" text-anchor="middle">A (Prompt) → B (Command) → C (Output) → D (ExitCode)</text>
+<text x="600.0" y="397" fill="#94a3b8" font-size="9" text-anchor="middle">记录每条命令起止行、文本、退出码、耗时</text>
+<text x="600.0" y="410" fill="#94a3b8" font-size="9" text-anchor="middle">供 blocks_ui / Inline Fix / Agent / MCP 消费</text>
+<text x="600.0" y="443" fill="#34d399" font-size="7" text-anchor="middle">支持 shell 退出码失败自动触发修复</text>
+<rect x="810" y="350" width="370" height="100" rx="6" fill="#0f172a"/>
+<rect x="810" y="350" width="370" height="100" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="995.0" y="369" fill="white" font-size="11" font-weight="600" text-anchor="middle">reflow.rs · 窗口缩放与软换行重排</text>
+<text x="995.0" y="384" fill="#94a3b8" font-size="9" text-anchor="middle">追踪 wrapped 软换行标记，合并逻辑行后按新列宽折行</text>
+<text x="995.0" y="397" fill="#94a3b8" font-size="9" text-anchor="middle">同步映射主光标位置，避免缩放错位</text>
+<text x="995.0" y="410" fill="#94a3b8" font-size="9" text-anchor="middle">images.rs 支持内联图像协议与回收</text>
+<text x="995.0" y="443" fill="#34d399" font-size="7" text-anchor="middle">非活动 Tab 推迟到切换时 flush</text>
+<rect x="420" y="490" width="360" height="100" rx="6" fill="#0f172a"/>
+<rect x="420" y="490" width="360" height="100" rx="6" fill="rgba(8, 51, 68, 0.4)" stroke="#22d3ee" stroke-width="1.5"/>
+<text x="600.0" y="509" fill="white" font-size="11" font-weight="600" text-anchor="middle">Selection · 选区与滚动锚定</text>
+<text x="600.0" y="524" fill="#94a3b8" font-size="9" text-anchor="middle">绝对行坐标 (evicted_lines 补偿) 滚动不漂移</text>
+<text x="600.0" y="537" fill="#94a3b8" font-size="9" text-anchor="middle">字符 / 词 / 行选择模式 · scroll_on_output 可配</text>
+<text x="600.0" y="583" fill="#22d3ee" font-size="7" text-anchor="middle">滚动到历史时锁定视口不跳底</text>
+<rect x="810" y="490" width="370" height="100" rx="6" fill="#0f172a"/>
+<rect x="810" y="490" width="370" height="100" rx="6" fill="rgba(136, 19, 55, 0.4)" stroke="#fb7185" stroke-width="1.5"/>
+<text x="995.0" y="509" fill="white" font-size="11" font-weight="600" text-anchor="middle">input.rs · 双协议键盘编码器</text>
+<text x="995.0" y="524" fill="#94a3b8" font-size="9" text-anchor="middle">默认 Legacy xterm 编码器</text>
+<text x="995.0" y="537" fill="#94a3b8" font-size="9" text-anchor="middle">程序推入 CSI > flags u 时切换 Kitty 协议</text>
+<text x="995.0" y="550" fill="#94a3b8" font-size="9" text-anchor="middle">完整实现 Flags 1/2/4/8/16 (消歧·事件·关联文本)</text>
+<text x="995.0" y="583" fill="#fb7185" font-size="7" text-anchor="middle">同步广播模式可写入全部 Pane</text>
+<!-- Labels & legend -->
+<text x="215" y="173" fill="#94a3b8" font-size="8" text-anchor="middle">master fd</text>
+<text x="632" y="192" fill="#94a3b8" font-size="8" text-anchor="middle">6ms 预算</text>
+<text x="630" y="333" fill="#94a3b8" font-size="8" text-anchor="middle">OSC 133</text>
+<text x="1018" y="192" fill="#94a3b8" font-size="8" text-anchor="middle">resize</text>
+<text x="690" y="614" fill="#94a3b8" font-size="8" text-anchor="start">KeyInput</text>
+<text x="590" y="644" fill="#94a3b8" font-size="8" text-anchor="start">编码字节 → pty-writer / ssh</text>
+<text x="20" y="714" fill="white" font-size="10" font-weight="600">Legend</text>
+<rect x="90" y="705" width="16" height="10" rx="2" fill="rgba(8, 51, 68, 0.4)" stroke="#22d3ee" stroke-width="1"/>
+<text x="112" y="713" fill="#94a3b8" font-size="8">UI / 渲染</text>
+<rect x="215" y="705" width="16" height="10" rx="2" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1"/>
+<text x="237" y="713" fill="#94a3b8" font-size="8">核心 / 功能模块</text>
+<rect x="340" y="705" width="16" height="10" rx="2" fill="rgba(136, 19, 55, 0.4)" stroke="#fb7185" stroke-width="1"/>
+<text x="362" y="713" fill="#94a3b8" font-size="8">安全边界</text>
+<rect x="465" y="705" width="16" height="10" rx="2" fill="rgba(76, 29, 149, 0.4)" stroke="#a78bfa" stroke-width="1"/>
+<text x="487" y="713" fill="#94a3b8" font-size="8">持久化</text>
+<rect x="590" y="705" width="16" height="10" rx="2" fill="rgba(251, 146, 60, 0.3)" stroke="#fb923c" stroke-width="1"/>
+<text x="612" y="713" fill="#94a3b8" font-size="8">跨线程通道</text>
+<rect x="715" y="705" width="16" height="10" rx="2" fill="rgba(30, 41, 59, 0.5)" stroke="#94a3b8" stroke-width="1"/>
+<text x="737" y="713" fill="#94a3b8" font-size="8">外部参与者</text>
+</svg>
+    </div>
+
+    <!-- Info Cards -->
+    <div class="cards">
+      <div class="card">
+        <div class="card-header">
+          <div class="card-dot amber"></div>
+          <h3>双向流控与零死锁</h3>
+        </div>
+        <ul>
+          <li>• 输出侧: 64×64KB 有界队列 + 对象池复用，满时阻塞 reader 触发内核反压</li>
+          <li>• 输入侧: 独立 pty-writer 线程隔离 write_all，超 4MB 高水位丢弃防 OOM</li>
+          <li>• 空闲时 reader 在 poll(-1) 休眠，关闭时经 self-pipe 1 字节秒级退出</li>
+          <li>• 启动时自动调高 RLIMIT_NOFILE 防止多窗格耗尽 fd</li>
+        </ul>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div class="card-dot cyan"></div>
+          <h3>低延迟解析与存储</h3>
+        </div>
+        <ul>
+          <li>• WindowManager 轮询所有 Pane，单次 parse 限 6ms，余量暂存 carry</li>
+          <li>• fastpath 针对纯 ASCII 文本批量写入 Grid，跳过逐字状态切换</li>
+          <li>• Cell 紧凑定长存储，稀有属性（宽字符组合/超链接）下沉到 extras 侧表</li>
+          <li>• evicted_lines + epoch 保障滚动与 reflow 下选区绝对正确</li>
+        </ul>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div class="card-dot emerald"></div>
+          <h3>现代终端协议栈</h3>
+        </div>
+        <ul>
+          <li>• shell_integration 零侵入注入 zsh/bash/fish，提供精确命令边界</li>
+          <li>• OSC 133 A/B/C/D 驱动 Warp 风格命令块、失败检测与 MCP 读块</li>
+          <li>• input.rs 完整实现 Kitty Keyboard Protocol Flags 1/2/4/8/16</li>
+          <li>• PtyKind 统一 Local、SSH 与 Inert，无头测试与截图无缝复用</li>
+        </ul>
+      </div>
+    </div>
+
+    <!-- Footer -->
+    <p class="footer">
+      Rift v0.5.0 • src/pty.rs (0.9k) · src/terminal (7.0k) · src/window (4.6k) · src/input.rs (1.4k) • 详见 docs/architecture/01-terminal-core.md
+    </p>
+  </div>
+
+  <script>
+    async function copyAsImage(btn) {
+      const orig = btn.textContent;
+      try {
+        const el = document.getElementById('report-container');
+        const r = el.getBoundingClientRect();
+        const pad = 32;
+        const canvas = await html2canvas(document.body, { backgroundColor: '#020617', scale: 2, useCORS: true, ignoreElements: (e) => e.classList && e.classList.contains('toolbar'), x: r.left + window.scrollX - pad, y: r.top + window.scrollY - pad, width: r.width + pad * 2, height: r.height + pad * 2 });
+        const blob = await new Promise(r => canvas.toBlob(r, 'image/png'));
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+        btn.textContent = '✓ Copied!';
+      } catch (e) {
+        btn.textContent = '✗ Failed';
+      }
+      setTimeout(() => btn.textContent = orig, 2000);
+    }
+
+    async function downloadPNG(btn) {
+      const orig = btn.textContent;
+      btn.textContent = '⏳ ...';
+      try {
+        const el = document.getElementById('report-container');
+        const r = el.getBoundingClientRect();
+        const pad = 32;
+        const canvas = await html2canvas(document.body, { backgroundColor: '#020617', scale: 2, useCORS: true, ignoreElements: (e) => e.classList && e.classList.contains('toolbar'), x: r.left + window.scrollX - pad, y: r.top + window.scrollY - pad, width: r.width + pad * 2, height: r.height + pad * 2 });
+        const link = document.createElement('a');
+        link.download = 'rift-terminal-core.png';
+        link.href = canvas.toDataURL('image/png');
+        link.click();
+        btn.textContent = '✓ Done!';
+      } catch (e) {
+        btn.textContent = '✗ Failed';
+      }
+      setTimeout(() => btn.textContent = orig, 2000);
+    }
+
+    async function downloadPDF(btn) {
+      const orig = btn.textContent;
+      btn.textContent = '⏳ ...';
+      try {
+        const el = document.getElementById('report-container');
+        const r = el.getBoundingClientRect();
+        const pad = 32;
+        const canvas = await html2canvas(document.body, { backgroundColor: '#020617', scale: 2, useCORS: true, ignoreElements: (e) => e.classList && e.classList.contains('toolbar'), x: r.left + window.scrollX - pad, y: r.top + window.scrollY - pad, width: r.width + pad * 2, height: r.height + pad * 2 });
+        const imgData = canvas.toDataURL('image/png');
+        const { jsPDF } = window.jspdf;
+        const orientation = canvas.width > canvas.height ? 'landscape' : 'portrait';
+        const pdf = new jsPDF({ orientation, unit: 'px', format: [canvas.width, canvas.height], hotfixes: ['px_scaling'] });
+        pdf.addImage(imgData, 'PNG', 0, 0, canvas.width, canvas.height);
+        pdf.save('rift-terminal-core.pdf');
+        btn.textContent = '✓ Done!';
+      } catch (e) {
+        btn.textContent = '✗ Failed';
+      }
+      setTimeout(() => btn.textContent = orig, 2000);
+    }
+  </script>
+</body>
+</html>
