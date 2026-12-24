@@ -165,13 +165,13 @@ sequenceDiagram
 
 ### 2.2 关键实现细节与设计权衡
 
-- **自管道（Self-Pipe）为何不可替代**：当用户在终端启动后台任务（`cmd &`）或守护进程后关闭 Pane，即使 shell 进程退出，孤儿进程仍持有 PTY slave fd，导致 master 永远收不到 `EOF` / `EIO`。若 `pty-reader` 阻塞在普通 `read()` 上，每关闭一个此类 Pane 就会永久泄漏 1 个线程 + 1 组 fd，直到进程撞上 `EMFILE`。Rift 用 [`make_shutdown_pipe`](../../src/pty.rs#L81) 创建非阻塞 `FD_CLOEXEC` 管道，并 `dup_cloexec` 一份读端给 `pty-writer`（[pty.rs](../../src/pty.rs#L284)），使读写双线程在 `poll(..., -1)` 中零轮询休眠，又能在 `Drop` 写入 1 字节后 1 ms 内同步退出（回归测试 [`self_pipe_wakes_reader_promptly_on_drop`](../../src/pty.rs#L815) 与 [`writer_thread_exits_promptly_on_drop_when_blocked_on_unread_stdin`](../../src/pty.rs#L894)）。
-- **自适应读缓冲与零分配回收**：`pty-reader` 初始分配 `INITIAL_READ_BUF = 8 KiB`（贴合 macOS 1 KiB PTY 单次读并留在 L1 Cache），每当读满 `n == buf.len()` 时翻倍增长直至 `READ_CHUNK = 64 KiB`（[pty.rs](../../src/pty.rs#L361-L363)）。只有 `n >= POOL_MIN_SEND`（256 B）才直接移交整块 `Vec` 并由主线程经 [`Pty::return_buf`](../../src/pty.rs#L609) 归还给 `pool_tx`，避免单字节交互回显浪费 64 KiB 缓冲；同时 256 B 的阈值足够低，让 macOS 上 1 KiB 块刷屏也能享受零分配复用。
-- **`wake_pending` 的无丢失重装协议**：`pty-reader` 用 `wake_pending.swap(true, AcqRel)` 合并刷屏期间的冗余唤醒事件；主线程 [`Pty::try_read`](../../src/pty.rs#L530-L541) 在首次 `try_recv()` 返回 `Empty` 时，**先** `wake_pending.store(false, Release)`，**再**做第二次 `try_recv()`。这个经典的“先清标志再复查”顺序保证不会在 `Empty` 与清标志的窗口内丢失新到数据且没人再发唤醒。
-- **优雅退出、孤儿防僵尸与防 PID 复用误杀**：
-  - `pty-reaper` 线程独占 `Child` 并阻塞在 `child.wait()`（[pty.rs](../../src/pty.rs#L469-L478)），退出后立刻设 `state.reaped = true`（表示内核 PID 已回收释放），随后休眠 `EXIT_PUBLISH_DELAY = 120 ms` 再发布 `state.code`，确保 `pty-reader` 有时间把子进程临终前的最后一批输出排空，使 `[process exited N]` 永远出现在真实输出之后。
-  - [`Pty::hangup`](../../src/pty.rs#L546-L581) 通过 `hung_up: AtomicBool` 保证幂等，同时向 `tcgetpgrp` 前台进程组（`foreground_pgid()`）和 shell 会话首进程组（`pid`）发 `SIGHUP`，并拉起 `pty-killer` 线程在 `KILL_GRACE = 2 s` 后检查 `!state.reaped.load(Acquire)` 才升级为 `SIGKILL`——绝不向已被内核回收复用的 PID 发信号。
-- **健壮降级**：[`Pty::spawn_with_fallback`](../../src/pty.rs#L214) 在用户 `$SHELL` 配置失效或文件被删时自动回退 `/bin/sh`；若连回退也失败（如 `EMFILE`），[`Pane::new_in`](../../src/window/pane.rs#L289-L315) 会降级为 `PtyKind::Inert` 并打印红色错误横幅，绝不 panic 拖垮已有标签页。
+- **自管道（Self-Pipe）与无孤儿派生守卫**：当用户在终端启动后台任务（`cmd &`）或守护进程后关闭 Pane，即使 shell 进程退出，孤儿进程仍持有 PTY slave fd，导致 master 永远收不到 `EOF` / `EIO`。若 `pty-reader` 阻塞在普通 `read()` 上，每关闭一个此类 Pane 就会永久泄漏 1 个线程 + 1 组 fd，直到进程撞上 `EMFILE`。Rift 用 [`make_shutdown_pipe`](../../src/pty.rs#L81) 创建非阻塞 `FD_CLOEXEC` 管道（Linux 下直接使用 `libc::pipe2(..., O_CLOEXEC | O_NONBLOCK)` 消除多线程并发 fork 时的 FD 泄漏竞态），并 `dup_cloexec` 一份读端给 `pty-writer`，使读写双线程在 `poll(..., -1)` 中零轮询休眠，又能在 `Drop` 写入 1 字节后 1 ms 内同步退出。此外，`spawn` 过程使用 RAII `SpawnChildGuard` 包裹新派生的 `Child`：一旦后续管道复制或后台线程创建失败，析构器立即 `kill()` + `wait()` 回收子进程，绝不泄漏孤儿 shell。
+- **自适应读缓冲与零分配回收**：`pty-reader` 初始分配 `INITIAL_READ_BUF = 8 KiB`（贴合 macOS 1 KiB PTY 单次读并留在 L1 Cache），每当读满 `n == buf.len()` 时翻倍增长直至 `READ_CHUNK = 64 KiB`。只有 `n >= POOL_MIN_SEND`（256 B）才直接移交整块 `Vec` 并由主线程经 `Pty::return_buf` 归还给 `pool_tx`，避免单字节交互回显浪费 64 KiB 缓冲；同时 256 B 的阈值足够低，让 macOS 上 1 KiB 块刷屏也能享受零分配复用。
+- **`wake_pending` 的无丢失重装协议**：`pty-reader` 用 `wake_pending.swap(true, AcqRel)` 合并刷屏期间的冗余唤醒事件；主线程 `Pty::try_read` 在首次 `try_recv()` 返回 `Empty` 时，**先** `wake_pending.store(false, Release)`，**再**做第二次 `try_recv()`。这个经典的“先清标志再复查”顺序保证不会在 `Empty` 与清标志的窗口内丢失新到数据且没人再发唤醒。
+- **优雅退出、孤儿防僵尸与 `reap_lock` 严防 PID 复用误杀**：
+  - `ChildState` 内部除原子标志外还持有一对 `reap_lock: Mutex<bool>` 与 `reap_cv: Condvar`。`pty-reaper` 线程独占 `Child` 阻塞在 `child.wait()`，返回后立即获取 `reap_lock` 置 `*done = true`、`state.reaped = true` 并 `notify_all()`，随后休眠 `EXIT_PUBLISH_DELAY = 120 ms` 再发布 `state.code`，确保 `pty-reader` 有时间排空临终前最后一批输出。
+  - `Pty::hangup` 通过 `hung_up: AtomicBool` 保证幂等，立即向当前 `tcgetpgrp` 前台进程组（`fg_pgid`）和会话首进程组（`pid`）发 `SIGHUP`；随后 `pty-killer` 线程在 `reap_cv.wait_timeout(..., KILL_GRACE = 2 s)` 上等待——若 2 秒宽限期满仍未退出，**在持有 `reap_lock` 互斥锁的前提下**仅对受锁同步保护的会话首进程组 `pid` 发送 `SIGKILL`（绝不向 2 秒前采样、无回收同步的 `fg_pgid` 盲发 `SIGKILL`），从根源上杜绝内核 PID 复用窗口期误杀无关系统进程。
+- **健壮降级**：`Pty::spawn_with_fallback` 在用户 `$SHELL` 配置失效或文件被删时自动回退 `/bin/sh`；若连回退也失败（如 `EMFILE`），`Pane::new_in` 会降级为 `PtyKind::Inert` 并打印红色错误横幅，绝不 panic 拖垮已有标签页。
 
 ---
 
@@ -181,11 +181,11 @@ sequenceDiagram
 
 标准 `vte::Parser` 是一个按字节驱动的 Paul Williams 状态机，每字节都要查表并回调 `Perform`。在 `cat` 大文件、编译日志或彩色 `ls` 刷屏场景下，95% 以上的字节是连续可打印 ASCII、基础 C0 控制符（`\r\n\t\b`）和普通 SGR 颜色序列（`ESC [ ... m`）。
 
-Rift 在 [`window/pane.rs::feed_into`](../../src/window/pane.rs#L110-L157) 构建了一层**等价性可证明的旁路加速器**，核心机制是 [`FeedHandler`](../../src/window/pane.rs#L37-L72) 维护的 `ground: bool` 标志：只有当 `vte` 刚刚完成一次 ASCII `print`、`csi_dispatch` 或 `esc_dispatch`（且 `apc_scan` 处于 `Idle`）时，才能确定 `vte::Parser` 处于 Ground 状态，从而安全启用三条快速通道。
+Rift 在 [`window/pane.rs::feed_into`](../../src/window/pane.rs#L110-L165) 构建了一层**等价性可证明的旁路加速器**，核心机制是 [`FeedHandler`](../../src/window/pane.rs#L37-L72) 维护的 `ground: bool` 标志：只有当 `vte` 刚刚完成一次 ASCII `print`、`csi_dispatch` 或 `esc_dispatch`，**且 `!h.term.apc_active()`（带外 `ApcScan` 处于 `Idle`）**时，才能确定双状态机均处于 Ground 状态，从而安全启用三条快速通道。
 
 ```mermaid
 flowchart TD
-    In(["字节切片 data[i..n]"]) --> Gr{"ground == true?"}
+    In(["字节切片 data[i..n]"]) --> Gr{"ground && !apc_active()?"}
 
     Gr -- "是 (已知 vte 在 Ground<br/>且 ApcScan::Idle)" --> B{"检查 data[i]"}
     B -- "0x20..=0x7e<br/>且 ascii_fast_ok()" --> SWAR["SWAR u64 扫描 8 字节/轮<br/>scan_printable_ascii()"]
@@ -205,10 +205,10 @@ flowchart TD
 
     subgraph SlowPath["标准逐字节路径"]
         Slow["取单字节 byte; h.ground = false"] --> ApcCheck{"byte == 0x1b<br/>或 apc_active()?"}
-        ApcCheck -- 是 --> ApcFeed["Terminal::feed_apc_byte(byte)<br/>带外识别 Kitty 图形"]
+        ApcCheck -- 是 --> ApcFeed["bel_term = Terminal::feed_apc_byte(byte)<br/>带外识别 Kitty 图形"]
         ApcCheck -- 否 --> VteAdv
-        ApcFeed --> VteAdv["vte::Parser::advance(&mut h, byte)"]
-        VteAdv --> UpdateGr["ground = h.ground<br/>(ASCII print / CSI / ESC 后复原)"]
+        ApcFeed --> VteAdv["vte::Parser::advance(&mut h, byte)<br/>若 bel_term 则补喂 ESC \\ 同步退出 SosPmApcString"]
+        VteAdv --> UpdateGr["ground = h.ground && !apc_active()<br/>(ASCII print / CSI / ESC 后复原)"]
     end
 
     Next --> Loop{"i < n?"}
@@ -221,34 +221,38 @@ flowchart TD
 
 为什么这三条热路径既快又绝对安全？
 
-1. **SWAR 8 字节无分支 ASCII 扫描**（[`scan_printable_ascii`](../../src/window/pane.rs#L83-L107)）：把 8 个连续字节装入一个 `u64` 字 `w`，用三条位运算同时检验所有 8 个通道是否满足 `0x20 <= b <= 0x7e`：
+1. **SWAR 8 字节无分支 ASCII 扫描**（`scan_printable_ascii`）：把 8 个连续字节装入一个 `u64` 字 `w`，用三条位运算同时检验所有 8 个通道是否满足 `0x20 <= b <= 0x7e`：
    - `(w & 0x8080...) == 0` 保证每字节 `<= 0x7f`（且避免后续加法产生跨通道进位）；
    - `((w + 0x6060...) ^ 0x8080...) & 0x8080... == 0` 保证每字节 `>= 0x20`；
    - `(w + 0x0101...) & 0x8080... == 0` 排除 `0x7f`（DEL）。
    任意一字节不满足即跳出并由尾部标量循环定位精确边界。
-2. **批量行写入**（[`print_ascii_run`](../../src/terminal/fastpath.rs#L28-L92)）：预先检查 `ascii_fast_ok()`（要求 `cols > 0`、`!insert_mode`、当前激活字符集不是 `Charset::LineDrawing`），把 `pen_extra()` 和模板 `Cell::with_pen` 提到循环外；按当前行剩余列宽 `room = cols - col` 整段切分写入；仅在段首/段尾各做一次宽字符孤儿修复（若覆写了某宽字符的右半 `'\0'` 则清空其左半，若覆写了左半则把紧随其后的 `'\0'` 改为空格），每行只调一次 `grid.raise(r, after)`。
-3. **快速 SGR 解析**（[`try_fast_sgr`](../../src/terminal/fastpath.rs#L99-L147)）：精确复刻 `vte::Params` 的 32 值栈数组布局与 `;`（分组）/ `:`（子参数，如 `38:2::r:g:b`、`4:3` 波浪下划线）语义，然后调用与 `AnsiHandler` **完全共享**的 [`apply_sgr_groups`](../../src/terminal/ansi.rs#L409)。遇到超 4 位数字、超 32 参数或任何非预期字节时立刻返回 `None` 零副作用回退到 `vte::Parser`。
-4. **模糊测试等价性证明**：[pane.rs](../../src/window/pane.rs#L521-L643) 包含两条随机 Fuzz 回归测试（`ascii_fast_path_matches_per_byte_parse` 与 `sgr_and_scroll_fast_paths_match_per_byte_parse_exactly`），在多种窄/宽尺寸和随机切片边界下对比热路径与逐字节参考路径的**每一个单元格、属性、滚动区与光标**，断言完全一致。
+2. **批量行写入**（`print_ascii_run`）：预先检查 `ascii_fast_ok()`（要求 `cols > 0`、`!insert_mode`、当前激活字符集不是 `Charset::LineDrawing`），把 `pen_extra()` 和模板 `Cell::with_pen` 提到循环外；按当前行剩余列宽 `room = cols - col` 整段切分写入；仅在段首/段尾各做一次宽字符孤儿修复（若覆写了某宽字符的右半 `'\0'` 则清空其左半，若覆写了左半则把紧随其后的 `'\0'` 改为空格），每行只调一次 `grid.raise(r, after)`。
+3. **快速 SGR 解析**（`try_fast_sgr`）：精确复刻 `vte::Params` 的 32 值栈数组布局与 `;`（分组）/ `:`（子参数，如 `38:2::r:g:b`、`4:3` 波浪下划线）语义，然后调用与 `AnsiHandler` **完全共享**的 `apply_sgr_groups`。遇到超 4 位数字、超 32 参数或任何非预期字节时立刻返回 `None` 零副作用回退到 `vte::Parser`。
+4. **模糊测试等价性证明**：`pane.rs` 包含随机 Fuzz 回归测试（`ascii_fast_path_matches_per_byte_parse` 与 `sgr_and_scroll_fast_paths_match_per_byte_parse_exactly`），在多种窄/宽尺寸和随机切片边界下对比热路径与逐字节参考路径的**每一个单元格、属性、滚动区与光标**，断言完全一致。
 
 ### 3.2 CSI / ESC / OSC / DCS 分发与带外 APC 扫描
 
 [`AnsiHandler`](../../src/terminal/ansi.rs#L5) 实现了 `vte::Perform`：
 
-- **CSI 零堆分配分发**（[`csi_dispatch`](../../src/terminal/ansi.rs#L72-L231)）：SGR (`m`) 最频繁，跳过 `ParamBuf` 直接走 `apply_sgr`；其余 CSI 用栈上固定 `[u16; 32]` 的 [`ParamBuf`](../../src/terminal/ansi.rs#L24) 收集首参数，分发光标移动、擦除/插删、DEC 模式（`?h`/`?l`）、DECRQM（`?$p` / `$p`）、DECSTR（`!p`）、设备属性（DA1 报 VT220 `\x1b[?62;22c`，DA2 `\x1b[>0;0;0c`，XTVERSION `\x1bP>|Rift <ver>\x1b\\`）、DECSCUSR 光标形状、Kitty 键盘栈（`>u`/`<u`/`=u`/`?u`）与窗口操作（`22/23t` 标题栈、`18t` 尺寸汇报）。每次 CSI 完成后调用 `note_sync_cursor()` 记录 DEC 2026 同步更新触及的最高行。
-- **ESC 分发**（[`esc_dispatch`](../../src/terminal/ansi.rs#L233-L282)）：支持 G0/G1 字符集切换（`ESC ( 0` 盒绘线字符集 `Charset::LineDrawing` / `ESC ( B` ASCII）、`DECALN`（`ESC # 8` 满屏填 `'E'`）、`DECSC`/`DECRC`（`ESC 7`/`8`）、`DECKPAM`/`DECKPNM`（`ESC =`/`>`）、`IND`/`NEL`/`HTS`/`RI`/`RIS`。
-- **OSC 分发**（[`osc_dispatch`](../../src/terminal/ansi.rs#L284-L337)）：处理 `0`/`1`/`2`（窗口/图标标题，注意用 `params[1..].join(&b';')` 防御标题中自带分号）、`52`（剪贴板读写，受 `[security] osc52` 策略与 `OSC52_MAX_B64` 长度门控，详见 [`ClipboardRequest`](../../src/terminal/mod.rs#L78)）、`133` / `633` / `7` / `1337`（语义与 CWD），其余交由 [`handle_osc_extra`](../../src/terminal/extras.rs#L337)（OSC 4/104 调色板覆写、OSC 10/11/12 主题色查询、OSC 8 超链接、OSC 9/777 通知）。
-- **DCS 与带外 APC 扫描**：`vte::Perform` 的 `hook`/`put`/`unhook` 目前为空实现（[ansi.rs](../../src/terminal/ansi.rs#L339-L341)）；而 Kitty 图形协议承载在 APC 字符串（`ESC _ G ... ST`）内，`vte` 状态机对 SOS/PM/APC 静默丢弃且**没有**对应的 `Perform` 回调。因此 `Terminal` 在字节进入 `vte` 之前并行运行一个轻量 4 状态机 [`ApcScan`](../../src/terminal/mod.rs#L94)（[`feed_apc_byte`](../../src/terminal/mod.rs#L1522-L1578)）。
+- **CSI 零堆分配分发**（`csi_dispatch`）：SGR (`m`) 最频繁，跳过 `ParamBuf` 直接走 `apply_sgr`；其余 CSI 用栈上固定 `[u16; 32]` 的 `ParamBuf` 收集首参数，分发光标移动、擦除/插删、DEC 模式（`?h`/`?l`）、DECRQM（`?$p` / `$p`）、DECSTR（`!p`）、设备属性（DA1 报 VT220 `\x1b[?62;22c`，DA2 `\x1b[>0;0;0c`，XTVERSION `\x1bP>|Rift <ver>\x1b\\`）、DECSCUSR 光标形状、Kitty 键盘栈（`>u`/`<u`/`=u`/`?u`）与窗口操作（`22/23t` 标题栈、`18t` 尺寸汇报）。每次 CSI 完成后调用 `note_sync_cursor()` 记录 DEC 2026 同步更新触及的最高行。
+- **ESC 分发**（`esc_dispatch`）：支持 G0/G1 字符集切换（`ESC ( 0` 盒绘线字符集 `Charset::LineDrawing` / `ESC ( B` ASCII）、`DECALN`（`ESC # 8` 满屏填 `'E'`）、`DECSC`/`DECRC`（`ESC 7`/`8`）、`DECKPAM`/`DECKPNM`（`ESC =`/`>`）、`IND`/`NEL`/`HTS`/`RI`/`RIS`。
+- **OSC 分发**（`osc_dispatch`）：处理 `0`/`1`/`2`（窗口/图标标题，注意用 `params[1..].join(&b';')` 防御标题中自带分号）、`52`（剪贴板读写，受 `[security] osc52` 策略与 `OSC52_MAX_B64` 长度门控）、`133` / `633` / `7` / `1337`（语义与 CWD），其余交由 `handle_osc_extra`（OSC 4/104 调色板覆写、OSC 10/11/12 主题色查询、OSC 8 超链接、OSC 9/777 通知）。
+- **DCS 与带外 APC 扫描状态同步**：`vte::Perform` 的 `hook`/`put`/`unhook` 为空实现；而 Kitty 图形协议承载在 APC 字符串（`ESC _ G ... ST`）内，`vte` 状态机对 SOS/PM/APC 静默丢弃且没有回调。因此 `Terminal` 在字节进入 `vte` 之前并行运行轻量 4 状态机 [`ApcScan`](../../src/terminal/mod.rs#L94)（`feed_apc_byte`），并与 `vte::Parser` 严格保持状态同步：
+  1. 在 `Esc` 态收到 C0 执行字节（`0x00..=0x17 | 0x19 | 0x1c..=0x1f`）时与 `vte` 一致保持在 `Esc` 态（`ESC \n _` 仍能识别 APC）；
+  2. 在 `Apc` 态同时支持标准 `ESC \`、`0x9c`（8-bit C1 ST）与宽松 `0x07`（BEL）终止；
+  3. **关键防吞字同步**：标准 `vte` 的 `SosPmApcString` 不把 `0x07`（BEL）当作终止符，若客户端发送 BEL 终止的 Kitty 图像序列，`vte` 会一直卡在 `SosPmApcString` 吞掉后续所有终端输出直到下一次偶然出现 ST！因此当 `feed_apc_byte` 因 `0x07` 返回 `true` 时，`feed_into` 紧接着向 `vte::Parser` 补喂合成 `ESC \`（`0x1b, 0x5c`），强制将 `vte` 同步拉回 `Ground` 态。
 
 ```mermaid
 stateDiagram-v2
     [*] --> Idle
     Idle --> Esc : 0x1b (ESC)
     Esc --> Apc : '_' (0x5f)<br/>清空 apc_buffer
-    Esc --> Esc : 0x1b (允许 ESC ESC _)
-    Esc --> Idle : 其他字节
+    Esc --> Esc : 0x1b 或 C0 执行字节 (与 vte 同步)
+    Esc --> Idle : 其他字节 / CAN / SUB
 
     Apc --> ApcEsc : 0x1b (ESC)
-    Apc --> Idle : 0x07 (BEL 宽松终止)<br/>dispatch_apc()
+    Apc --> Idle : 0x9c (C1 ST) -> dispatch_apc()
+    Apc --> Idle : 0x07 (BEL) -> dispatch_apc()<br/>并向 vte 补喂合成 ESC \\
     Apc --> Apc : 普通字节<br/>len < 64MB 时追加
     Apc --> Idle : 0x18 (CAN) / 0x1a (SUB)<br/>立即中止并清空缓冲
 
@@ -258,7 +262,7 @@ stateDiagram-v2
     ApcEsc --> Idle : 其他字节 / CAN / SUB<br/>放弃本次 APC
 ```
 
-注意两个防 OOM 细节：单次 APC 载荷硬顶 `MAX_APC_LEN = 64 MiB`；且 [`clear_apc_buffer`](../../src/terminal/mod.rs#L1580-L1586) 在清理后会 `shrink_to(64 KiB)`，防止展示过一张大图后每个 Pane 永久占着几十 MB 空缓冲。
+注意两个防 OOM 细节：单次 APC 载荷硬顶 `MAX_APC_LEN = 64 MiB`；且 `clear_apc_buffer` 在清理后会 `shrink_to(64 KiB)`，防止展示过一张大图后每个 Pane 永久占着几十 MB 空缓冲。
 
 ---
 
@@ -393,8 +397,8 @@ classDiagram
 flowchart TD
     subgraph ScrollUp["主屏全屏/区域滚屏 scroll_up(n)"]
         Rot["grid.rows[top..=bot].rotate_left(1)<br/>同步 rotate hi & dirty_rows<br/>(零堆分配复用底行 Vec)"]
-        Rot --> Keep{"!using_alt_screen<br/>且 max_scrollback > 0?"}
-        Keep -- 否 --> NoHist["若主屏: shift_top_lines(1)<br/>fill_row(bottom, blank)"]
+        Rot --> Keep{"!using_alt_screen<br/>&& top == 0<br/>&& max_scrollback > 0?"}
+        Keep -- 否 --> NoHist["若主屏且 top == 0: shift_top_lines(1)<br/>fill_row(bottom, blank)"]
         Keep -- 是 --> Trim["按 hi 上界裁剪尾部空白<br/>keep = trimmed_len(&row[..hi])"]
         Trim --> Full{"scrollback.len()<br/>>= max_scrollback?"}
         Full -- 是 --> Evict["shift_top_lines(1):<br/>evicted_lines += 1<br/>blocks.shift_lines(1)<br/>shift_marks(1) / shift_frame_top(1)"]
@@ -425,24 +429,25 @@ flowchart TD
     X1 -. "selection_epoch" .-> Sync
 ```
 
-这一块有四个极易忽略的工程巧思：
+这一块有五个极易忽略的工程巧思：
 
-1. **12 档粗粒度行缓冲池（[`ROW_CLASSES`](../../src/terminal/mod.rs#L231)）**：回滚行被裁剪后长度参差不齐，如果按精确长度分配，淘汰出来的旧 `Vec` 很难复用；Rift 将容量归档到 12 个粗粒度档位 `[0, 16, 32, 64, 96, 128, 192, 256, 384, 512, 1024, 2048]`，每档保留最多 `ROW_POOL_PER_CLASS = 128` 个空 `Vec`（[`take_row_buf`](../../src/terminal/mod.rs#L1258) / [`recycle_row`](../../src/terminal/mod.rs#L1272)）。内部浪费控制在 ≤ 33% 以内，却让满 `max_scrollback = 10_000` 之后的稳态日志刷屏几乎零 `malloc`/`free`。
-2. **`scroll_offset` 默认钉住历史视口**：当用户上滚翻看历史时（`scroll_offset > 0`），新输出到来会让 `scroll_offset` 同步加 1（上限为 `scrollback.len()`），保证用户正在阅读的那几行不会在眼皮底下跳走；只有开启 `scroll_on_output` 才会在新输出时跳回底部。
-3. **绝对坐标系与双代号同步**：整个主屏的历史 + 活屏统一编号为 `0 .. scrollback.len() + grid.len()`（[`abs_line`](../../src/terminal/mod.rs#L1461)）。任何导致前端淘汰的操作统一经 [`shift_top_lines`](../../src/terminal/mod.rs#L503) 同步递增 `evicted_lines` 并前移 `blocks`、`marks`、`frame_top`；而任何破坏绝对行号连续性的结构变更（列宽变化的 Reflow、切换备用屏、`clear_scrollback`、`clear_buffer`、RIS `reset`）则调用 [`invalidate_selection`](../../src/terminal/mod.rs#L497) 递增 `selection_epoch`。这样外部的 `Selection` 无需向 `Terminal` 注册回调，只需在渲染或复制前调用 [`Selection::sync_terminal`](../../src/window/selection.rs#L277) 即可精确平移或清空选区。
-4. **主屏与备用屏的完全状态隔离**：除了 `grid` / `alt_grid` 互换，DECSC/DECRC 拥有独立的 `saved` / `saved_alt` 槽位（[`active_saved_cursor_mut`](../../src/terminal/mod.rs#L874)），Kitty 键盘协议也维护独立的 `kitty_main` / `kitty_alt` 栈（[`kitty_stack`](../../src/terminal/extras.rs#L131)）。对于 `DECSET 1049`，先保存主屏光标再切入备用屏；`DECRST 1049` 先退出备用屏再恢复主屏光标（[ansi.rs](../../src/terminal/ansi.rs#L370-L380)），确保 `vim` / `less` 退出后主屏光标、滚动区和键盘模式丝毫不乱。
+1. **12 档粗粒度行缓冲池（`ROW_CLASSES`）**：回滚行被裁剪后长度参差不齐，如果按精确长度分配，淘汰出来的旧 `Vec` 很难复用；Rift 将容量归档到 12 个粗粒度档位 `[0, 16, 32, 64, 96, 128, 192, 256, 384, 512, 1024, 2048]`，每档保留最多 `ROW_POOL_PER_CLASS = 128` 个空 `Vec`（`take_row_buf` / `recycle_row`）。内部浪费控制在 ≤ 33% 以内，却让满 `max_scrollback = 10_000` 之后的稳态日志刷屏几乎零 `malloc`/`free`。
+2. **区域滚屏（`top > 0`）绝不污染回滚历史**：DECSTBM（`CSI r`）设置非零上边距（例如固定顶栏状态行、`top > 0` 的内联面板）后，`scroll_up` 严格守卫 `top == 0`，仅在全顶边滚动时才归档进 `scrollback` 并推进 `shift_top_lines`，防止局部滚动把窗内中部行误塞入历史回滚区或造成 `BlockManager` 行号漂移。
+3. **`scroll_offset` 默认钉住历史视口**：当用户上滚翻看历史时（`scroll_offset > 0`），新输出到来会让 `scroll_offset` 同步加 1（上限为 `scrollback.len()`），保证用户正在阅读的那几行不会在眼皮底下跳走；只有开启 `scroll_on_output` 才会在新输出时跳回底部。
+4. **绝对坐标系与双代号同步**：整个主屏的历史 + 活屏统一编号为 `0 .. scrollback.len() + grid.len()`（`abs_line`）。任何导致前端淘汰的操作统一经 `shift_top_lines` 同步递增 `evicted_lines` 并前移 `blocks`、`marks`、`frame_top`；而任何破坏绝对行号连续性的结构变更（列宽变化的 Reflow、切换备用屏、`clear_scrollback`、`clear_buffer`、RIS `reset`）则调用 `invalidate_selection` 递增 `selection_epoch`。这样外部的 `Selection` 无需向 `Terminal` 注册回调，只需在渲染或复制前调用 `Selection::sync_terminal` 即可精确平移或清空选区。
+5. **主屏与备用屏的完全状态隔离**：除了 `grid` / `alt_grid` 互换，DECSC/DECRC 拥有独立的 `saved` / `saved_alt` 槽位（`active_saved_cursor_mut`），Kitty 键盘协议也维护独立的 `kitty_main` / `kitty_alt` 栈（`kitty_stack`）。对于 `DECSET 1049`，先保存主屏光标再切入备用屏；`DECRST 1049` 先退出备用屏再恢复主屏光标，确保 `vim` / `less` 退出后主屏光标、滚动区和键盘模式丝毫不乱。
 
 ---
 
 ## 6. 缩放与文本重排算法：`src/terminal/reflow.rs`
 
-终端缩放（[`Terminal::resize`](../../src/terminal/reflow.rs#L110-L160)）是终端模拟器中最容易出 bug 的环节之一：既要处理宽字符跨行、软换行合并、光标追踪、语义块行号重映射，还要兼容现代 shell 提示符（p10k / starship）与内联 TUI（Claude Code / ink）在 `SIGWINCH` 时的重绘约定。
+终端缩放（`Terminal::resize`）是终端模拟器中最容易出 bug 的环节之一：既要处理宽字符跨行、软换行合并、光标追踪、语义块行号重映射，还要兼容现代 shell 提示符（p10k / starship）与内联 TUI（Claude Code / ink）在 `SIGWINCH` 时的重绘约定。
 
 ```mermaid
 flowchart TD
     Start(["Terminal::resize(cols, rows)"]) --> Clamp["钳制至 1..=MAX_COLS(2000) × 1..=MAX_ROWS(1000)<br/>尺寸未变则早退"]
     Clamp --> WChg{"cols != old_cols?"}
-    WChg -- 是 --> ClearPrompt["clear_prompt_for_resize()<br/>若主屏正处于 OSC 133 提示符(A后C前)<br/>擦除提示符到屏底并归位 cursor=(pl,0)"]
+    WChg -- 是 --> ClearPrompt["clear_prompt_for_resize()<br/>若主屏正处于 OSC 133 提示符(A后C前)<br/>擦除提示符到屏底、清 cmd_start 并归位 cursor=(pl,0)"]
     WChg -- 否 --> AltChk
     ClearPrompt --> AltChk{"using_alt_screen?"}
 
@@ -479,9 +484,9 @@ flowchart TD
 
 三个极具实战价值的设计考量：
 
-1. **为什么在备用屏缩放时也要重排后台主屏？** 当用户在 `vim` 里拖大/拖小窗口再退出 `vim` 时，主屏内容应立即匹配新宽度，而不是残留旧宽度错位。因此 [`resize`](../../src/terminal/reflow.rs#L121-L137) 在 `using_alt_screen == true` 时把隐藏在 `alt_grid` 里的主屏抽出来走 `reflow_main`，而把当前可见的备用屏交给 `simple_resize`（全屏应用收到 `SIGWINCH` 后会自己全量重绘）。
-2. **`clear_prompt_for_resize` 避免提示符级联复制**：与 kitty / Ghostty 相同，当 shell 停在提示符（OSC 133 `A` 之后、`C` 之前）且窗口宽度改变时，shell 收到 `SIGWINCH` 会重画提示符。如果终端先重排旧提示符占了 2 行，shell 又往下画一遍，就会留下满屏残影。[`clear_prompt_for_resize`](../../src/terminal/reflow.rs#L167-L198) 在宽度变化前直接擦除从 `prompt_start_line()` 到屏底的内容并把光标停在 `(prompt_row, 0)`。
-3. **`frame_top` 保护内联 TUI（Claude Code / ink）不被重排破坏**：现代 CLI Agent（基于 ink 等框架）不切备用屏，而是在主屏底部用 DEC 2026 同步输出配合“上移 N 行 + 擦除至屏底”原地重绘交互面板。若窗口缩窄把面板 5 行重排成了 9 行，Agent 下一帧只上移 5 行擦除，顶部 4 行就会永久泄露到回滚区。[`set_sync_output`](../../src/terminal/extras.rs#L43-L61) 记录每次同步更新触及的最高绝对行号作为 `frame_top`，[`reflow_main`](../../src/terminal/reflow.rs#L278-L307) 对 `i >= tail` 的活帧行只做 `simple_resize_row` 裁剪不增减行数，彻底解决内联 TUI 缩放花屏。
+1. **为什么在备用屏缩放时也要重排后台主屏？** 当用户在 `vim` 里拖大/拖小窗口再退出 `vim` 时，主屏内容应立即匹配新宽度，而不是残留旧宽度错位。因此 `resize` 在 `using_alt_screen == true` 时把隐藏在 `alt_grid` 里的主屏抽出来走 `reflow_main`，而把当前可见的备用屏交给 `simple_resize`（全屏应用收到 `SIGWINCH` 后会自己全量重绘）。
+2. **`clear_prompt_for_resize` 避免提示符级联复制与列坐标陈旧**：与 kitty / Ghostty 相同，当 shell 停在提示符（OSC 133 `A` 之后、`C` 之前）且窗口宽度改变时，shell 收到 `SIGWINCH` 会重画提示符（且在 Zsh `SIGWINCH` 重绘下不会重发 `zle-line-init` 的 `OSC 133;B`）。`clear_prompt_for_resize` 在宽度变化前直接擦除从 `prompt_start_line()` 到屏底的内容、把光标停在 `(prompt_row, 0)`，并调用 `blocks.clear_prompt_command_starts()` 清除已失效的旧列坐标 `cmd_start`/`cont_starts`。
+3. **`frame_top` 保护内联 TUI（Claude Code / ink）不被重排破坏**：现代 CLI Agent（基于 ink 等框架）不切备用屏，而是在主屏底部用 DEC 2026 同步输出配合“上移 N 行 + 擦除至屏底”原地重绘交互面板。若窗口缩窄把面板 5 行重排成了 9 行，Agent 下一帧只上移 5 行擦除，顶部 4 行就会永久泄露到回滚区。`set_sync_output` 记录每次同步更新触及的最高绝对行号作为 `frame_top`，`reflow_main` 对 `i >= tail` 的活帧行只做 `simple_resize_row` 裁剪不增减行数，彻底解决内联 TUI 缩放花屏。
 
 ---
 
@@ -491,7 +496,7 @@ flowchart TD
 
 ### 7.1 `BlockManager` / `OscState` 状态机
 
-[`Terminal::handle_osc133`](../../src/terminal/semantic.rs#L239-L277) 与 [`handle_osc633`](../../src/terminal/semantic.rs#L282-L295) 驱动 [`BlockManager`](../../src/tools/blocks.rs#L21) 内部的 `OscState` 状态转移：
+`Terminal::handle_osc133` 与 `handle_osc633` 驱动 `BlockManager` 内部的 `OscState` 状态转移：
 
 ```mermaid
 stateDiagram-v2
@@ -519,11 +524,11 @@ stateDiagram-v2
 
 几个关键的边界处理值得重点关注：
 
-- **双 Shell 集成共存去重**：许多用户的 `~/.zshrc` 里原本就装了 iTerm2 或 VS Code 的 shell integration，会发出 `B, B, C;, C, D, D` 甚至空回车 `C;/D`。[`on_command_start`](../../src/tools/blocks.rs#L210) 对同行重复 `B` 执行覆盖；[`on_command_output`](../../src/tools/blocks.rs#L280) 只有当 `cmd_start.take()` 为 `Some` 时才建块，天然吞掉紧随其后的重复 `C` 或无 `B` 的孤立 `C`（见测试 [`duplicate_marks_from_two_integrations_make_one_block`](../../src/terminal/semantic.rs#L628)）。
-- **OSC 633;E 权威文本优先于屏幕抓取**：Zsh/Bash/Fish 钩子通过 `OSC 633;E;<escaped>` 发送用户实际提交的原始命令（`\` → `\\`，`;` 与控制符 → `\xNN`，上限 8192 字节，[`unescape_command`](../../src/terminal/semantic.rs#L322) 还原），彻底摆脱 p10k 右提示符残影（`─╯`）、瞬态提示符（transient prompt）与自动补全灰字的干扰；无 633;E 时才回退到 [`marked_input`](../../src/terminal/semantic.rs#L82)（按 `B` 标记拼接各输入段并用 [`strip_rprompt`](../../src/terminal/semantic.rs#L351) 剥离盒绘残影）。
-- **Exec Preview 的命令提取与幽灵文本过滤**：按下回车前，[`Terminal::pending_command_line`](../../src/terminal/semantic.rs#L153-L169) 决定是否拦截危险命令。若存在 OSC 133 且 [`at_shell_prompt()`](../../src/terminal/semantic.rs#L100) 为真，则拼接 `typed_input()`（光标前）+ `cursor_tail()`（光标后非幽灵文本，[`is_ghost`](../../src/terminal/semantic.rs#L357) 识别 `dim` 或灰度索引 8 / 240..=248 / 暗灰 RGB 以排除 zsh-autosuggestions）；若无 shell 集成，则调用启发式 [`scrape_command_line`](../../src/terminal/semantic.rs#L173) 沿软换行和 PS2（`> `、`for> `）向上回溯至 12 种常见 PS1 终止符。备用屏或命令执行中永远返回 `None`。
-- **OSC 7 / 1337 路径安全过滤**：[`parse_file_uri`](../../src/terminal/semantic.rs#L394) 百分号解码 `file://host/path` 后经 [`is_safe_cwd`](../../src/terminal/semantic.rs#L389) 校验，[`handle_osc1337`](../../src/terminal/semantic.rs#L305) 同样拒绝任何含 ASCII 控制字符（`0x00..=0x1f`, `0x7f`）的恶意路径，防止远端输出通过 CWD 向下游（如新建标签页或 git 探测）注入控制字节。
-- **防泄漏鼠标追踪清理**：[`stale_mouse_off`](../../src/terminal/extras.rs#L119) 在收到 `OSC 133;A`（shell 重新接管 tty）以及子进程退出（[pane.rs](../../src/window/pane.rs#L433)）时自动关闭残留的 `1000/1002/1003` 与 `1006` 鼠标模式，避免崩溃或被 `SIGKILL` 的 TUI 把后续鼠标点击变成满屏 `0;15;19M` 垃圾字符。
+- **双 Shell 集成共存去重**：许多用户的 `~/.zshrc` 里原本就装了 iTerm2 或 VS Code 的 shell integration，会发出 `B, B, C;, C, D, D` 甚至空回车 `C;/D`。`on_command_start` 对同行重复 `B` 执行覆盖；`on_command_output` 只有当 `cmd_start.take()` 为 `Some`（或存在待提交提示行）时才建块，天然吞掉紧随其后的重复 `C` 或无 `B` 的孤立 `C`。
+- **OSC 633;E 权威文本优先于屏幕抓取**：Zsh/Bash/Fish 钩子通过 `OSC 633;E;<escaped>` 发送用户实际提交的原始命令（`\` → `\\`，`;` 与控制符 → `\xNN`，上限 8192 字节，`unescape_command` 还原），彻底摆脱 p10k 右提示符残影（`─╯`）、瞬态提示符（transient prompt）与自动补全灰字的干扰；无 633;E 时才回退到 `marked_input`（按 `B` 标记拼接各输入段并用 `strip_rprompt` 剥离盒绘残影）。
+- **Exec Preview 的命令提取、缩放回退与幽灵文本过滤**：按下回车前，`Terminal::pending_command_line` 决定是否拦截危险命令。若存在 OSC 133 且 `at_shell_prompt()` 为真，优先拼接 `typed_input()`（光标前）+ `cursor_tail()`（光标后非幽灵文本，`is_ghost` 识别 `dim` 或灰度索引 8 / 240..=248 / 暗灰 RGB 以排除 zsh-autosuggestions）；若刚发生窗口缩放导致 `cmd_start` 被 `clear_prompt_for_resize` 清空（或未启用 shell 集成），则自动无缝回退到启发式 `scrape_command_line` 沿软换行和 PS2 向上回溯至 12 种常见 PS1 终止符，杜绝“缩放一下窗口再按回车绕过危险命令预览”的漏洞。备用屏或命令执行中永远返回 `None`。
+- **OSC 7 / 1337 路径安全过滤**：`parse_file_uri` 百分号解码 `file://host/path` 后经 `is_safe_cwd` 校验，`handle_osc1337` 同样拒绝任何含 ASCII 控制字符（`0x00..=0x1f`, `0x7f`）的恶意路径，防止远端输出通过 CWD 向下游（如新建标签页或 git 探测）注入控制字节。
+- **防泄漏鼠标追踪清理**：`stale_mouse_off` 在收到 `OSC 133;A`（shell 重新接管 tty）以及子进程退出时自动关闭残留的 `1000/1002/1003` 与 `1006` 鼠标模式，避免崩溃或被 `SIGKILL` 的 TUI 把后续鼠标点击变成满屏 `0;15;19M` 垃圾字符。
 
 ---
 
@@ -537,7 +542,7 @@ flowchart TD
     Env --> Det{"Shell::detect($SHELL)<br/>且未禁用?"}
 
     Det -- "未命中或已禁用" --> Raw["按 $SHELL 直接启动<br/>(已知 shell 加 -l; 未知直接执行;<br/>空则 new_default_prog)"]
-    Det -- "Zsh / Bash / Fish" --> Install["installed_dir()<br/>原子 write_if_changed (.tmpPID + rename)<br/>至 $XDG_CONFIG_HOME/rift/shell<br/>成功路径缓存于 Mutex，失败不缓存"]
+    Det -- "Zsh / Bash / Fish" --> Install["installed_dir()<br/>全程持 Mutex 串行化首次安装<br/>原子 write_if_changed (.tmpPID_SEQ + rename)<br/>至 ~/.config/rift/shell (0700)"]
 
     Install -- "落盘失败" --> Raw
     Install -- "成功" --> Branch{"按 Shell 分发"}
@@ -545,17 +550,17 @@ flowchart TD
     Branch -- "Zsh" --> Z1["zsh -l<br/>设 ZDOTDIR=rift/shell/zsh<br/>保存 RIFT_ORIG_ZDOTDIR"]
     Z1 --> Z2[".zshenv 立即还原用户 ZDOTDIR<br/>source 用户真实 .zshenv"]
     Z2 --> Z3["交互式时加载 rift-integration.zsh<br/>挂一次性 precmd: _rift_bootstrap"]
-    Z3 --> Z4["待用户 .zshrc (p10k/omz/starship) 加载完<br/>首帧前注册: _rift_precmd 置顶 + preexec(633;E+133;C)<br/>+ chpwd(OSC 7) + zle-line-init(133;B)"]
+    Z3 --> Z4["待用户 .zshrc (p10k/omz/starship) 加载完<br/>首帧前注册: _rift_precmd 置顶 (保护 pipestatus)<br/>+ preexec(633;E+133;C) + chpwd(OSC 7) + zle-line-init(133;B)"]
 
     Branch -- "Bash" --> B1["bash --rcfile rift.bash -i"]
     B1 --> B2["模拟登录 shell 依次 source<br/>/etc/profile -> .bash_profile/.bash_login/.profile/.bashrc"]
-    B2 --> B3["包裹 PROMPT_COMMAND (兼容数组与字符串):<br/>首 _rift_precmd_first (history取633;E + D + A + OSC7)<br/>尾 _rift_precmd_last (PS1/PS2 追加 133;B)"]
+    B2 --> B3["包裹 PROMPT_COMMAND (兼容数组与字符串, 保留 PIPESTATUS):<br/>首 _rift_precmd_first (history取633;E + D + A + OSC7)<br/>尾 _rift_precmd_last (PS1/PS2 追加 133;B)"]
     B3 --> B4{"Bash >= 4.4?"}
     B4 -- 是 --> B5["PS0 追加 133;C"]
     B4 -- 否 --> B6["set -o functrace + trap _rift_debug DEBUG<br/>(无冲突时发 133;C)"]
 
     Branch -- "Fish" --> F1["fish --login --init-command 'source rift.fish'"]
-    F1 --> F2["注册 fish_preexec 发 633;E"]
+    F1 --> F2["注册 fish_preexec (string collect 多行保留) 发 633;E"]
     F2 --> F3{"Fish major >= 4?"}
     F3 -- 是 --> F4["早退: 复用 Fish 4 原生 OSC 133/7"]
     F3 -- 否 --> F5["注册 PWD(OSC 7, %2f->/) / preexec(C) / postexec(D)<br/>首次 fish_prompt 时懒包装原 fish_prompt 追加 B"]
@@ -563,9 +568,9 @@ flowchart TD
 
 各 shell 的细节权衡非常考究：
 
-- **Zsh 永不改写 `PS1`/`PROMPT`**（[rift-integration.zsh](../../src/shell_integration/zsh/rift-integration.zsh#L6-L8)）：Powerlevel10k / Starship 等异步提示符框架会动态重建 `PROMPT`，直接拼转义序列极易被冲掉或打乱宽度计算；Rift 改为利用 `zle-line-init` 钩子在提示符完全绘完后输出 `133;B`，并通过一次性 `_rift_bootstrap` 等 `.zshrc` 加载完毕后把 `_rift_precmd` 插到 `precmd_functions` 队首，保证 `$?` 不被其他插件污染。
-- **Bash 3.2（macOS 系统自带）兼容**：[rift.bash](../../src/shell_integration/bash/rift.bash#L29) 处理了 macOS Bash 3.2 `printf '%02X'` 对 `>= 0x80` 字节符号扩展的怪癖（截取末两位 `${h: -2}`）；避开了在函数内永远返回 `1` 的 `HISTCMD`，改用 `builtin history 1` 正则解析历史序号判断是否有新命令执行；对 `< 4.4` 没有 `PS0` 的版本使用 `functrace` + `DEBUG` trap 使 `(exit 42)` 等子 shell 也能正常发射 `133;C`。
-- **Fish URL 编码斜杠修复**：`string escape --style=url` 会把路径分隔符 `/` 编成 `%2F`，[rift.fish](../../src/shell_integration/fish/rift.fish#L31) 显式用 `string replace -a -i '%2f' '/'` 还原，确保 `parse_file_uri` 能正确切分 `file://host/path`。
+- **Zsh 永不改写 `PS1`/`PROMPT` 且完整保留 `pipestatus`**：Powerlevel10k / Starship 等异步提示符框架会动态重建 `PROMPT` 并读取 `$?` 与 `$pipestatus`；Rift 利用 `zle-line-init` 在提示符完全绘完后输出 `133;B`，在 `_rift_precmd` 入口第一时间快照 `local exit_code=$?; local -a _rift_ps=("${pipestatus[@]}")` 并在末尾还原，保证下游提示符拿到的管道各段退出码分毫不差。
+- **Bash 3.2（macOS 系统自带）兼容与 `PIPESTATUS` 保护**：`rift.bash` 在 `_rift_precmd_first` 首行同时捕获 `exit_code=$?` 与 `_rift_ps=("${PIPESTATUS[@]}")`；处理了 macOS Bash 3.2 `printf '%02X'` 对 `>= 0x80` 字节符号扩展的怪癖（截取末两位 `${h: -2}`）；避开了函数内恒为 `1` 的 `HISTCMD`，改用 `builtin history 1` 解析历史序号；对 `< 4.4` 无 `PS0` 的版本使用 `functrace` + `DEBUG` trap 发射 `133;C`。
+- **Fish 多行命令与 URL 斜杠修复**：Fish 的 `string replace` 默认按行切分输出数组，多行命令若直接替换会把换行吞成空格；`rift.fish` 先经 `printf '%s' "$argv[1]" | string collect` 聚为单元素再转义 `\n`/`\r`/`\t`/`;`，并对 `string escape --style=url` 产出的 `%2F` 用 `string replace -a -i '%2f' '/'` 还原，确保 `parse_file_uri` 正确切分 `file://host/path`。
 
 ---
 
@@ -573,11 +578,11 @@ flowchart TD
 
 ### 9.1 Kitty 图形协议（`src/terminal/images.rs`）
 
-[`ImageStore`](../../src/terminal/images.rs#L82-L100) 实现了 Kitty 图形协议的直接 base64 传输子集（覆盖 `kitty +kitten icat`、`chafa --format=kitty`、`viu`、`timg`、`wezterm imgcat`），核心特点：
+`ImageStore` 实现了 Kitty 图形协议的直接 base64 传输子集（覆盖 `kitty +kitten icat`、`chafa --format=kitty`、`viu`、`timg`、`wezterm imgcat`），核心特点：
 
-- **分片重组与动作分发**：[`handle_kitty_command`](../../src/terminal/images.rs#L302) 支持 `a=t`（仅传输）、`a=T`（传输并放置）、`a=p`（放置已有 ID）、`a=d`（按 ID 或清空删除）；`m=1` 时将首片控制键与分片载荷累积在 `PendingTransmission`，直至 `m=0` 才 base64 解码。若累积超过 `MAX_PENDING_B64`（约 85 MiB），置 `discarding = true` 静默吞掉剩余分片防止内存膨胀。
-- **零外部图片库依赖的内置 PNG 解码器**：[`decode_png`](../../src/terminal/images.rs#L525) 支持 `f=100`（8-bit 非交错灰度/RGB/调色板+tRNS/灰+Alpha/RGBA，含全部 5 种 PNG 扫描线滤波器 None/Sub/Up/Average/Paeth）以及 `f=24`/`f=32` 原始像素。在分配任何像素缓冲前先校验 [`dims_ok`](../../src/terminal/images.rs#L40)（单边 ≤ `MAX_DIM = 8192`，单图 ≤ `MAX_IMAGE_BYTES = 64 MiB`）；解压 IDAT 时用 [`inflate_zlib`](../../src/terminal/images.rs#L637) 的 `.take(limit + 1)` 严格拦截压缩炸弹（zip-bomb）。
-- **256 MiB LRU 淘汰与 O(1) 行位图快拒**：总解码字节上限 `STORE_BUDGET = 256 MiB`，超限时按内部可变 `tick` / `used` 时钟淘汰最久未用图片（[`evict_to_budget`](../../src/terminal/images.rs#L190)）。为了避免渲染普通纯文本终端时每格查哈希表，[`ImageStore`](../../src/terminal/images.rs#L95) 维护 `placed_ids` 和按 64 行分字的 `row_mask: Vec<u64>`，无图片行在 [`row_has_image`](../../src/terminal/images.rs#L149) 中一条位测试 O(1) 返回 `false`。注意简化权衡：placement 使用绝对 grid 坐标，不随文本滚入 scrollback。
+- **分片重组、传输介质校验与动作分发**：`handle_kitty_command` 严格校验传输介质 `t == "d"`（仅接受直接内联 base64，显式拒绝 `t=f`/`t=t`/`t=s` 本地文件与共享内存读取以防远端任意文件泄露），支持 `a=t`（仅传输）、`a=T`（传输并在当前光标 `(row, col)` 放置）、`a=p`（在当前光标放置已有 ID）、`a=d`（按 ID 或清空删除）；`m=1` 时将首片控制键与分片载荷累积在 `PendingTransmission`（遇到非续片新命令时自动重置残留半截 `pending`），直至 `m=0` 才 base64 解码。若累积超过 `MAX_PENDING_B64`（约 85 MiB），置 `discarding = true` 静默吞掉剩余分片防止内存膨胀。
+- **零外部图片库依赖的内置 PNG 解码器与防炸弹前置校验**：`decode_png` 支持 `f=100`（8-bit 非交错灰度/RGB/调色板+tRNS/灰+Alpha/RGBA，含全部 5 种 PNG 滤波器并强制要求 `IHDR` 先于首个 `IDAT`）以及 `f=24`/`f=32` 原始像素。在分配任何像素缓冲前先校验 `dims_ok`（单边 ≤ `MAX_DIM = 8192`，单图 ≤ `MAX_IMAGE_BYTES = 64 MiB`）且对 `f=24`/`f=32` **先核对输入字节长度 `raw.len() == w * h * bpp` 再分配目标 `Vec`**（防止 1 字节伪造 `s=8192,v=8192` 触发 256 MiB 瞬时分配）；解压 IDAT 时用 `inflate_zlib` 的 `.take(limit + 1)` 严格拦截压缩炸弹。
+- **光标放置、`c=`/`r=` 单元格跨度与 256 MiB LRU**：放置时支持 `c=<cols>` / `r=<rows>` 显式指定目标单元格跨度（按比例推导另一维，渲染时自动重采样至目标像素矩形），并在非 `C=1` 时按 Kitty 规范将终端光标推进到图像下方/右侧。总解码字节上限 `STORE_BUDGET = 256 MiB`，超限时淘汰最久未用图片；`ImageStore` 维护 `placed_ids` 和按 64 行分字的 `row_mask: Vec<u64>`，无图片行在 `row_has_image` 中一条位测试 O(1) 返回 `false`。
 
 ### 9.2 Stage A 加固特性速览（`src/terminal/extras.rs`）
 
@@ -641,10 +646,10 @@ flowchart TD
 
 编码器中几个容易踩坑但被源码精细处理过的点：
 
-- **非拉丁键盘下的 `Ctrl+C` 救生索**：在俄文/希腊文键盘布局下，`base_char()` 是非 ASCII（如西里尔字母 `'с'`）。Legacy 路径 [`encode_legacy`](../../src/input.rs#L795-L798) 会先过滤 ASCII 再回退到物理 US 键位 `base_layout`（`'c'`），保证任何布局下 `Ctrl+C` 都能发 `0x03`；而 Kitty 路径在启用 flag 4（alternate keys）时会把两者同时编码成 `CSI 1089::99;5u`。
-- **macOS `OptionAsMeta` 左右分治**：通过 [`note_modifiers`](../../src/input.rs#L203) 追踪 `lalt_state` / `ralt_state` 存入原子变量 `ALT_SIDES`，默认 `OptionAsMeta::Left` 让左 Option 当 Meta（发 `ESC a`）而右 Option 保留 macOS 字符组合（如 `Option+a` → `å`），两套编码器共用同一套 [`alt_is_meta`](../../src/input.rs#L536) 判定。
-- **防泄漏 Release 事件**：线程局部表 [`FORWARDED`](../../src/input.rs#L281) 记录哪些物理键的 Press 真正发给了 PTY，只有被转发过 Press 的键才转发 Release（防止触发 Rift 快捷键的按键把孤立 Release 漏进 TUI）；窗口失焦时 [`reset_focus_state`](../../src/input.rs#L301) 一并清零 `ALT_SIDES` 和 `FORWARDED`。
-- **鼠标编码与防幽灵释放**：[`MouseTracker`](../../src/input.rs#L414-L475) 记住当前按住的按键与 `last_cell`，对同单元格移动去重，拦截没有前置 Press 的幽灵 Release，同时正确处理“按下时不按 Shift、释放时按着 Shift”的场景；支持 SGR 1006（`CSI < cb ; col ; row M/m`，无坐标上限）与传统 X10（`CSI M <cb+32> <col+33> <row+33>`，坐标饱和钳制在 255）。
+- **非拉丁键盘下的 `Ctrl+C` 救生索**：在俄文/希腊文键盘布局下，`base_char()` 是非 ASCII（如西里尔字母 `'с'`）。Legacy 路径 `encode_legacy` 会先过滤 ASCII 再回退到物理 US 键位 `base_layout`（`'c'`），保证任何布局下 `Ctrl+C` 都能发 `0x03`；而 Kitty 路径在启用 flag 4（alternate keys）时会把两者同时编码成 `CSI 1089::99;5u`，在保留完整 `text` 字符串的同时确保死键（dead-key）与多码位组合输入（如 `"´a"`）在 `flag 8` 关闭或开启（`flag 16` 关联多码位列表）时均完整无截断发送。
+- **macOS `OptionAsMeta` 左右分治**：通过 `note_modifiers` 追踪 `lalt_state` / `ralt_state` 存入原子变量 `ALT_SIDES`，默认 `OptionAsMeta::Left` 让左 Option 当 Meta（发 `ESC a`）而右 Option 保留 macOS 字符组合（如 `Option+a` → `å`），两套编码器共用同一套 `alt_is_meta` 判定。
+- **防泄漏 Release 事件**：线程局部表 `FORWARDED` 记录哪些物理键的 Press 真正发给了 PTY，只有被转发过 Press 的键才转发 Release（防止触发 Rift 快捷键的按键把孤立 Release 漏进 TUI）；窗口失焦时 `reset_focus_state` 一并清零 `ALT_SIDES` 和 `FORWARDED`。
+- **鼠标编码与防幽灵释放**：`MouseTracker` 记住当前按住的按键与 `last_cell`，对同单元格移动去重，拦截没有前置 Press 的幽灵 Release，同时正确处理“按下时不按 Shift、释放时按着 Shift”的场景；支持 SGR 1006（`CSI < cb ; col ; row M/m`，无坐标上限）与传统 X10（`CSI M <cb+32> <col+33> <row+33>`，坐标饱和钳制在 255）。
 
 ---
 
@@ -747,16 +752,16 @@ classDiagram
     Selection ..> Terminal : 绝对行号 + epoch/evicted 同步
 ```
 
-[`PaneNode<T>`](../../src/window/tab.rs#L205-L215) 设计为泛型二叉树，有两个直接收益：一是几何算法单元测试可以用 `PaneNode<u32>` 脱离真实 PTY 运行；二是会话恢复 [`WindowManager::restore_layout`](../../src/window/manager.rs#L438) 可以直接传 `PaneNode<Option<String>>`（叶子存 CWD）并通过 [`map_leaves`](../../src/window/tab.rs#L724) 一次性映射成真实 `PaneTree`。
+`PaneNode<T>` 设计为泛型二叉树，有两个直接收益：一是几何算法单元测试可以用 `PaneNode<u32>` 脱离真实 PTY 运行；二是会话恢复 `WindowManager::restore_layout` 可以直接传 `PaneNode<Option<String>>`（叶子存 CWD）并通过 `map_leaves` 一次性映射成真实 `PaneTree`，并立即把活动标签页的真实网格尺寸同步给每个恢复出的 `Pane`。
 
 分屏树中的关键几何算法与不变量：
 
-- **两种遍历序**：叶子索引采用**中序遍历**（左到右、上到下）；分隔线（[`SplitBorder`](../../src/window/tab.rs#L740)）索引采用**前序遍历**。点击分隔线 [`border_hit`](../../src/window/tab.rs#L765) 在容差内按**最近距离优先**（而非前序优先）命中，解决 T 形交叉点误拖父分隔线的问题。
-- **边距与分隔线缩进分离**：外框留白由 [`Padding::apply`](../../src/window/tab.rs#L105) 计算（可选 `balance` 将不足一格的余数像素平分到两侧居中）；内部每条分隔线宽 `BORDER = 1 px`，文字区通过 [`inset_at_dividers`](../../src/window/tab.rs#L135) 仅在贴近内部分隔线的边向内缩 `pane_inset`（= `padding.x / 2`），而分隔线绘制与鼠标拖动命中依然使用原始 `Tab::layouts` 几何，保证缩进条内的像素仍归属相邻 Pane。
-- **最小尺寸递归钳制（[`clamp_ratio`](../../src/window/tab.rs#L254)）**：每个叶子至少保留 `MIN_COLS = 20` × `MIN_ROWS = 5` 格（加上分隔线两侧的 `pane_inset`），[`min_extent_with_inset`](../../src/window/tab.rs#L500) 同向相加（含 `BORDER`）、异向取 `max`。当浮点数 `t * lo` 截断会小 1 px 时，循环按 ULP 递增 `f32::from_bits(lo.to_bits() + 1)` 保证精确满足下界；当窗口极小无法同时满足左右子树下限时，按比例 `m1 / (m1 + m2)` 回退，而非粗暴归 0.5 压碎多窗格子树。
-- **同向链加权均分与自动防压扁**：[`row_weight`](../../src/window/tab.rs#L530) 统计同向链中并联的格子数，使得 `((0|1)|2)` 均分时根比例为 `2/3` 而非 `1/2`；当单行/单列连续分屏超过 `MAX_HALVED_ROW = 6` 时，[`Tab::split`](../../src/window/tab.rs#L1004-L1007) 自动触发 `equalize()` 避免反复折半把最新 Pane 压成零宽。
-- **关闭焦点吸收与拒绝操作不破坏 Zoom**：关闭 Pane 时 [`close_with_focus`](../../src/window/tab.rs#L698) 找到它的兄弟子树叶子集合（`sibling_range`），由 [`absorb_target`](../../src/window/tab.rs#L345) 选出**共享边最长**的邻居承接焦点；而 [`split_active`](../../src/window/manager.rs#L337) / [`split_pane_in`](../../src/window/manager.rs#L412) / [`resize_dir_with_inset`](../../src/window/tab.rs#L1094) 都会先校验前置条件再决定是否 `unzoom`，拒绝的分屏或缩放绝不破坏当前缩放态或焦点。
-- **稳定跨窗口 `pane_id`**：[`WindowManager::for_window`](../../src/window/manager.rs#L81) 用 `pane_id(win, seq)` 将窗口 ID 编码进高比特，让全局的 Agents / Review / MCP 子系统可以用唯一 `pane_uid` 定位任意窗口的任意 Pane，不受标签页重排或分屏关闭导致的索引变动影响。
+- **两种遍历序**：叶子索引采用**中序遍历**（左到右、上到下）；分隔线（`SplitBorder`）索引采用**前序遍历**。点击分隔线 `border_hit` 在容差内按**最近距离优先**（而非前序优先）命中，解决 T 形交叉点误拖父分隔线的问题。
+- **边距与分隔线缩进分离**：外框留白由 `Padding::apply` 计算（可选 `balance` 将不足一格的余数像素平分到两侧居中）；内部每条分隔线宽 `BORDER = 1 px`，文字区通过 `inset_at_dividers` 仅在贴近内部分隔线的边向内缩 `pane_inset`（= `padding.x / 2`），而分隔线绘制与鼠标拖动命中依然使用原始 `Tab::layouts` 几何，保证缩进条内的像素仍归属相邻 Pane。
+- **最小尺寸递归钳制（`clamp_ratio`）**：每个叶子至少保留 `MIN_COLS = 20` × `MIN_ROWS = 5` 格（加上分隔线两侧的 `pane_inset`），`min_extent_with_inset` 同向相加（含 `BORDER`）、异向取 `max`。当浮点数 `t * lo` 截断会小 1 px 时，循环按 ULP 递增 `f32::from_bits(lo.to_bits() + 1)` 保证精确满足下界；当窗口极小无法同时满足左右子树下限时，按比例 `m1 / (m1 + m2)` 回退，而非粗暴归 0.5 压碎多窗格子树。
+- **同向链加权均分与最小尺寸钳制**：`row_weight` 统计同向链中并联的格子数，使得 `((0|1)|2)` 均分时根比例为 `2/3` 而非 `1/2`；`Tab::equalize` 在已知 `last_layout` 时还会调用 `equalize_clamped` 递归按 `min_extent_with_inset` 钳制各层比例并同步 `apply_saved_layout`，保证均分后任何窄分屏都不会跌破 `MIN_COLS`/`MIN_ROWS`。当单行/单列连续分屏超过 `MAX_HALVED_ROW = 6` 时，`Tab::split` 自动触发 `equalize()`。
+- **关闭焦点吸收、全路径 Unzoom 尺寸重同步与 SSH 标题锁定**：关闭 Pane 时 `close_with_focus` 找到它的兄弟子树叶子集合（`sibling_range`），由 `absorb_target` 选出**共享边最长**的邻居承接焦点；`split_active` / `split_pane_in` / `resize_dir_with_inset` 先校验前置条件再决定是否 `unzoom`（拒绝操作绝不破坏缩放态），且所有触发 `unzoom` 的路径（`split_active`、`split_pane_in`、`equalize`、`swap`、`focus_pane`）都会立即通过 `apply_saved_layout` 将终端与 PTY 同步回真实分屏尺寸。`add_ssh_tab` 默认置 `custom_title = true`，保留用户设定的 `user@host` 标签名不被远端默认提示符覆盖。
+- **稳定跨窗口 `pane_id`**：`WindowManager::for_window` 用 `pane_id(win, seq)` 将窗口 ID 编码进高比特，让全局的 Agents / Review / MCP 子系统可以用唯一 `pane_uid` 定位任意窗口的任意 Pane，不受标签页重排或分屏关闭导致的索引变动影响。
 
 ### 11.2 缩放与惰性非活动标签页重排时序
 
@@ -796,7 +801,7 @@ sequenceDiagram
     IdleTab->>Pane: resize_with_pixels(...) -> Reflow + TIOCSWINSZ
 ```
 
-同时注意 [`Pane::resize_with_pixels`](../../src/window/pane.rs#L471-L482) 额外缓存了 `last_pixel_size: (u16, u16)`：即使字体缩放或切换 Retina 显示器后 `(cols, rows)` 凑巧没变，只要物理像素宽高变了，依然会重新发送 `TIOCSWINSZ`，让依赖像素尺寸的 Kitty 图形 / Sixel 客户端即时感知。
+同时注意 `Pane::resize_with_pixels` 额外缓存了 `last_pixel_size: (u16, u16)`：即使字体缩放或切换 Retina 显示器后 `(cols, rows)` 凑巧没变，只要物理像素宽高变了，依然会重新发送 `TIOCSWINSZ`，让依赖像素尺寸的 Kitty 图形 / Sixel 客户端即时感知。
 
 ### 11.3 Round-Robin 输出解析时间预算与 `carry` / `backlog`
 
@@ -842,31 +847,32 @@ sequenceDiagram
 
 这套调度还嵌套了两个重要副产品：
 
-1. **回显过滤（[`PaneActivity`](../../src/window/pane.rs#L255-L282)）**：Mission Control 需要区分“AI 代理正在吐输出”还是“用户刚刚在键盘上敲字产生的本地回显”。[`Pane::process_output_budget_with_sink`](../../src/window/pane.rs#L417-L425) 规定：在距离最后一次真实用户输入（[`is_user_input`](../../src/window/pane.rs#L268) 排除了聚焦报告与鼠标报告）`ECHO_WINDOW = 150 ms` 以内且本次解析字节 ≤ `ECHO_MAX_BYTES = 8192` 的输出被视为回显，不计入 `act.bytes` / `act.last_output`。
-2. **退出横幅严保顺序**：只有当 `!more`（本轮已把该 Pane 的 `carry` 与输出通道彻底排空）且 `pty.exit_status()` 返回 `Some(code)` 时，才注入 `[process exited N] press Enter to close` 并清理过期鼠标模式（[pane.rs](../../src/window/pane.rs#L428-L438)）。
+1. **回显过滤与无遗漏屏幕代数（`PaneActivity`）**：Mission Control 需要区分“AI 代理正在吐输出”还是“用户刚刚在键盘上敲字产生的本地回显”。`Pane::process_output_budget_with_sink` 规定：在距离最后一次真实用户输入（`is_user_input` 排除了聚焦报告与鼠标报告）`ECHO_WINDOW = 150 ms` 以内且本次解析字节 ≤ `ECHO_MAX_BYTES = 8192` 的输出被视为回显，不计入 `act.bytes` / `act.last_output`（防止打字回显误触发代理 `Working` 态）；但**任何非零输出都会无条件递增 `act.render_gen`**，使 `AgentRegistry` 与 `Console` 在 150 ms 回显窗口内依然能即时重扫屏幕并清除用户刚回答完的审批框。
+2. **退出横幅严保顺序**：只有当 `!more`（本轮已把该 Pane 的 `carry` 与输出通道彻底排空）且 `pty.exit_status()` 返回 `Some(code)` 时，才注入 `[process exited N] press Enter to close` 并清理过期鼠标模式。
 
-### 11.4 绝对坐标选区：`src/window/selection.rs`
+### 11.4 绝对坐标选区与非阻塞剪贴板：`src/window/selection.rs`
 
-[`Selection`](../../src/window/selection.rs#L25-L45) 支持 4 种模式（[`SelMode`](../../src/window/selection.rs#L14)：`Char` / `Word` / `Line` / `Block`），其设计精髓在于**逻辑选区与视觉选区分离**：
+`Selection` 支持 4 种模式（`SelMode`：`Char` / `Word` / `Line` / `Block`），其设计精髓在于**逻辑选区与视觉选区分离**：
 
-- **逻辑判定 [`contains`](../../src/window/selection.rs#L302)** 用于点击命中测试；**视觉高亮 [`row_span`](../../src/window/selection.rs#L339-L387)** 仿照 Ghostty / Warp / iTerm2：流式选区在非末行止于内容末列 + 1 格（代表选中的换行符），而不是拉满整行空白；在末行若起点未越过内容尾则贴合内容尾，若刻意拖选行尾空白则尊重用户的空白选区；宽字符右半 `'\0'` 自动吸附到左半/右半完整覆盖。
-- **跨软换行文本提取与选词**：[`extract_text`](../../src/window/selection.rs#L390) 根据行末 `Cell::wrap()` 拼接软换行（保留行末真实空格，不插 `\n`），仅对硬换行插 `\n` 并裁剪右侧填充空格。双击选词 [`word_at`](../../src/window/selection.rs#L620) 先用 [`logical_line_span`](../../src/window/selection.rs#L601) 展平软换行（半径上限 `MAX_WRAP_RADIUS = 64` 防巨长单行日志卡 UI），剥离行尾 `F_SPACER`，然后优先用 `url_detect::detect_urls` 整段选中 URL，其次识别含 `/` 的路径 token（混合 `Word | Cjk`），最后按字符类（`Word` / `Cjk` / `Emoji` / `Space` / `Other`）扩张。
+- **逻辑判定 `contains`** 用于点击命中测试；**视觉高亮 `row_span`** 仿照 Ghostty / Warp / iTerm2：流式选区在非末行止于内容末列 + 1 格（代表选中的换行符），而不是拉满整行空白；在末行若起点未越过内容尾则贴合内容尾，若刻意拖选行尾空白则尊重用户的空白选区；宽字符右半 `'\0'` 自动吸附到左半/右半完整覆盖。
+- **跨软换行文本提取与选词**：`extract_text` 根据行末 `Cell::wrap()` 拼接软换行（保留行末真实空格，不插 `\n`），仅对硬换行插 `\n` 并裁剪右侧填充空格。双击选词 `word_at` 先用 `logical_line_span` 展平软换行（半径上限 `MAX_WRAP_RADIUS = 64` 防巨长单行日志卡 UI），剥离行尾 `F_SPACER`，然后优先用 `url_detect::detect_urls` 整段选中 URL，其次识别含 `/` 的路径 token（混合 `Word | Cjk`），最后按字符类（`Word` / `Cjk` / `Emoji` / `Space` / `Other`）扩张。
+- **剪贴板子进程 300ms 超时护栏**：在 Linux/Wayland/X11 上调用外部剪贴板工具（`wl-paste`/`xclip`/`xsel`）读写时，若剪贴板所有者挂起会导致普通 `output()` 无限阻塞 UI 主线程；`selection.rs` 统一施加 **300 ms** 硬超时，超时即 `kill()` + `wait()` 回收子进程并降级返回，确保 UI 永不冻结。
 
 ---
 
 ## 12. 关键不变量与易错点
 
-1. **绝不在 UI 主线程对 PTY master fd 执行阻塞 I/O**：所有写操作必须走 `pty-writer` 的 `mpsc::channel` 并受 [`INPUT_HIGH_WATER`](../../src/pty.rs#L62)（4 MiB）约束；任何直接操作 master fd 的阻塞调用都可能复现“主线程卡写 ↔ 输出无人排空”的死锁。
-2. **任何新增 `Cell` 或修改 `Cell.x` 的路径都必须同步 `local_extras`**：[`Terminal::cell_extra`](../../src/terminal/mod.rs#L411) 在无全局回收时优先查 `self.local_extras`。如果在 `Terminal` 内部调用了 `cell.set_cluster` / `cell.clear_cluster` / `cell.set_link` 改变了 `extra_id()`，务必调用 [`sync_local_extra_id`](../../src/terminal/mod.rs#L355) 或 [`record_local_extra`](../../src/terminal/mod.rs#L388)，否则渲染器会读不到新镜像（或者退化到加全局读锁）。
+1. **绝不在 UI 主线程对 PTY master fd 或外部剪贴板做无界阻塞 I/O**：所有 PTY 写操作必须走 `pty-writer` 的 `mpsc::channel` 并受 `INPUT_HIGH_WATER`（4 MiB）约束；Linux 外部剪贴板子进程必须受 300 ms 超时与进程回收保护。
+2. **任何新增 `Cell` 或修改 `Cell.x` 的路径都必须同步 `local_extras` 与 `grid.raise`**：`Terminal::cell_extra` 在无全局回收时优先查 `self.local_extras`。如果在 `Terminal` 内部（包括 `try_attach` 合字/变体选择符附加）改变了 `extra_id()`，务必调用 `sync_local_extra_id` / `record_local_extra` 并调用 `self.grid.raise(r, col + 1)`；遇到 VS16（`U+FE0F`）将单宽字符拓宽为双宽 Emoji 时，还需清理右侧被覆盖宽字符的孤儿半格，并在 `scroll_right` / `cols - 1` 边界按需写入 `F_SPACER` 折行。
 3. **修改 `Grid` 热路径时维护 `hi` 与 `dirty_rows`**：绕过 `DerefMut` 直接改 `self.grid.rows[r]` 后，必须调用 `self.grid.raise(r, end)` 或 `mark_row_dirty(r)`；否则 `scroll_up` 会按过时的 `hi` 截断有效字符，增量渲染器也会漏绘该行。
 4. **宽字符双格不变量与 `F_SPACER` 区分**：宽字符占据两格：左格 `c != '\0'`，右格 `c == '\0' && !is_spacer()`；行尾因放不下宽字符留下的垫片则是 `c == '\0' && is_spacer()`。所有覆写、擦除（`erase_span`）、插删字符（`insert_chars`/`delete_chars`）、裁剪（`simple_resize_row`）和选区边界（`row_span`/`extract_text`/`word_range`）都必须区分这两者——不能把垫片当成前一格宽字符的右半去清空。
-5. **Fastpath 必须与 `vte::Parser` 逐字节行为完全等价**：[`feed_into`](../../src/window/pane.rs#L110) 的 `ground` 标志只在明确返回 Ground 状态后置 `true`（`print` 仅当 `c.is_ascii()`，`csi_dispatch`、`esc_dispatch`）；绝不能在 `execute` 或 `osc_dispatch` 之后盲目置 `ground = true`（因为 C0 控制符可在 CSI/OSC 中间执行而不退出当前序列，且 `osc_dispatch` 结束后的状态由 `vte` 管理）。任何新加的热路径都应跑过 `sgr_and_scroll_fast_paths_match_per_byte_parse_exactly` 级别的随机切片 Fuzz。
+5. **Fastpath 与 `ApcScan` 必须与 `vte::Parser` 逐字节行为完全等价**：`feed_into` 仅在 `ground && !h.term.apc_active()` 时启用热路径；`ApcScan` 对 `0x07`（BEL）宽松终止后必须向 `vte::Parser` 补喂合成 `ESC \`，确保 `vte` 同步退回 `Ground`。
 6. **任何影响绝对行号的操作都必须同步 4 个消费者**：
-   - 前端淘汰 `n` 行 → 统一调 [`shift_top_lines(n)`](../../src/terminal/mod.rs#L503)（同步 `evicted_lines`、`blocks`、`marks`、`frame_top`）。
-   - 结构破坏（列宽变 Reflow、alt 屏切换、清屏/清回滚、RIS）→ 调 [`invalidate_selection()`](../../src/terminal/mod.rs#L497) 递增 `selection_epoch`。
-7. **`Pty::Drop` 的关闭顺序不可颠倒**：必须先 `hangup()`（利用仍存活的 `master` 做 `tcgetpgrp` 取前台进程组），再 `shutdown.store(true, Release)`，最后向 `shutdown_tx` 写 1 字节唤醒 `poll(-1)`。
-8. **缩放与分屏操作需尊重 Zoom 不变量**：拒绝的 `split` / `resize_dir` 绝不能先清 `tab.zoomed`；而在缩放态调用 `focus_pane` 切换焦点时，必须在 `unzoom` 后立即用 `last_layout` 调 `resize_to`，否则终端与 PTY 的列数会停留在全屏尺寸。
-9. **`wake_pending` 必须在第二次 `try_recv()` 之前清零**：见 [`Pty::try_read`](../../src/pty.rs#L533-L538)。反过来写会在极高并发下造成最后一块输出永久停留在 channel 中无人唤醒。
+   - 前端淘汰 `n` 行（注意局部滚动 `top > 0` 不淘汰！）→ 统一调 `shift_top_lines(n)`（同步 `evicted_lines`、`blocks`、`marks`、`frame_top`）。
+   - 结构破坏（列宽变 Reflow、alt 屏切换、清屏/清回滚、RIS）→ 调 `invalidate_selection()` 递增 `selection_epoch`。
+7. **`Pty::Drop` 关闭顺序与 `reap_lock` 互斥铁律**：必须先 `hangup()`，再 `shutdown.store(true)`，最后写 `shutdown_tx` 唤醒 `poll(-1)`；延迟 2 秒的 `pty-killer` 必须在 `ChildState.reap_lock` 互斥锁保护下检查未回收后才对会话组 `pid` 发 `SIGKILL`。
+8. **缩放与分屏操作需尊重 Zoom 不变量**：拒绝的 `split` / `resize_dir` 绝不能先清 `tab.zoomed`；而所有触发 `unzoom` 的路径（`focus_pane`、`split_active`、`split_pane_in`、`equalize`、`swap`）都必须在 `unzoom` 后立即用 `apply_saved_layout` 重同步全部 Pane 的终端与 PTY 尺寸。
+9. **`wake_pending` 必须在第二次 `try_recv()` 之前清零**：见 `Pty::try_read`。反过来写会在极高并发下造成最后一块输出永久停留在 channel 中无人唤醒。
 
 ---
 

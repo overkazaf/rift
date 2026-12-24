@@ -384,9 +384,10 @@ flowchart TD
 |---|---:|---|---|
 | `ControlFlow::Poll` | 0 ms | 任意窗口 `wm.has_backlog()` | VT 解析时间预算耗尽、仍有字节滞留在 `carry`，立即回归继续解析 |
 | `PTY_FRAME_INTERVAL` | 8 ms | `pty_changed` 且未满 8 ms | 将突发 PTY 输出合并为 ~120Hz 渲染，不被 `slow_anim` 拖慢到 100 ms |
-| `SHADER_ANIM_INTERVAL` | 16 ms | `renderer.shader.animating` 或 `startup_active` | GPU/CPU 特效与启动动画 ~60Hz 驱动 |
-| `SPINNER_ANIM_INTERVAL` | 100 ms | `agents_anim` / `ssh_pending` / `ai_waiting` / `tutorial_anim` / `async_loading` | 加载动画与流式 AI 状态指示 10Hz 节流 |
-| `blink_phase_and_next()` | ~500 ms (~2Hz) | `cursor_blink && window_focused && Bar/Underline && !scrolled_back` | 非聚焦窗口**零 2Hz 唤醒**，静态弹窗空闲**零重绘** |
+| `SHADER_ANIM_INTERVAL` | 16 ms | `!occluded` 且 `renderer.shader.animating` 或 `startup_active` | GPU/CPU 特效与启动动画 ~60Hz 驱动（窗口被遮挡时自动停摆） |
+| `SPINNER_ANIM_INTERVAL` | 100 ms | `!occluded` 且 `agents_anim` / `ssh_pending` / `ai_waiting` / `tutorial_anim` / `async_loading` | 加载动画与流式 AI 状态指示 10Hz 节流 |
+| `PRESENT_RETRY_INTERVAL` | 250 ms | `PresentOutcome::Unavailable` 或 `softbuffer::buffer_mut` 暂时失败 | 表面遮挡/超时退避，杜绝 `RedrawRequested` 100% CPU 空转 |
+| `blink_phase_and_next()` | ~500 ms (~2Hz) | `cursor_blink && window_focused && Bar/Underline && !scrolled_back` | 新建/后台窗口初始 `window_focused = false`，非聚焦窗口**零 2Hz 唤醒**且不误压制长命令桌面通知 |
 | `IDLE_POLL_MS` | 1000 ms | 完全空闲 | `<= 1/s` 安全网兜底；平时全靠 `wake::wake()` 立即唤醒 |
 
 ```mermaid
@@ -399,6 +400,7 @@ stateDiagram-v2
     state "ShaderOrSplash (WaitUntil 16ms)" as ShaderAnim
     state "PtyThrottle (WaitUntil last_redraw + 8ms)" as PtyThrottle
     state "SyncHold (WaitUntil now + sync_remaining <= 150ms)" as SyncHold
+    state "OccludedOrUnavailable (停帧或 250ms 退避)" as Occluded
     state "ParseBacklog (ControlFlow::Poll)" as ParseBacklog
 
     Idle --> CursorBlink : "focused 且光标为 Bar/Underline"
@@ -409,6 +411,9 @@ stateDiagram-v2
 
     Idle --> ShaderAnim : "开启 CRT/Neon/Matrix 等动画特效"
     ShaderAnim --> Idle : "关闭特效"
+
+    Idle --> Occluded : "Occluded(true) 或表面暂不可用 (Unavailable)"
+    Occluded --> Idle : "Occluded(false) 或 250ms 退避后恢复"
 
     Idle --> PtyThrottle : "pty_changed 且距上次重绘 < 8ms"
     PtyThrottle --> Idle : "8ms 到期触发 redraw 并清 redraw_pending"
@@ -421,15 +426,17 @@ stateDiagram-v2
     ParseBacklog --> PtyThrottle : "carry 与队列排空 (!has_backlog)"
 ```
 
-### 5.3 DEC 2026 同步输出保护与 GPU 零上传快路径
+### 5.3 初始挂载同步、DEC 2026 同步保护、遮挡退避与 GPU 零上传快路径
 
-[lifecycle.rs](../../src/app/lifecycle.rs) 的 `redraw` 中有两个极易被忽略但极其关键的工程优化：
+[lifecycle.rs](../../src/app/lifecycle.rs) 在窗口挂载与 `redraw` 中有四个极其关键的工程护栏：
 
-1. **有条件的 DEC 2026 同步挂起**：当终端程序发出同步更新序列（`CSI ? 2026 h`）时，仅在**单分屏（`pane_count() == 1`）且 `!ui_bypasses_sync_hold(app)`** 时才推迟整帧绘制（设置 `sched.redraw_pending = true` 并等待 `sync_remaining()`，最长约 150 ms）。一旦存在多分裂窗格，或者任何弹窗/菜单/侧栏/IME 正在显示，同步挂起立刻绕过，绝不会因为某个 TUI 程序的同步帧卡住用户正在操作的覆盖层或相邻分屏。
-2. **GPU 路径零字节 UI 上传快路径**：
+1. **窗口首次挂载即同步真实尺寸**：`attach_window` 在绑定 OS 窗口与 GPU/CPU 表面后立即按 `window.inner_size()` 调用一次 `handle_resize`，确保在首个 `WindowEvent::Resized` 到达前（如平铺窗口管理器或恢复异形会话几何时），PTY `TIOCSWINSZ` 与终端网格列行已 100% 匹配物理窗口。
+2. **有条件的 DEC 2026 同步挂起**：当终端程序发出同步更新序列（`CSI ? 2026 h`）时，仅在**单分屏（`pane_count() == 1`）且 `!ui_bypasses_sync_hold(app)`** 时才推迟整帧绘制（设置 `sched.redraw_pending = true` 并等待 `sync_remaining()`，最长约 150 ms）。一旦存在多分裂窗格，或者任何弹窗/菜单/侧栏/IME 正在显示，同步挂起立刻绕过，绝不会因为某个 TUI 程序的同步帧卡住用户正在操作的覆盖层或相邻分屏。
+3. **遮挡感知与三态表面退避**：`WindowEvent::Occluded(true)` 置位 `win.occluded` 暂停所有窗口重绘请求（后台 VT 解析照常消费以防填满 PTY 背压）；`Occluded(false)` 恢复曝光时立即清退避、置 `mark_ui_dirty()` 并重绘。若在不发送 `WindowEvent::Occluded` 的平台上 `wgpu` 返回 `PresentOutcome::Unavailable`（`Occluded`/`Timeout`），则保留 `mark_ui_dirty()` 并启动 250 ms 退避（`sched.note_unavailable`），只有 `PresentOutcome::Reconfigured`（`Outdated`/`Lost`）才立即请求下一帧重绘，兼顾零鬼影与零 CPU 空转。
+4. **GPU 路径零字节 UI 上传快路径**：
    - 在 GPU 模式下，终端文本由 `wgpu` 实例化管线直接绘制，UI 覆盖层/标签栏/命令块先绘入可复用的 `app.win.ui_buf: Vec<u32>` 再按行 diff 上传为叠加纹理。
-   - 当满足 `!special_mode && gpu_text_frame && ui_valid && !dyn_ui && !app.win.ui_had_extras && !app.win.renderer.ui_dirty()`（由 `has_dynamic_ui` 判定无弹窗/菜单/侧栏/Toast/IME/OSC 133 命令块）时，直接走 `renderer.render_terminal_only` + `gpu.render_scene_opt(..., None, ...)`：**0 字节 CPU UI 缓冲写入、0 字节 GPU UI 纹理上传**。
-   - **鬼影帧防护**：`ui_had_extras` 记录上一帧是否绘制过动态 UI，保证从“有弹窗”回到“纯终端”的那一帧一定会重绘一次干净的透明 UI 层；若 `gpu.render_scene_opt` 因表面 `Outdated`/`Lost`/`Occluded` 返回 `presented = false`，立刻 `mark_ui_dirty()` 并再次 `request_redraw()`，防止刚关闭的弹窗或 Toast 残留在屏幕上形成鬼影。
+   - 当满足 `!special_mode && gpu_text_frame && ui_valid && !dyn_ui && !app.win.ui_had_extras && !app.win.renderer.ui_dirty()`（由 `has_dynamic_ui` 判定无弹窗/菜单/侧栏/Toast/IME/OSC 133 命令块）时，直接走 `renderer.render_terminal_only` + `gpu.render_scene_status(..., None, ...)`：**0 字节 CPU UI 缓冲写入、0 字节 GPU UI 纹理上传**。
+   - `ui_had_extras` 记录上一帧是否绘制过动态 UI，保证从“有弹窗”回到“纯终端”的那一帧一定会重绘一次干净的透明 UI 层。
 
 ---
 
@@ -437,15 +444,15 @@ stateDiagram-v2
 
 ### 6.1 严格五层 Z-Order 覆盖层栈
 
-Rift 内置超过 25 个弹窗、工具面板、右键菜单与停靠侧栏。为杜绝“弹窗叠罗汉”“背景误点穿透到终端”“关闭面板后后台 `BgTask` 泄漏”等问题，[overlays.rs](../../src/app/overlays.rs) 建立了单一事实来源（Single Source of Truth）的五层模型 `OverlayLayer`（数值越大优先级越高），**键盘拦截（`try_intercept`）、鼠标点击/移动/滚轮捕获、IME 提交（`ime::commit_text`）全部严格遵守同一优先级序**：
+Rift 内置超过 25 个弹窗、工具面板、右键菜单与停靠侧栏。为杜绝“弹窗叠罗汉”“背景误点穿透到终端”“关闭面板后后台 `BgTask` 泄漏”等问题，[overlays.rs](../../src/app/overlays.rs) 建立了单一事实来源（Single Source of Truth）的五层模型 `OverlayLayer`（数值越大优先级越高），**帧渲染（`paint_frame_into_buffer` 按 `active_modal` 单路绘制）、键盘拦截（`try_intercept`）、鼠标点击/移动/滚轮捕获、IME 提交（`ime::commit_text`）全部严格遵守同一优先级序**：
 
 ```mermaid
 flowchart TB
     L4["Layer 4: BlockingModal<br/>active_blocking()"]
-    L4A["Strict Blocking (永不点背景关闭, 阻塞菜单栏):<br/>1. Confirm (ConfirmModal 队列)<br/>2. ExecPreview (高危命令预览)"]
+    L4A["Strict Blocking (永不点背景关闭, 阻塞菜单栏与退出快捷键):<br/>1. Confirm (ConfirmModal 去重队列)<br/>2. ExecPreview (高危命令预览)"]
     L4B["Dialog Blocking (点面板外背景可关闭):<br/>3. SshDialog &nbsp; 4. WebViewDialog"]
 
-    L3["Layer 3: FullOverlay (单槽互斥, active_modal())<br/>打开新面板前统一调 close_active_modals()"]
+    L3["Layer 3: FullOverlay (单槽互斥, active_modal() 单路渲染)<br/>打开新面板前统一调 close_active_modals()"]
     L3List["Tutorial · Workflow · TimeWarp · UiGallery · ObserverSummary · Welcome<br/>Preferences · CommandPalette · Search · CompareView · FileManager<br/>GitPanel · Cicd · Heatmap · Docker · NetworkMonitor · ProcessTree<br/>McpOverlay · PolicyLog · Review · SystemInfo · PortDashboard · RegexPlayground · History"]
 
     L2["Layer 2: TransientPopover<br/>ContextMenu · TabContextMenu · TabRename · InlineAi Popover · Queue倒计时Esc"]
@@ -467,18 +474,18 @@ flowchart TB
 ```
 
 **关键工程设计**：
-- **互斥清理 `close_active_modals`**：打开任意 `FullOverlay` 前调用它，不仅会隐藏其他 20+ 个非阻塞模态与瞬时浮层，还会：1) `clear_all_drags()` 取消任何进行中的拖拽；2) 撤销未提交的 `CommandPalette` 实时主题/特效预览（`sync_palette_preview`）；3) 对所有异步 dev-tool 面板调用 `.cancel()` 立即取消在途后台线程任务；4) `clear_ime()` 清空组合文本；5) 若退出了 `Tutorial` 或 `TimeWarp` 全屏视图则 `renderer.invalidate_all()` 强制重绘整屏。
+- **互斥清理 `close_active_modals` 与目标丢失 IME 自动排空**：打开任意 `FullOverlay` 前调用 `close_active_modals`，不仅会隐藏其他 20+ 个非阻塞模态与瞬时浮层，还会：1) `clear_all_drags()` 取消任何进行中的拖拽；2) 撤销未提交的 `CommandPalette` 实时主题/特效预览（`sync_palette_preview`）；3) 对所有异步 dev-tool 面板调用 `.cancel()` 立即取消在途后台线程任务；4) `clear_ime()` 清空组合文本；5) 若退出了 `Tutorial` 或 `TimeWarp` 全屏视图则 `renderer.invalidate_all()` 强制重绘整屏。对于任何轻量内联输入目标（标签重命名、Cmd+K 弹层、浏览器地址栏、AI Chat 侧栏、Mission Control 输入框）在键鼠/菜单切换中失去焦点时，`clear_ime_if_target_lost` 也会立即清空残留的 `ime_preedit`，防止半截拼音/假名泄漏回底层终端。
 - **精准背景命中（`modal_panel_rect_for`）**：过去使用固定的屏幕四周 10% 边距判定“点击背景关闭”，在超宽屏或侧边抽屉（如 `FileManager`、`History` bottom sheet）下极易误关或点不动。现在每个 `OverlayId` 的命中矩形与 UI Kit 的 `render()` 布局公式逐像素对齐（`Confirm` 与 `Preferences` 更直接缓存渲染时的 `panel_rect()`）。
-- **面板命令安全闸门（`execute_panel_command`）**：从历史搜索、命令面板或 Docker 面板执行 shell 命令时，绝不盲目写 PTY，必须依次通过五道检查：窗格未退出 → 非 alt-screen → 若有 OSC 133 则必须正处于空闲 shell 提示符且当前命令行无未清空输入（否则检查 `shell == fg`）→ 经 `ExecPreview::check_for_enter` 拦截危险命令（暂存于 `exec_preview_pending`，用户确认后才真正写入并记录 `observer`/`audit`）。
+- **面板命令安全闸门（`execute_panel_command`）**：从历史搜索、命令面板、文件管理器或 Docker 面板执行 shell 命令时（所有动态路径/容器参数均先经 `workflow::deliver::shell_quote` 单引号安全转义并带 `--` 选项分隔符），绝不盲目写 PTY，必须依次通过五道检查：窗格未退出 → 非 alt-screen → 若有 OSC 133 则必须正处于空闲 shell 提示符且当前命令行无未清空输入（否则检查 `shell == fg`）→ 经 `ExecPreview::check_for_enter` 拦截危险命令（暂存于 `exec_preview_pending`，用户确认后才真正写入并记录 `observer`/`audit`）。
 
 ### 6.2 键盘输入 7 步分层与 Keymap 透传策略
 
-从 [app/mod.rs](../../src/app/mod.rs) 的 `WindowEvent::KeyboardInput` 进入，先做一次最高优先级的退出热键检查（macOS `Cmd+Q` / Linux&Windows `Ctrl+Shift+Q`，且非 repeat、非 `confirm.visible()` 时触发 `window_ops::request_quit`），随后进入 [shortcuts.rs](../../src/app/shortcuts.rs) 的 `handle_key`：
+从 [app/mod.rs](../../src/app/mod.rs) 的 `WindowEvent::KeyboardInput` 进入，先做一次最高优先级的退出热键检查（macOS `Cmd+Q` / Linux&Windows `Ctrl+Shift+Q`，且非 repeat、`!overlays::active_strict_blocking(app)` 即无 `ConfirmModal` 或 `ExecPreview` 阻塞时触发 `window_ops::request_quit`），随后进入 [shortcuts.rs](../../src/app/shortcuts.rs) 的 `handle_key`：
 
 ```mermaid
 flowchart TD
     In(["winit KeyEvent (Pressed / Repeat)"]) --> QuitCheck{"Cmd+Q (macOS) 或<br/>Ctrl+Shift+Q (非macOS)?"}
-    QuitCheck -- "是 (且无 Confirm)" --> DoQuit["window_ops::request_quit()"] --> EndQuit(["消费结束"])
+    QuitCheck -- "是 (且无 Strict Blocking)" --> DoQuit["window_ops::request_quit()"] --> EndQuit(["消费结束"])
     QuitCheck -- "否" --> Step0{"0. ime_suppresses_key?<br/>(preedit 非空且无 Cmd/Ctrl,<br/>文本/Space/Enter/Esc/Tab/BS/Del/方向键)"}
     Step0 -- "是" --> EndIME(["静默吞掉, 留给 OS IME"])
 
@@ -520,7 +527,7 @@ flowchart TD
   - `Chord::is_program_chord()` 定义为 `(ctrl || alt) && !sup && !(ctrl && shift)`。之所以把 `Ctrl+Shift+*` 排除在 program chord 之外，是因为传统终端编码无法区分 `Ctrl+Shift+D` 与 `Ctrl+D`——若让它透传回 `encode_legacy`，反而会误发 `^D`（EOF）把用户的 TUI 或 shell 杀掉！
   - `Guard::Essential` 动作（复制、粘贴、新建/关闭标签、新建/关闭窗口、标签切换、`Tab1`..`Tab9`、字号缩放、Mission Control）始终由 Rift 接管；`Guard::Passthrough` 动作在 `app_owns_keys` 且属于 program chord 时让路给前台程序。
 - **两趟构图确保用户覆盖必胜**：`Keymap::build` 先按 `pass_user = false` 写入所有内置默认绑定，再按 `pass_user = true` 写入 `[keybindings]` 用户覆盖，同时从另一张表（`map` / `ext_map`）中移除冲突键。支持单键或数组形式，空串 / `"none"` / `"unbound"` 可解绑任意快捷键；`chord_of` 优先取 `key_without_modifiers()` 解决 macOS Option 组合键（如 Option+C 变成 `ç`）无法匹配的问题。
-- **按键释放转发**：`handle_key_release` 仅在 `input::take_forwarded(physical_key)` 为真且 `kitty_flags & 2 != 0` 时编码发送 release 序列，避免被快捷键消费的按键向 PTY 发送孤立的释放事件。
+- **按键释放转发与失焦清理**：`handle_key_release` 仅在 `input::take_forwarded(physical_key)` 为真且 `kitty_flags & 2 != 0` 时编码发送 release 序列，避免被快捷键消费的按键向 PTY 发送孤立的释放事件；`WindowEvent::Focused(false)` 时同步重置窗口修饰键状态 `win.modifiers = ModifiersState::default()` 与 `cmd_held`，消除 `Cmd+Tab` 切窗后修饰键粘滞问题。
 
 ### 6.3 鼠标事件统一路由（点击 / 移动 / 滚轮）
 
@@ -536,10 +543,10 @@ flowchart TD
     LPop -- "消费" --> DoneM(["结束"])
     LPop -- "透传" --> LDock{"3. 停靠侧栏:<br/>AI Chat -> Agents Dock -> Browser"}
     LDock -- "消费" --> DoneM
-    LDock -- "透传" --> LChrome{"4. Review Chip / 滚动条 / InlineAi 行内按钮"}
+    LDock -- "透传" --> LChrome{"4. Review Chip (按窗口过滤) / 滚动条 / InlineAi 行内按钮"}
     LChrome -- "消费" --> DoneM
     LChrome -- "透传" --> LRegion{"坐标区域"}
-    LRegion -- "y < tab_bar_height" --> TabPress["tabs::press (点击/双击重命名/+/×/滚标/启动拖拽)"]
+    LRegion -- "y < tab_bar_height" --> TabPress["tabs::press (统一 mcp_reserve_px 布局:<br/>点击/双击重命名/+/×/滚标/启动拖拽)"]
     LRegion -- "非终端区域 (HUD等)" --> DoneM
     LRegion -- "终端区域" --> BorderHit{"命中分屏分割线?"}
     BorderHit -- "是" --> BorderAct["双击 300ms 均分 / 否则 dragging_border = Some"]
@@ -554,7 +561,7 @@ flowchart TD
 
     SplitType -- "MouseInput (Right / Middle)" --> RMB{"标签栏 -> tabs::right_click / middle_click<br/>窗格内 -> mouse_mode 且无 Shift 则上报 PTY<br/>否则右键开 ContextMenu / 中键粘贴"}
 
-    SplitType -- "CursorMoved" --> CMFlow["若无终端/分割线/滚动条/标签拖拽 -> 交给 Docks<br/>-> 菜单/滚动条/标签拖拽 -> 分割线实时 resize<br/>-> 仅计算一次 content_area & pane_layouts<br/>-> 悬停高亮 / URL / blocks / update_cursor_icon<br/>-> 拖选扩展 或 1002/1003 移动上报"]
+    SplitType -- "CursorMoved" --> CMFlow["若无终端/分割线/滚动条/标签拖拽 -> 交给 Docks<br/>-> 菜单/滚动条(含折叠块视觉坐标)/标签拖拽 -> 分割线实时 resize<br/>-> 仅计算一次 content_area & pane_layouts<br/>-> 悬停高亮 / URL / blocks / update_cursor_icon<br/>-> 拖选扩展 或 1002/1003 移动上报"]
 
     SplitType -- "MouseWheel" --> WheelFlow["Docks (Agents/Chat) -> 右键菜单滚动<br/>-> 标签栏横向滚动 (tabs::scroll_by)<br/>-> 命中悬停窗格 (不抢键盘焦点!):<br/>1) mouse_mode && !Shift -> 按钮 64/65<br/>2) alt_screen && alt_scroll -> 上/下方向键<br/>3) 正常屏 -> scroll_terminal_visual (跨折叠块原子步进)"]
 ```
@@ -572,7 +579,7 @@ flowchart TD
 [ime.rs](../../src/app/ime.rs) 解决了终端模拟器中最常见的 CJK 输入法痛点：
 - **输入抑制**：当 `ime_preedit` 非空且未按 `Cmd`/`Ctrl` 时，`shortcuts::ime_suppresses_key` 拦截字符、空格、回车、退格、Esc、Tab、Delete 和方向键，防止组合态下的选词按键泄漏到 PTY 或关闭底层弹窗。
 - **同构提交路由**：`ime::commit_text` 严格复用 `OverlayLayer` 的顺序（`BlockingModal` → `FullOverlay` → `TransientPopover` → `BrowserEditing` → `Docks` → `Terminal`）。非文本类模态（如 `Welcome`、`GitPanel`、`Review`）会直接丢弃提交文本，绝不穿透到背后的 shell。
-- **零 IPC 抖动锚点**：`set_cursor_area` 将物理像素 `(x, y, w, h)` 缓存在 `win.ime_area`，仅当坐标真正变化时才调用 `window.set_ime_cursor_area`，并且覆盖层输入框（搜索栏、命令面板、历史搜索、正则演练场、SSH/WebView 对话框、浏览器地址栏、AI Chat、Mission Control、Workflow）各自在渲染时上报精确的插入符矩形。
+- **零 IPC 抖动锚点**：`set_cursor_area` 将物理像素 `(x, y, w, h)` 缓存在 `win.ime_area`，仅当坐标真正变化时才调用 `window.set_ime_cursor_area`，并且覆盖层输入框（搜索栏、命令面板、历史搜索、正则演练场、WebView 对话框、浏览器地址栏、AI Chat、Mission Control、Workflow；`SshDialog` 则锚定于面板底部输入条）各自在渲染时上报候选窗定位矩形。
 - **分屏裁切与组合字符宽度**：`render_preedit_clipped` 使用 `preedit_box_bounds` 将内联组合框严格钳制在活动分屏的 `[pane_rect.x, pane_rect.x + pane_rect.width)` 之内，绝不跨越分割线污染相邻分屏；宽度计算基于 `UnicodeWidthChar::width().unwrap_or(0)`，正确处理 CJK 双宽字符和零宽组合重音符（例如 `e\u{0301}` 占 1 列而非 2 列），并绘制 1px 基线下划线 + 2px 活动子句高亮下划线（或 2px 插入符竖线）。
 
 ---
@@ -602,16 +609,17 @@ flowchart TD
 [config/toml.rs](../../src/config/toml.rs) 不依赖 `toml` / `serde`，手写了两套互补引擎：
 
 1. **容错加载器（`parse_toml` → `parse_toml_config`）**：
-   - 自动剥离 UTF-8 BOM (`\u{feff}`)，`comment_start` 在单双引号外识别 `#` 注释；
+   - 自动剥离 UTF-8 BOM (`\u{feff}`)，`comment_start` 在单双引号外识别 `#` 注释，字符串反转义完整支持标准 TOML `\uXXXX` 与 `\UXXXXXXXX` Unicode 码位；
    - 通过 `bracket_delta` 支持跨行数组，并通过 `split_array_items` 在引号与嵌套括号感知下拆分元素（例如 `[agents.custom.*]` 的 `args = ["--tools", "read,grep"]` 中引号内逗号不会误拆）；
    - 支持顶层点分键（`general.font_size = 22`）及多个历史顶层兼容键；
    - 所有数值全部经范围钳制函数（`FONT_SIZE_RANGE = (6.0, 72.0)`、`OPACITY_RANGE = (0.2, 1.0)`、`COLS_RANGE = (10, 1000)`、`ROWS_RANGE = (10, 500)`、`PADDING_RANGE = (0.0, 200.0)`、`scrollback_lines <= 1_000_000`），且对 `NaN`/`Infinity` 回退安全默认值；
-   - **安全原则**：环境变量中的 LLM API Key 绝不会自动开启 AI（`finish_llm` 仅在 `[llm]` 显式配置或 `ai_consent == Cloud` 时才使用环境变量），且 `compute_saved` 永不把 `api_key` 写入文件。
+   - **安全原则**：环境变量中的 LLM API Key 绝不会自动开启 AI（`finish_llm` 仅在 `[llm]` 显式配置或 `ai_consent == Cloud` 时才使用主机严格匹配的环境变量），且 `compute_saved` 永不把 `api_key` 写入文件。
 
-2. **Diff-Merge 就地保存（`try_save_config` → `compute_saved` → `set_key`）**：
-   - 不整文件重序列化！先重新解析磁盘现有内容得到 `base`，仅对 `config` 与 `base` 真正发生差异的受管键生成 `Edit` 列表；若无差异直接返回 `None` 零写盘。
-   - `set_key` 保持原始换行符（LF/CRLF）、缩进、行尾注释、未知节（如 `[theme.custom]`、`[agents.custom.*]`）以及用户手写的 `[llm] api_key`；并通过 `fallback_sections` 定位位于旧顶层或 `[general]` 的键就地更新，防止产生被遮蔽的重复键。
-   - 写盘经 `write_atomic_mode(&path, bytes, 0o600)`：`O_CREAT|O_EXCL` 创建 PID+原子序号唯一的同目录 `.tmp` 文件 → 强制权限 `0600`（防止泄露 `[llm] api_key`）→ `rename` 原子替换。
+2. **括号深度感知的 Diff-Merge 就地保存（`try_save_config` → `compute_saved` → `apply_edit`）**：
+   - 不整文件重序列化！先重新解析磁盘现有内容得到 `base`，仅对 `config` 与 `base` 真正发生差异的受管键生成 `EditOp::{Set, Remove}` 列表；若无差异直接返回 `None` 零写盘。
+   - `scan_toml` 跟踪跨行方括号深度（`bracket_depth`）：不仅能防止跨行数组内部形如 `[foo]` 的元素被误识为新 section 头，还能在更新跨行数组键时整段替换其全部续行而不留下尾部语法残片。
+   - 保持原始换行符（LF/CRLF）、缩进、行尾注释、未知节（如 `[theme.custom]`、`[agents.custom.*]`）；当用户在 UI 中切换 `[llm] api_url` / `provider` 到新提供方（或本地 loopback 模型）时，自动生成 `EditOp::Remove("llm", "api_key")` 清除旧端点的磁盘明文密钥，防止旧云端密钥跨域泄露到新端点；同时补全全部受管键的 `fallback_sections`，防止历史顶层键产生重复遮蔽。
+   - 写盘统一走 `config::write_atomic_mode(&path, bytes, 0o600)`：**先 `canonicalize` 解析符号链接目标**（保护 GNU Stow / Nix / chezmoi 软链不被普通文件覆盖）→ 在目标真实父目录下以 `O_CREAT|O_EXCL` 创建 PID+原子序号唯一的 `.tmp` 文件并强制 `0600` 权限 → `sync_all()` 刷盘 → `rename` 原子替换 → 父目录 `sync_all()` 持久化目录项。
    - 调用方（`window_ops::save_config_base`）在保存前把 `app.config.font_size` 恢复为 `app.win.base_font_size`，确保临时 `Cmd+=`/`Cmd+-` 字号缩放不会污染持久化配置。
 
 ### 7.3 OSC 52 剪贴板安全边界
@@ -621,13 +629,13 @@ flowchart TD
 ```mermaid
 flowchart LR
     subgraph LoadSave["配置加载与 Diff-Merge 原子保存"]
-        Disk[("~/.config/rift/config.toml<br/>(权限 0600)")] --> Parse["parse_toml() -> TomlMap<br/>支持 BOM / 引号注释 / 多行数组 / 点分键"]
+        Disk[("~/.config/rift/config.toml<br/>(权限 0600, 保留软链目标)")] --> Parse["parse_toml() -> TomlMap<br/>支持 BOM / \\uXXXX / 多行数组 / 点分键"]
         Parse --> Clamp["parse_toml_config()<br/>范围钳制 + 过滤 NaN/Inf + LEGACY_THEME 迁移"]
         Clamp --> Mem["App.config (内存态)<br/>+ set_osc52_policy(config.osc52)"]
         Mem --> Diff["save_config_base()<br/>还原 base_font_size -> compute_saved(existing, config)"]
         Diff -- "edits 为空" --> Noop["零写盘"]
-        Diff -- "有差异" --> Merge["set_key() 就地替换<br/>保留注释 / 顺序 / CRLF / api_key"]
-        Merge --> Atomic["write_atomic_mode(0o600)<br/>同目录 .tmp (PID+SEQ) -> rename"]
+        Diff -- "有差异" --> Merge["apply_edit() 括号深度感知替换<br/>切端点时 Remove 旧 api_key"]
+        Merge --> Atomic["config::write_atomic_mode(0o600)<br/>软链解析 + fsync + rename + 父目录 fsync"]
         Atomic --> Disk
     end
 
@@ -657,12 +665,12 @@ flowchart LR
 
 ## 8. 多窗口会话持久化与手写 JSON
 
-[tools/session.rs](../../src/tools/session.rs) 负责将全部窗口的几何位置、标签页、分屏树（`PaneNode<Option<String>>`）、各窗格工作目录、最近回滚历史以及工作流任务队列（`TaskQueue`）持久化到 `~/.config/rift/session.json`（权限 `0600`，`sync_all()` + 原子 `rename`）。
+[tools/session.rs](../../src/tools/session.rs) 负责将全部窗口的几何位置、标签页、分屏树（`PaneNode<Option<String>>`）、各窗格工作目录、最近回滚历史以及工作流任务队列（`TaskQueue`）持久化到 `~/.config/rift/session.json`（共享 `config::write_atomic_mode` 保留符号链接、`0600` 权限与双 `fsync` + 原子 `rename`）。
 
-### 8.1 兼容旧版本的磁盘结构与隐私/安全防御
+### 8.1 兼容旧版本的磁盘结构、CJK 宽字回滚与安全防御
 
-- **向后兼容的 JSON 布局**：窗口 0 直接保留旧版顶层键（`active_tab`、`timestamp`、`tabs`，外加新增的 `geometry` 与 `focused_window`），窗口 `1..N` 放在顶层 `windows` 数组中。旧版本 Rift 读取新版文件时仍能无缝恢复窗口 0；新版读取旧版文件时单窗口同样正常工作。
-- **回滚脱敏与上限**：`extract_scrollback` 仅保留末尾 `MAX_SCROLLBACK_LINES = 500` 行，且**每一行在落盘前都必须经过 `secret_mask::redact` 脱敏**，防止终端里打印过的 API Token / 私钥被明文写入 `session.json`。
+- **向后兼容的 JSON 布局与 UTF-16 代理对解码**：窗口 0 直接保留旧版顶层键（`active_tab`、`timestamp`、`tabs`，外加新增的 `geometry` 与 `focused_window`），窗口 `1..N` 放在顶层 `windows` 数组中。手写 JSON 解析器完整支持 UTF-16 代理对（`\uD800..=\uDBFF` + `\uDC00..=\uDFFF`），保证含非 BMP Emoji 的标题、路径和任务队列往返零损。
+- **回滚脱敏、CJK 双宽格保真与全宽恢复**：`extract_scrollback` 仅保留末尾 `MAX_SCROLLBACK_LINES = 500` 行，提取文本时 `cells_text` 跳过宽字符右半占位格 `'\0'`（杜绝 JSON 中掺入 `\u0000`），且**每一行在落盘前都必须经过 `secret_mask::redact` 脱敏**。恢复时 `text_to_row` 按 `UnicodeWidthChar::width` 为 CJK/Emoji 双宽字符写入真实右半 `'\0'` 占位格，且不将恢复行硬截断为 80 列，避免分屏与宽屏会话重启后汉字错位重叠或长行腰斩。
 - **工作目录探测（`detect_working_dir`）**：
   1. 优先采用 shell 通过 OSC 7 上报的 `terminal.cwd`（经 `sanitize_cwd_string` 拒绝任何控制字符，防恶意远端输出污染）；
   2. 其次倒序扫描当前可见网格与最近 `CWD_SCROLLBACK_SCAN = 100` 行回滚，用 `extract_path_from_line` 提取提示符中最右侧的路径 token；
@@ -683,20 +691,20 @@ sequenceDiagram
     loop 每个窗口 ws
         App->>App: geometry_of(w): inner_position + inner_size → 逻辑像素 Geometry
         App->>Sess: snapshot(&ws.wm, queues_for_session)
-        Note over Sess: SSH cwd 置空，本地 cwd 走 OSC 7 → 网格/回滚扫描<br/>extract_scrollback(500行) 逐行 secret_mask::redact
+        Note over Sess: SSH cwd 置空，本地 cwd 走 OSC 7 → 网格/回滚扫描<br/>extract_scrollback(500行, 跳过宽字'\\0') 逐行 secret_mask::redact
     end
     App->>Sess: save_windows(windows, focused_idx)
-    Sess->>Disk: SessionFile::to_json() → write_atomic_mode(0o600) + sync_all + rename
+    Sess->>Disk: SessionFile::to_json() → config::write_atomic_mode(0o600) + fsync + rename
 
     Note over Disk,Main: 恢复路径 (启动加载)
     Main->>Main: load_startup_session(): restore_session || take_restore_marker()
-    Main->>Sess: load_session_file() → JsonParser (depth <= 528)
+    Main->>Sess: load_session_file() → JsonParser (depth <= 528, 含 UTF-16 代理对)
     Sess-->>Main: Some(SessionFile { windows, focused })
     Main->>Sess: initial_window_cwd(&windows[0]) → sanitize_existing_cwd
     Main->>Main: WindowManager::for_window(win=0, initial_cwd)
     Main->>App: App::new_with_session(): restore_window_ex(win0, tab0_spawned_in_cwd)
-    Note over App: 窗口0恢复多标签/分屏/scrollback/TaskQueue<br/>windows[1..] 存入 pending_windows，记录 first_geometry & restore_focus
-    Main->>App: on_resumed(): 挂载窗口0 (校验显示器可见性)
+    Note over App: 窗口0恢复多标签/分屏/双宽scrollback/TaskQueue<br/>windows[1..] 存入 pending_windows，记录 first_geometry & restore_focus
+    Main->>App: on_resumed(): 挂载窗口0 (校验显示器可见性 + 初始 handle_resize)
     loop 每个 ws in pending_windows
         App->>App: open_window(OpenSpec::from_session(ws))
         App->>Sess: restore_window_ex(&mut wm, ws, tab0_cwd_ok)
@@ -755,19 +763,19 @@ stateDiagram-v2
 
 [update/install.rs](../../src/update/install.rs) 与 [update/sha256.rs](../../src/update/sha256.rs) 实现了零外部加密库依赖的安全升级管线：
 
-- **严格输入防线**：
-  - `validate_https_url` 拒绝任何非 `https://` 或含控制字符的 URL；
+- **严格输入防线与逐跳 HTTPS 重定向校验**：
+  - `validate_https_url` 拒绝任何非 `https://` 或含控制字符的 URL；HTTP 客户端显式设置 `.max_redirects(0)`，由手写最多 `MAX_REDIRECTS = 5` 跳的重定向循环逐跳对 `Location` 再次执行 `validate_https_url`，既正常兼容 GitHub Releases 跳转到 `https://objects.githubusercontent.com/...`，又彻底封死 `https:// -> http://` 降级重定向攻击；
   - `validate_asset_filename` 仅允许单个 `Component::Normal`，彻底拦截 `../`、路径分隔符和 NUL 字节；
   - 临时工作目录 `work_dir()` 在 Unix 上通过 `DirBuilder::mode(0o700)` **原子创建**私有权限，无任何 `0755 -> chmod 0700` 竞态窗口。
 - **强制流式 SHA-256 校验**：
   - 在 64 KiB 缓冲循环下载的同时增量喂入自研 FIPS 180-4 `Sha256::update`，并检查 `cancel` 标志及 `got == content_length` 截断校验；
   - 默认严格要求 Release 附带同名 `.sha256` 文件（解析兼容 GNU `sha256sum`、`shasum -a 256`、BSD `SHA256 (...) = ...` 和裸摘要）且摘要大小写不敏感匹配；CLI 的 `--no-verify` **仅允许跳过缺失 `.sha256` 文件的情况，摘要不匹配永远无条件拒绝安装**。
-- **平台安装目标（`Target`）与原子替换**：
+- **平台安装目标（`Target`）、防解压炸弹、冒烟自检与原子替换**：
   - 通过 `current_exe().canonicalize()` 判定运行环境：`.../X.app/Contents/MacOS/rift` → `MacBundle`；含 `target/{debug,release}` → `DevBuild`（**永不覆盖开发产物**，只保留已校验安装包并告知路径）；macOS 独立二进制 → `MacApplications (/Applications/Rift.app)`；Linux x86_64 → `LinuxExe`。
-  - **macOS**：`hdiutil attach -nobrowse -readonly -noautoopen -quiet -mountpoint <work>/mnt`（由 RAII `struct Mount` 保证退出作用域必定 `detach`，失败追加 `-force`）→ `ditto` 复制到目标父目录 `.Rift.app.upgrade-<pid>-<seq>` → `xattr -dr com.apple.quarantine` 清除未签名隔离属性 → **`libc::renamex_np(staging, target_app, RENAME_SWAP)` 单次系统调用原子交换新旧 `.app` 目录**（不支持时回退双 rename 并在第二步失败时还原旧版本）→ 删除交换出来的旧目录。
-  - **Linux**：自研 ustar + GNU `L` LongLink 解包器（限制 `MAX_TAR_LONG_NAME = 64 KiB`，对齐计算用 `checked_next_multiple_of(512)` 防 `u64` 溢出）提取 `rift` → 同目录 `O_CREAT|O_EXCL` 创建 `0755` 暂存文件 `.rift.upgrade-<pid>-<seq>-<nanos>` → `std::fs::rename` 原子覆盖正在运行的可执行文件（Unix 允许覆盖已映射 inode）。
-- **无损重启与 `.restore-after-upgrade` 标记**：
-  - 安装成功后，即便用户配置了 `restore_session = false`，`on_installed` 也会在 `~/.config/rift/.restore-after-upgrade` 写入当前 Unix 时间戳，然后调用 `window_ops::save_all(app)` 保存全量多窗口会话，再通过 `/bin/sh -c 'sleep 1; exec ...'` 拉起新版本并 `event_loop.exit()`。
+  - **macOS**：`hdiutil attach -nobrowse -readonly -noautoopen -quiet -mountpoint <work>/mnt`（由 RAII `struct Mount` 保证退出作用域必定 `detach`，失败追加 `-force`）→ `ditto` 复制到目标父目录 `.Rift.app.upgrade-<pid>-<seq>` → `xattr -dr com.apple.quarantine` 清除未签名隔离属性 → 对暂存 `Contents/MacOS/rift --version` 做替换前可执行冒烟校验 → **`libc::renamex_np(staging, target_app, RENAME_SWAP)` 单次系统调用原子交换新旧 `.app` 目录**（不支持时回退双 rename 并在第二步失败时还原旧版本）→ 删除交换出来的旧目录。
+  - **Linux**：自研 ustar + GNU `L` LongLink + PAX `x`/`g` 扩展头解包器（限制总解压流上限 `MAX_UNTAR_BYTES = 256 MiB` 防 gzip 炸弹、`MAX_TAR_LONG_NAME = 64 KiB`，保留跨 PAX 头的 `long_name`，对齐计算用 `checked_next_multiple_of(512)` 防 `u64` 溢出）提取 `rift` → 同目录 `O_CREAT|O_EXCL` 创建 `0755` 暂存文件 → 校验 ELF 魔数（`\x7fELF`）并执行 `<staging> --version` 5 秒超时冒烟自检 → `std::fs::rename` 原子覆盖正在运行的可执行文件。
+- **无损重启、进程组脱离与 `--config` 透传**：
+  - 安装成功后，即便用户配置了 `restore_session = false`，`on_installed` 也会在 `~/.config/rift/.restore-after-upgrade` 写入当前 Unix 时间戳，调用 `window_ops::save_all(app)` 保存全量多窗口会话，再由 `install::relaunch()` 以 `.process_group(0)` 独立进程组拉起新版本（自动透传当前会话的 `--config <PATH>` 参数）并 `event_loop.exit()`。
   - 新进程启动时 `load_startup_session` 调用 `take_restore_marker()`：校验时间戳在 **600 秒**内有效并立刻删除文件（一次性消费），确保跨升级重启始终无损恢复工作区。
 
 ```mermaid
@@ -780,10 +788,10 @@ sequenceDiagram
 
     UI->>W: spawn upgrade_with_cancel(release, target, cancel)
     W->>W: select_asset() + validate_asset_filename() + validate_https_url()
-    W->>GH: GET pkg.sha256 (30s timeout, <=64KB)
+    W->>GH: GET pkg.sha256 (max_redirects=0, <=5跳逐跳校验HTTPS, <=64KB)
     GH-->>W: expected hex digest
     W->>FS: work_dir() (原子 0700)
-    W->>GH: GET pkg (流式 64KB chunk, 1800s timeout)
+    W->>GH: GET pkg (逐跳校验HTTPS, 流式 64KB chunk, 1800s timeout)
     loop 每个 chunk
         W->>W: 检查 cancel 标志 → Sha256::update → 写盘 → Progress::Bytes
     end
@@ -791,12 +799,12 @@ sequenceDiagram
     alt macOS (MacBundle / MacApplications)
         W->>FS: hdiutil attach -readonly -nobrowse (RAII Mount)
         W->>FS: ditto Rift.app → parent/.Rift.app.upgrade-pid-seq
-        W->>FS: xattr -dr com.apple.quarantine staging
+        W->>FS: xattr -dr com.apple.quarantine & --version 冒烟自检
         W->>FS: renamex_np(staging, target_app, RENAME_SWAP)
         W->>FS: Drop Mount (hdiutil detach) & 删除旧包/work_dir
     else Linux (LinuxExe)
-        W->>FS: extract_from_tar_gz() (ustar/GNU LongLink <=64KB)
-        W->>FS: O_CREAT|O_EXCL(0755) 同目录暂存 → rename 覆盖 exe
+        W->>FS: extract_from_tar_gz() (<=256MiB, ustar/PAX/GNU LongLink)
+        W->>FS: O_CREAT|O_EXCL(0755) 暂存 → 验 ELF + --version 自检 → rename
     end
     W->>UI: post(Msg::Installed(gen, Ok(Outcome))) + wake::wake()
     UI->>UI: 校验 gen == INSTALL_GEN
@@ -804,7 +812,7 @@ sequenceDiagram
         UI->>FS: 写入 .restore-after-upgrade (unix_now)
     end
     UI->>FS: window_ops::save_all(app) (config + session.json)
-    UI->>NewProc: install::relaunch() → /bin/sh 延迟 1s exec 新版本
+    UI->>NewProc: install::relaunch() (process_group(0) + 透传 --config)
     UI->>UI: event_loop.exit()
     NewProc->>FS: take_restore_marker() (<600s 有效并删除) → 恢复完整多窗口会话
 ```
@@ -834,10 +842,10 @@ sequenceDiagram
 4. **临时缩放不能污染配置**：`WindowState::active_font_size` 与 `base_font_size` 严格分离，任何保存配置的路径必须通过 `window_ops::save_config_base` 写回 `base_font_size`。
 5. **键盘 `Ctrl+Shift+*` 永不当作 program chord**：在 Linux/Windows 上 `Ctrl+Shift+*` 是 Rift 的保留命名空间；若误将其放行给传统终端编码，会被退化成 `Ctrl+*`（例如 `Ctrl+Shift+D` 变成 `^D` EOF 直接关闭用户 shell）。
 6. **高优先级覆盖层绝不泄漏任何输入通道**：新增覆盖层必须在 `OverlayId`、`active_blocking`/`active_modal`、`try_intercept`、`handle_mouse_input`/`move`/`wheel`、`ime::commit_text` 以及 `lifecycle::has_dynamic_ui`、`ui_bypasses_sync_hold` 同步登记，否则会出现按键穿透到 PTY、滚轮穿透、IME 写进 shell 或 GPU 零上传快路径跳过绘制的隐蔽 bug。
-7. **焦点切换五件套清理**：每次切标签（`tabs::activate_tab`）、切分屏（`panes::focus_pane_idx`）或窗口失焦（`WindowEvent::Focused(false)`）都必须联动：发送 DECSET 1004 焦点报告（如适用）、清除选区、重置 `mouse_tracker`、取消所有拖拽、清空 `ime_preedit` 并同步 CWD/PID 到工具面板。
-8. **OSC 52 默认最严 + 持久化强制脱敏与 `0600`**：`OSC52_POLICY` 编译期初值固定为 `Deny(0)`；`config.toml` 与 `session.json` 写盘均强制原子替换 + `0600` 权限；`session.json` 的回滚行必须经 `secret_mask::redact`；`config.toml` 永不写出环境变量来源的 `api_key`。
-9. **GPU 渲染表面失败不可清脏标记**：`redraw` 中 `gpu.render_scene_opt` 返回 `false` 时必须 `mark_ui_dirty()` 并重试 `request_redraw()`，防止刚关闭的弹窗或 Toast 成为鬼影帧。
-10. **自升级看门狗与下载超时绑定**：`update::ui::INSTALL_DEADLINE_SECS` 必须 `>= install::DOWNLOAD_TIMEOUT_SECS`（已有编译期断言保护），且任何升级下载必须校验 HTTPS、单段文件名与流式 SHA-256。
+7. **焦点切换清理与修饰键复位**：每次切标签（`tabs::activate_tab`）、切分屏（`panes::focus_pane_idx`）、内联输入框失焦（`clear_ime_if_target_lost`）或窗口失焦（`WindowEvent::Focused(false)`）都必须联动：发送 DECSET 1004 焦点报告（如适用）、清除选区、重置 `mouse_tracker` 与窗口 `modifiers`、取消所有拖拽、清空 `ime_preedit` 并同步 CWD/PID 到工具面板。
+8. **OSC 52 默认最严 + 软链安全 `fsync` 原子写盘与脱敏**：`OSC52_POLICY` 编译期初值固定为 `Deny(0)`；`config.toml` 与 `session.json` 写盘均经 `config::write_atomic_mode` 保留符号链接目标、强制 `0600` 权限与 `sync_all()`；`session.json` 的回滚行必须经 `secret_mask::redact`；切换 `[llm]` 端点时必须移除旧端点的磁盘 `api_key`。
+9. **GPU 表面状态区分与遮挡零空转**：`redraw` 中 `PresentOutcome::Reconfigured` 置 `mark_ui_dirty()` 并立即请求重绘；`PresentOutcome::Unavailable` 与 `WindowEvent::Occluded(true)` 必须退避/停帧，杜绝遮挡态 100% CPU 空转。
+10. **自升级看门狗、逐跳 HTTPS 与替换前自检**：`update::ui::INSTALL_DEADLINE_SECS` 必须 `>= install::DOWNLOAD_TIMEOUT_SECS`（有编译期断言保护），且任何升级下载必须逐跳校验 `https://`、单段文件名、流式 SHA-256、解压字节上限与替换前 `--version` 冒烟自检。
 
 ---
 

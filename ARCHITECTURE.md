@@ -1,6 +1,6 @@
 # Rift 核心架构
 
-> Rift 是一个用 Rust 编写的终端模拟器（单 crate，约 13 万行，v0.5.0），在经典
+> Rift 是一个用 Rust 编写的终端模拟器（单 crate，约 13.9 万行 / 234 个源文件，v0.5.0），在经典
 > “PTY → VT 解析 → 网格 → 渲染” 主干之上，叠加了 AI 助手、AI 编码代理监管
 > （Mission Control）、变更审查、工作流编排、内置 MCP 服务器、SSH、内嵌浏览器
 > 以及 30+ 开发者工具。本文以架构图为主，概述各子系统的职责与协作方式。
@@ -478,23 +478,24 @@ sequenceDiagram
 
 | 模块 | 行数 (约) | 职责 |
 |---|---:|---|
-| `tools/` | 23.0k | 30+ 内置工具：搜索、HUD、TimeWarp、Exec Preview、会话、Git/Docker 面板、教程播放器、录制等 |
-| `agents/` | 18.5k | Mission Control、状态推导、审批解析、Autopilot 策略 |
-| `ai/` | 13.2k | LLM 管理、聊天侧栏、Inline AI、本地模型路由、隐私账本 |
-| `app/` | 11.1k | `App` 与事件循环、窗口/标签/分屏操作、键鼠/IME、快捷键 |
-| `renderer/` | 10.4k | 字体、整形、图集、CPU 与 wgpu 渲染管线 |
-| `ui/` | 7.9k | 标签栏、菜单、偏好设置、确认弹窗、UI Kit |
-| `workflow/` | 7.5k | Best-of-N、写+审、修测试、任务队列 |
-| `terminal/` | 7.0k | VT 解析、Grid、回滚、重排、图片、语义标记 |
-| `window/` | 4.6k | WindowManager、Tab 分屏树、Pane、选区 |
-| `mcp/` | 3.7k | 内置 MCP 服务器与审批 |
-| `network/` | 3.5k | SSH (russh)、内嵌浏览器 / WebView |
-| `review/` | 3.2k | git 检查点与每轮变更审查 |
+| `tools/` | 25.3k | 30+ 内置工具：搜索、HUD、TimeWarp、Exec Preview、会话、Git/Docker 面板、教程播放器、录制等 |
+| `agents/` | 19.0k | Mission Control、状态推导、审批解析、Autopilot 策略 |
+| `ai/` | 14.6k | LLM 管理、聊天侧栏、Inline AI、本地模型路由、隐私账本 |
+| `app/` | 11.9k | `App` 与事件循环、窗口/标签/分屏操作、键鼠/IME、快捷键 |
+| `renderer/` | 10.9k | 字体、整形、图集、CPU 与 wgpu 渲染管线 |
+| `ui/` | 8.0k | 标签栏、菜单、偏好设置、确认弹窗、UI Kit |
+| `workflow/` | 7.7k | Best-of-N、写+审、修测试、任务队列 |
+| `terminal/` | 7.4k | VT 解析、Grid、回滚、重排、图片、语义标记 |
+| `config/` · `update/` | 5.5k | 保留注释与软链的原子 TOML 配置、SHA-256 校验自升级 |
+| `window/` | 5.1k | WindowManager、Tab 分屏树、Pane、选区 |
+| `network/` | 4.2k | SSH (russh + 内置 `known_hosts`)、内嵌浏览器 / WebView |
+| `mcp/` | 3.9k | 内置 MCP 服务器、双向 UID 校验桥接与审批 |
+| `review/` | 3.3k | git 检查点与每轮变更审查 |
 | `screenshot/` | 2.9k | 无头截图渲染 |
 | `audit/` | 2.8k | 仅测试：对抗性审查测试集 |
-| `config/` · `update/` | 4.7k | TOML 配置、自升级 |
-| `blocks_ui/` | 1.7k | Warp 风格命令块 UI |
-| `input.rs` · `pty.rs` | 2.4k | 键盘编码、本地 PTY |
+| `input.rs` · `pty.rs` | 2.6k | 键盘编码、本地 PTY 进程组与生命周期同步 |
+| `blocks_ui/` | 1.8k | Warp 风格命令块 UI |
+| `plugin/` · `effects/` | 1.1k | `wasmtime` 燃料沙盒插件宿主、6 种屏幕着色器特效 |
 
 ---
 
@@ -520,10 +521,10 @@ flowchart LR
 
 ## 12. 跨子系统关键不变量与设计取舍
 
-1. **UI 线程永不阻塞**：任何可能阻塞的 I/O（PTY 读写、SSH、HTTP/LLM、git 子进程、MCP socket、系统面板采集）均在独立后台线程运行，通过有界或限流 channel 回传并调用 `wake::wake()` 唤醒主循环；空闲时主线程处于 `ControlFlow::Wait`，零 CPU 轮询。
-2. **有界内存与自然背压**：输出侧 `64 × 64 KiB`（约 4 MiB/Pane）有界通道配合缓冲池回收，让内核反压节流刷屏子进程；输入侧 `pty-writer` 设 4 MiB 高水位防 OOM；`TimeWarp` 设 16 MiB 增量预算；Kitty 图像缓存设 256 MiB LRU。
+1. **UI 线程永不阻塞（含遮挡退避）**：任何可能阻塞的 I/O（PTY 读写、SSH、HTTP/LLM、git 子进程、MCP socket、系统面板采集）均在独立后台线程运行，通过有界或限流 channel 回传并调用 `wake::wake()` 唤醒主循环；窗口遮挡（`Occluded`）或交换链暂不可用时自动切入 250 ms 退避，空闲时主线程处于 `ControlFlow::Wait`，零 CPU 空转。
+2. **有界内存与自然背压**：输出侧 `64 × 64 KiB`（约 4 MiB/Pane）有界通道配合缓冲池回收，让内核反压节流刷屏子进程；输入侧 `pty-writer` 设 4 MiB 高水位防 OOM；AI 流式通道采用 `sync_channel(256)` 有界队列与增量上限；`TimeWarp` 设 16 MiB 增量预算；Kitty 图像缓存设 256 MiB LRU。
 3. **解析与渲染解耦**：`WindowManager` 轮询解析受 8 ms 总预算 / 6 ms 单 Pane 预算约束，未解析字节暂存 `carry` 并标记 `backlog`；画面重绘独立受 `PTY_FRAME_INTERVAL = 8 ms` 节流，确保洪水输出下键鼠交互仍毫秒级响应。
 4. **纯函数状态机 + 薄胶水层**：`agents::state`、`agents::control`、`agents::autopilot`、`workflow::{bestof,review_loop,fixtests,queue}`、`mcp::{protocol,approval}`、`ai::inline::{context,fix,nl,json}` 等核心状态机全部脱离窗口与系统时钟（显式传入 `Instant`），可直接用合成时间线确定性测试。
-5. **纵深安全边界**：出站 AI/MCP 内容统一过 `secret_mask::redact` 与尺寸截断；云端 LLM 需显式 `Consent` 且经隐私账本记账；危险 shell 命令在回车前经 `exec_preview` 拦截；MCP socket 以 `0600` + 同 UID 校验 + 令牌桶限流 + 单赢家 `ApprovalCell` 防竞态；Autopilot 以安全引擎 `Severity::Critical` 为不可逾越硬下限、支持 1500 ms 可取消倒计时并发送前复验屏幕；Review 检查点通过临时 `GIT_INDEX_FILE` 写入悬空 tree 对象，回滚限定在仓库根内且强制先拍 `"Before revert"` 快照。
-6. **克制外部依赖**：全仓无 `serde` / `clap`，TOML、JSON、SHA-256、PNG 解码与 Thompson NFA 正则均针对自身需求轻量手写，保持单 crate 编译可控与极小的攻击面。
+5. **纵深安全边界**：出站 AI/MCP 内容统一过 `secret_mask::redact` 与尺寸截断，LLM HTTP 客户端强制 `.max_redirects(0)` 与严格主机匹配防凭证重定向外泄；云端 LLM 需显式 `Consent` 且经隐私账本记账，本地画像/知识库/配置/会话统一以 `0700`/`0600` + `fsync` + 保留软链原子替换落盘；危险 shell 命令在回车及 AI `Run` 前经递归展开子命令的 `exec_preview` 拦截；MCP 与 `agent-event` Unix socket 以 `0600` + 双向同 UID 对端校验（`peer_is_us`）+ 令牌桶限流 + 单赢家 `ApprovalCell` 防竞态与伪造；SSH 采用内置 OpenSSH `known_hosts` 状态机（不可读故障关闭、`@revoked` 吊销、密码 volatile 清零），WebView 导航严格白名单限制 `http`/`https`/`about:blank`；Autopilot 以安全引擎 `Severity::Critical` 为不可逾越硬下限（非 Git 目录故障关闭）、支持 1500 ms 可取消倒计时并发送前复验屏幕；Review 检查点通过临时 `GIT_INDEX_FILE` 写入悬空 tree 对象，回滚限定在仓库根内（含 `.git` 软链穿越防御）且强制先拍 `"Before revert"` 快照。
+6. **克制外部依赖**：全仓无 `serde` / `clap`，TOML、JSON、OpenSSH `known_hosts`、SHA-256、PNG 解码与 Thompson NFA 正则均针对自身需求轻量手写，保持单 crate 编译可控与极小的攻击面。
 

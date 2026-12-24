@@ -640,7 +640,7 @@ flowchart TD
 
     LoopCmd --> RuleRes{"单条命令判决"}
     RuleRes -- "命中 Deny" --> RetDeny["立即返回 Deny"]
-    RuleRes -- "命中 Approve" --> Harden["harden(c) 硬校验:<br/>禁 sudo/env/xargs<br/>仅允许 14 个 SAFE_ASSIGNS<br/>绝对路径仅限 SYSTEM_BIN<br/>重定向 writes_ok (仅/dev/null或仓库内非保护文件)<br/>args_in_paths (含 --k=v / -fv / git HEAD:.env)"]
+    RuleRes -- "命中 Approve" --> Harden["harden(c) 硬校验:<br/>禁 sudo/env/xargs/shell -c<br/>仅允许 14 个 SAFE_ASSIGNS<br/>绝对路径仅限 SYSTEM_BIN<br/>读写重定向 writes_ok & reads_ok<br/>args_in_paths (含 --k=v / -fv / git HEAD:.env / go -test.*)"]
     Harden -- "失败" --> AskH["降级为 Ask"]
     Harden -- "通过" --> RecordAp["记录 rule id 与是否显式命名程序"]
     RuleRes -- "未命中或命中 Ask/invalid" --> RecAsk["记录首个 Ask"]
@@ -651,22 +651,23 @@ flowchart TD
     WarnFloor -- "是" --> AskWarn["降级为 Ask<br/>Warning 必须显式命名程序"]
     WarnFloor -- "否" --> RetAp["返回 Approve (合并 rule ids)"]
 
-    Tool -- "Edit/Write/Read" --> FileEval["resolve_path 符号链接规范化<br/>匹配规则后对 Approve 强制校验:<br/>必须 res.inside() 且 !is_protected(大小写不敏感49条)"]
+    Tool -- "Edit/Write/Read" --> FileEval["resolve_path 符号链接规范化<br/>匹配规则后对 Approve 强制校验:<br/>必须 git_root 存在且 res.inside() 且 !is_protected(大小写不敏感49条)"]
     Tool -- "WebFetch/Mcp" --> OtherEval["必须规则显式命名 tool 且无截断"]
 
     RetDeny & RetAsk & RetAp & FileEval & OtherEval --> Comb["combine(decisions):<br/>Deny 优先 > Ask > 全部 Approve"]
     Comb --> PickOpt["选按钮: Approve->Role::Approve / Deny->Role::Deny<br/>绝不选 Role::Always!<br/>且必须 plan_answer 有效，否则降级 Ask"]
 ```
 
-**为何 `policy.rs` 有 3,299 行？它挡住了哪些真实攻击面？**
-1. **解析失败即 Fail-Closed**：[policy.rs](../../src/agents/policy.rs#L528) 中，只要一条 `[[rule]]` 出现拼写错误（如 `actoin = "deny"`）、未知工具、非法正则或缺少 `action`，它不会被悄悄丢弃（否则后面的 `approve` 规则或默认规则可能放行本想拦截的命令），而是被清空所有过滤条件并改写为 **`action = Action::Ask`（匹配一切并强制人工确认）**；文件超过 `MAX_POLICY_BYTES = 256 KiB` 同样变成全局 `ask_all`。
-2. **对抗标志与子命令绕过**：
-   - `Action::Approve` 规则提取子命令时（[`subcommand_words`](../../src/agents/policy.rs#L1249)）遇到任何前缀 flag 即停止，因此 `git -c core.pager=sh log` 永远无法命中 `git log` 白名单；
-   - 反之，`Action::Deny` / `Action::Ask` 限制规则使用 [`subcommand_matches_restriction`](../../src/agents/policy.rs#L1310)，主动跳过 `LEADING_VALUE_FLAGS`（如 `-C .`）和 `LEADING_BOOL_FLAGS`（如 `--no-pager`、`--silent`），因此 `git --no-pager push` 或 `npm --silent publish` 绝不能绕过拦截规则！
-   - `without_flags`（[`matches_without_flag`](../../src/agents/policy.rs#L1224)）既拆解 POSIX 打包短选项（如 `sort -1o` 拆出 `-o`，同时在 `/ . ~` 处止步防止漏检 `-f/etc/passwd`），又识别 GNU 长选项前缀缩写（如 `--out` 命中 `--output`），还对 `go`/`find` 单横线长参数（`-exec`）特殊处理。
+**为何 `policy.rs` 有 3,300+ 行？它挡住了哪些真实攻击面？**
+1. **解析失败即 Fail-Closed & 非 Git 目录绝不回退**：[policy.rs](../../src/agents/policy.rs) 中，只要一条 `[[rule]]` 出现拼写错误（如 `actoin = "deny"`）、未知工具、非法正则或缺少 `action`，它不会被悄悄丢弃，而是被清空所有过滤条件并改写为 **`action = Action::Ask`（匹配一切并强制人工确认）**；文件超过 `MAX_POLICY_BYTES = 256 KiB` 同样变成全局 `ask_all`。同时，若代理运行在非 git 仓库目录（例如 `~` 或 `/tmp`），`git_root` 保持为 `None`（绝不将裸 `cwd` 伪装成 `{repo}` 根），使所有 `{repo}/**` 路径放行规则自动失效关闭。
+2. **对抗标志、包装器与重定向绕过**：
+   - `Action::Approve` 规则提取子命令时（`subcommand_words`）遇到任何前缀 flag 即停止，因此 `git -c core.pager=sh log` 永远无法命中 `git log` 白名单；
+   - 反之，`Action::Deny` / `Action::Ask` 限制规则使用 `subcommand_matches_restriction`，主动跳过 `LEADING_VALUE_FLAGS`（如 `-C .`）和 `LEADING_BOOL_FLAGS`（如 `--no-pager`、`--silent`），因此 `git --no-pager push` 或 `npm --silent publish` 绝不能绕过拦截规则！
+   - `without_flags`（`matches_without_flag`）既拆解 POSIX 打包短选项（如 `sort -1o` 拆出 `-o`，在 `/ . ~` 处止步防止漏检 `-f/etc/passwd`），又识别 GNU 长选项前缀缩写（如 `--out` 命中 `--output`），并对 Go 工具链规范化双横线 `--race` / `--o=...` 与编译后二进制 `-test.*` 标志。
+   - 重定向同时追踪 `FlatCmd.writes`（`>`/`>>`）与 `FlatCmd.reads`（`<`/`<>`），规则的 `paths = [...]` 同时约束命令位置参数、输出重定向与输入重定向，堵死 `cat < ~/.ssh/id_rsa` 绕过参数检查的通道。
 3. **49 条大小写不敏感保护路径（`PROTECTED`）**：覆盖 `.git`、`.env*`、密钥/证书（`*.pem`/`*.key`/`*.p12`/`id_rsa*`）、凭证文件（`.npmrc`/`.pypirc`/`.netrc`/`.aws`/`.ssh`/`credentials.json`）、全套 CI 配置（`.github/workflows/**`、`Jenkinsfile` 等）、代理与 IDE 配置（`.rift/**`、`.claude/**`、`.codex/**`、`.cursor/**`、`.gemini/**`、`.mcp.json`、`.husky/**`、`.vscode/tasks.json`）以及用户主目录关键文件（`~/.ssh/**`、`~/.config/rift/**`、`~/.zshrc`、`~/.gitconfig` 等）。所有路径在匹配前都经 `resolve_path` 做符号链接展开（即使文件尚不存在也逐级向上 `canonicalize` 已存在的父目录），**且 `is_protected` 始终忽略大小写**（防止 macOS APFS 上用 `.ENV` 或 `.RIFT/policy.toml` 绕过）。对于 `git`，甚至连 `HEAD:.env` 和 `:0:.env` 这类 revspec 冒号尾部路径也会拆出来逐一校验！
-4. **O(|pat| × |path|) 无回溯路径匹配**：[`match_segments_inner`](../../src/agents/policy.rs#L848) 用迭代动态规划替代递归 glob，并预先合并连续 `**`，免疫 ReDoS / 指数级回溯攻击。
-5. **永不替用户点击 `Always`**：[`decide`](../../src/agents/policy.rs#L1792) 仅将 `Verdict::Approve` 映射到 `Role::Approve`（单次允许），绝不帮用户在代理内部点“永久允许”，确保权限收口始终由 Rift 的策略文件掌控。
+4. **O(|pat| × |path|) 无回溯路径匹配**：`match_segments_inner` 用迭代动态规划替代递归 glob，并预先合并连续 `**`，免疫 ReDoS / 指数级回溯攻击。
+5. **永不替用户点击 `Always`**：`decide` 仅将 `Verdict::Approve` 映射到 `Role::Approve`（单次允许），绝不帮用户在代理内部点“永久允许”，确保权限收口始终由 Rift 的策略文件掌控。
 
 ### 9.2 Autopilot 倒计时状态机与 MCP 桥接（`autopilot.rs`）
 
@@ -693,21 +694,21 @@ stateDiagram-v2
     CountingDown --> Firing : tick() 检测到 deadline <= now
     Firing --> Dismissed : fire_check 返回 Dismiss (倒计时期间用户在Pane打字)
     Firing --> Armed : fire_check 返回 Drop (已关闭/不再等待/现场重扫sig变了/策略改主意)
-    Firing --> Armed : fire_check 返回 Send(option) -> send_verified(bottom_only=true) 写 policy.log 与计数 (Deny 额外弹通知)
+    Firing --> Armed : fire_check 返回 Send(option) -> send_verified(bottom_only=true) 写脱敏 policy.log 与计数
 ```
 
-**到期瞬间的五重复验（[`fire`](../../src/agents/autopilot.rs#L915) + [`fire_check`](../../src/agents/autopilot.rs#L369)）**：
+**到期瞬间的五重复验（`fire` + `fire_check`）**：
 倒计时归零时，Autopilot **不相信**最高可能过期 250 ms 的缓存 `info.prompt`：它会立刻重读终端屏幕、重新 `prompt::parse` + `at_bottom`、校验 `info.risk` 对应的确是当前同一条命令、重新调用 `policy::decide`，最后再经 `send_verified(..., bottom_only = true)` 确认一次才写出字节。
 
-**MCP `run_command` 桥接（[`autopilot::mcp_decision`](../../src/agents/autopilot.rs#L1111)）**：
+**MCP `run_command` 桥接与私密脱敏日志（`autopilot::mcp_decision`）**：
 - 外部代理通过内置 MCP 服务器调用 `run_command` 时，`mcp::host` 会询问 `autopilot::mcp_decision`：
   - 若目标 Pane 属于某活跃代理会话，采用该代理的 Autopilot 开关；否则采用全局开关。
-  - 若安全引擎判为 `Severity::Critical`，`policy::evaluate` 返回 `Deny("builtin:critical")`，但 [`mcp_verdict`](../../src/agents/autopilot.rs#L602) 特意将其转为 `McpAuto::Ask`——让用户看见带红色警告的审批弹窗（默认选中拒绝），而不是静默吞掉；只有用户/仓库显式编写的 `deny` 规则才自动拒绝。
-  - 每次 MCP 自动决策都会通过 `mcp_record` 记入同一份 `policy.log`（TSV 格式，超过 `MAX_LOG_BYTES = 2 MiB` 时自动保留最近 2000 条并原子重命名轮转；打开 `PolicyLog` 覆盖层时仅 tail 读取最后 `LOG_TAIL_BYTES = 256 KiB` 防止大日志卡顿 UI 线程）。
+  - 若安全引擎判为 `Severity::Critical`，`policy::evaluate` 返回 `Deny("builtin:critical")`，但 `mcp_verdict` 特意将其转为 `McpAuto::Ask`——让用户看见带红色警告的审批弹窗（默认选中拒绝），而不是静默吞掉；只有用户/仓库显式编写的 `deny` 规则才自动拒绝。
+  - `policy.log`、`policy-trust` 与默认生成的 `policy.toml` 全部在 `0700` 目录内以 **`0600` 原子替换**写入，且写入 `policy.log` 的所有命令/摘要字段均先经过 `secret_mask::redact` 脱敏（超过 `MAX_LOG_BYTES = 2 MiB` 时自动保留最近 2000 条轮转；打开 `PolicyLog` 覆盖层时仅 tail 读取最后 `LOG_TAIL_BYTES = 256 KiB` 防止卡顿 UI 线程）。
 
 ### 9.3 仓库策略 `.rift/policy.toml` 的 SHA-256 信任链
 
-任意 git 仓库都可以自带 `.rift/policy.toml`，但它属于不可信外部输入。[`autopilot::Host`](../../src/agents/autopilot.rs#L459) 用手写 SHA-256（[`policy::sha256_hex`](../../src/agents/policy.rs#L1973)）与 `~/.config/rift/policy-trust` 建立“路径 + 内容哈希”绑定的信任机制：
+任意 git 仓库都可以自带 `.rift/policy.toml`，但它属于不可信外部输入。`autopilot::Host` 用手写 SHA-256（`policy::sha256_hex`）与 `~/.config/rift/policy-trust` 建立“路径 + 内容哈希”绑定的信任机制：
 
 ```mermaid
 flowchart TD
@@ -723,12 +724,12 @@ flowchart TD
     Changed --> Sum["summarize(text)<br/>列出前 6 条规则 + 告警过宽 is_broad() 规则"]
     Sum --> Modal["弹出 ConfirmRequest (SECURITY)<br/>default_sel = 1 (默认 Not now)<br/>esc_choice = Some(1)<br/>在用户点击前彻底忽略仓库策略"]
     Modal --> UserChoice{"用户选择"}
-    UserChoice -- "Trust policy (choice=0)" --> Save["TrustStore::trust + 原子写入 policy-trust<br/>清空 merged 缓存，下次立即生效"]
+    UserChoice -- "Trust policy (choice=0)" --> Save["TrustStore::trust + 0600 原子写入 policy-trust<br/>清空 merged 缓存，下次立即生效"]
     UserChoice -- "Not now / Esc" --> Ignore["继续仅用 User + Default"]
 ```
 
 **为什么要对 `.rift/policy.toml` 做 FIFO 防护与双 `is_file()` 检查？**
-如果恶意仓库提交了一个命名管道（FIFO）伪装成 `.rift/policy.toml`，普通的 `std::fs::read_to_string` 会在 UI 主线程上永久阻塞 `open(2)`！[`read_limited`](../../src/agents/autopilot.rs#L413) 先检查 `metadata().is_file()`，再用 `O_NONBLOCK` 打开后对打开的 fd 再次验证 `f.metadata()?.is_file()`（消除路径到打开之间的 TOCTOU），彻底堵死该 DoS 向量。
+如果恶意仓库提交了一个命名管道（FIFO）伪装成 `.rift/policy.toml`，普通的 `std::fs::read_to_string` 会在 UI 主线程上永久阻塞 `open(2)`！`read_limited` 先检查 `metadata().is_file()`，再用 `O_NONBLOCK` 打开后对打开的 fd 再次验证 `f.metadata()?.is_file()`（消除路径到打开之间的 TOCTOU），彻底堵死该 DoS 向量。
 
 ---
 
@@ -774,9 +775,9 @@ sequenceDiagram
 ```
 
 **工程细节亮点**：
-1. **GUI 进程找不到 CLI 的常见痛点解决**：macOS / Linux 桌面图标启动的 GUI 进程通常只有极简 `PATH`。[`launch::extra_dirs`](../../src/agents/launch.rs#L42) 自动补全 `/opt/homebrew/bin`、`.local/bin`、`.bun/bin`、`.npm-global/bin`、`.cargo/bin`、`.volta/bin`、`.fnm`、`.mise/shims`、`.asdf/shims`、`go/bin`、最新语义化版本的 `~/.nvm/versions/node/*/bin`（[`newest_nvm_bin`](../../src/agents/launch.rs#L20)），以及所有 `BUILTINS` 声明的 `extra_bin_dirs`。扫描在 `rift-agent-scan` 后台线程异步进行，[`runtime::installed`](../../src/agents/runtime.rs#L586) 带 `INSTALLED_TTL = 30s` 和 `custom::generation()` 双重失效校验，冷缓存时最多同步等待 50 ms，绝不因慢速网络挂载卡死界面。
-2. **网格切分顺序为何必须“先列后行”**（[`launch::grid_steps`](../../src/agents/launch.rs#L437)）：如果先切行再切列，最后一行会横贯整个窗口底部而不是规整的 `cols × rows` 矩阵；先 `cols - 1` 次 `NewColumn` 切出等高满列，再对每列做 `rows - 1` 次 `NewRow`，在二叉 `PaneTree` 上就能得到对称网格。
-3. **自适应轮询退避与精确重绘节流**（[runtime.rs](../../src/agents/runtime.rs#L88)）：无活跃代理、无待处理任务且所有 Pane 字节数未变时，`poll_interval` 从 `POLL_INTERVAL = 100 ms` 自动退避到 `IDLE_POLL_INTERVAL = 1000 ms`；且 [`poll_needs_redraw`](../../src/agents/runtime.rs#L102) 仅在真正有事件、Hook、会话增减或动画状态切换时才请求立即重绘，稳态脉冲动画统一由主循环 `window_tick` 按帧率节流，避免 PTY 突发输出绕过帧合并。
+1. **GUI 进程找不到 CLI 的常见痛点解决**：macOS / Linux 桌面图标启动的 GUI 进程通常只有极简 `PATH`。`launch::extra_dirs` 自动补全 `/opt/homebrew/bin`、`.local/bin`、`.bun/bin`、`.npm-global/bin`、`.cargo/bin`、`.volta/bin`、`.fnm`、`.mise/shims`、`.asdf/shims`、`go/bin`、最新语义化版本的 `~/.nvm/versions/node/*/bin`（`newest_nvm_bin`），以及所有 `BUILTINS` 声明的 `extra_bin_dirs`。扫描在 `rift-agent-scan` 后台线程异步进行，`runtime::installed` 带 `INSTALLED_TTL = 30s` 和 `custom::generation()` 双重失效校验，冷缓存时最多同步等待 50 ms，绝不因慢速网络挂载卡死界面。
+2. **网格切分顺序为何必须“先列后行”**（`launch::grid_steps`）：如果先切行再切列，最后一行会横贯整个窗口底部而不是规整的 `cols × rows` 矩阵；先 `cols - 1` 次 `NewColumn` 切出等高满列，再对每列做 `rows - 1` 次 `NewRow`，在二叉 `PaneTree` 上就能得到对称网格。
+3. **自适应轮询退避与多窗口重绘同步**（[runtime.rs](../../src/agents/runtime.rs)）：无活跃代理、无待处理任务且所有 Pane 输出未变时，`poll_interval` 从 `POLL_INTERVAL = 100 ms` 自动退避到 `IDLE_POLL_INTERVAL = 1000 ms`；当代理状态跨窗口变化时通过 `app.request_redraw_all()` 同步刷新所有窗口的停靠栏与标签页徽章。
 
 ---
 
@@ -784,7 +785,7 @@ sequenceDiagram
 
 Mission Control 停靠在窗口左侧，默认宽 `DEFAULT_COLS = 34` 字符列（允许鼠标拖拽右边缘 `GRAB = 4 px` 在 `MIN_COLS = 28` 到 `MAX_COLS = 80` 间缩放并持久化到 `[agents] dock_cols`），但**强制为终端区保留至少 `TERMINAL_COLS = 56` 列**（窗口过窄低于 24 列空间时自动隐去停靠栏）。
 
-**三级渐进降级排版（[`ui::fit_cards`](../../src/agents/ui.rs#L490)）**：
+**三级渐进降级排版（`ui::fit_cards`）**：
 为了让所有活跃代理尽量在一屏内同屏可见而无需滚动，每帧绘制前都会按 4 档策略尝试把全部卡片塞进列表高度 `list_h`：
 1. `(want, want, timeline = true)`：所有卡片按用户选定密度（`Full` / `Compact`）+ 选中卡显示最近 `MAX_TURNS_SHOWN = 4` 条轮次时间线；
 2. `(want, want, timeline = false)`：先收起轮次时间线；
@@ -792,22 +793,22 @@ Mission Control 停靠在窗口左侧，默认宽 `DEFAULT_COLS = 34` 字符列�
 4. `(Compact, Compact, timeline = false)`：全部降级为 `Compact`；
 5. 若仍放不下，则进入滚动模式，恢复 `want` 密度，仅对单张超过 `list_h` 的超大卡调用 `fit_detail` 逐级降为 `Compact` → `Min`。
 
-绘制阶段（[dock.rs](../../src/agents/dock.rs)）采用“**边绘制边收集命中区**”模式（`Frame::hits`），鼠标悬停与点击直接逆序查上一帧的 `hits`，保证布局只算一次、永不出现绘制坐标与点击坐标漂移；同时 `ui.rs` 在标签栏左侧绘制脉冲点+计数（`TabBadge` 按 `pane_window(uid)` 隔离多窗口）并在待审批 Pane 四周绘制呼吸琥珀边框（`draw_attention_borders`）。
+绘制阶段（[dock.rs](../../src/agents/dock.rs)）采用“**边绘制边收集命中区**”模式（`Frame::hits`），鼠标悬停与点击直接逆序查上一帧的 `hits`，保证布局只算一次、永不出现绘制坐标与点击坐标漂移；同时 `ui.rs` 的 `draw_tab_badges` 复用 `tabbar::layout_scrolled_with_reserve`（传入真实 `tab_scroll` 与 `mcp_reserve_px`）在标签页上绘制脉冲点+计数（`TabBadge` 按 `pane_window(uid)` 隔离多窗口），并在待审批 Pane 四周绘制呼吸琥珀边框（`draw_attention_borders`）。
 
 ---
 
 ## 12. 关键不变量与易错点
 
 1. **所有时间依赖逻辑必须显式接收 `Instant`**：`Machine`、`AgentRegistry`、`Autopilot`、`NotifyPolicy` 内部均不调用 `Instant::now()`，确保合成时间线单测 100% 确定性；修改状态机时切勿在纯模块中偷调系统时钟。
-2. **`pane_uid` 是跨窗口唯一键，`tab_index` 只是易变投影**：`tab_badges_in` 必须按 `pane_window(s.pane_uid) == win` 过滤，否则窗口 B 的标签 0 会错误点亮窗口 A 的标签 0 徽章。
+2. **`pane_uid` 是跨窗口唯一键，且屏幕重扫使用 `act.render_gen`**：`tab_badges_in` 必须按 `pane_window(s.pane_uid) == win` 过滤；`AgentRegistry` 与 `Console` 依据无回显过滤的 `act.render_gen` 驱动屏幕重扫，且即使是由 Hook/OSC 9 进入的 `WaitingForUser` 在用户按键 + 审批框从屏幕消失后也能及时解除等待态。
 3. **TOCTOU 铁律：任何自动或半自动按键都必须过 `console::send_verified`**：不要在别处绕过它直接对 Pane `write` 审批按键；Autopilot 到期必须传 `bottom_only = true` 并现场重扫屏幕，防止把代理打印在日志里的假提示当真审批框。
 4. **策略引擎的 Fail-Closed 语义不可破坏**：
-   - 坏规则永远变成 `Action::Ask` 匹配一切，绝不能 `continue` 跳过；
+   - 坏规则永远变成 `Action::Ask` 匹配一切，绝不能 `continue` 跳过；非 git 目录 `git_root` 必须为 `None`，禁止回退到裸 `cwd`；
    - `Severity::Critical` 永远是硬下限，任何 repo/user 规则都不得放行；
    - `Severity::Warning` 只能被**非 `Source::Default` 且显式 `program = [...]`** 的规则放行；
-   - `PROTECTED` 路径匹配必须保持 `ignore_case = true`，且所有参数/重定向/编辑路径都必须先 `resolve_path` 展开符号链接。
+   - `PROTECTED` 路径匹配必须保持 `ignore_case = true`，且所有参数、输入/输出重定向（`reads` + `writes`）与编辑路径都必须先 `resolve_path` 展开符号链接。
 5. **UTF-8 大小写折叠的字节偏移陷阱**：永远不要用 `s.to_lowercase().find(...)` 返回的字节索引去切原始字符串 `s`（`İ` 等字符会改变字节长度导致 panic），涉及原串切片必须用 `to_ascii_lowercase()`。
-6. **UI 线程零阻塞纪律**：磁盘读仓库策略必须走 `read_limited`（拒 FIFO + `O_NONBLOCK` + 256 KiB 上限）；打开 `policy.log` 必须用 `tail_entries_file`（只读尾 256 KiB）；命令风险检查、CLI PATH 扫描、git worktree 创建全部在后台线程完成并经 `wake::wake()` 通知主循环。
+6. **UI 线程零阻塞与策略文件 `0600` 脱敏纪律**：磁盘读仓库策略必须走 `read_limited`（拒 FIFO + `O_NONBLOCK` + 256 KiB 上限）；打开 `policy.log` 必须用 `tail_entries_file`（只读尾 256 KiB）；`policy.log`、`policy-trust`、`policy.toml` 写盘全部 `0700`/`0600` 原子替换并经 `secret_mask::redact` 脱敏。
 7. **重启时的双退出键防误杀 Shell**：`DoubleCtrlC` / `DoubleCtrlD` 的第二次按键延迟 `150 ms` 投递前必须重查 `session.state.is_live()`；`PendingCmd { strict: true }` 必须等到 `at_prompt && age >= 300ms` 才注入重启命令，防止把启动命令打进尚未退出的代理输入框里。
 8. **广播绝对不能打进审批菜单**：任何群发文本路径都必须经过 `broadcast_targets`，并在确认弹窗敲回车瞬间再过滤一遍。
 

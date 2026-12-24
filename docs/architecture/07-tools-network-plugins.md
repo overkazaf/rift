@@ -1,6 +1,6 @@
 # 工具生态、网络/SSH/浏览器、WASM 插件与对抗性测试
 
-> 本文深入剖析 Rift 的四大外围与保障子系统：**开发者工具生态**（`src/tools/`，40 个子模块、约 23.1k 行）、**网络与内嵌视图**（`src/network/`，SSH 与 WebView 浏览器，约 2.6k 行）、**WASM 插件沙盒**（`src/plugin/` 与 `examples/hello_plugin/`，约 0.6k 行），以及**仅测试对抗性审查框架**（`src/audit/`，11 个审查模块、约 2.8k 行）。这四部分共享同一套核心工程哲学：**UI 主线程绝不阻塞**（通过 `BgTask`、`SshPty` 后台 Tokio、预算化工作线程与 `wake()` 协同）、**安全边界默认失败关闭**（`exec_preview` 截断即告警、`known_hosts` 拒绝 MITM 与默认取消、WASM 燃料+内存双重限额、外发与审计强制脱敏），以及**核心逻辑纯函数化以便无窗口确定性验证**。
+> 本文深入剖析 Rift 的四大外围与保障子系统：**开发者工具生态**（`src/tools/`，40 个子模块、约 25.3k 行）、**网络与内嵌视图**（`src/network/`，SSH 与 WebView 浏览器，约 4.2k 行）、**WASM 插件沙盒**（`src/plugin/` 与 `examples/hello_plugin/`，约 0.8k 行），以及**仅测试对抗性审查框架**（`src/audit/`，11 个审查模块、约 2.8k 行）。这四部分共享同一套核心工程哲学：**UI 主线程绝不阻塞**（通过 `BgTask`、`SshPty` 后台 Tokio、预算化工作线程与 `wake()` 协同）、**安全边界默认失败关闭**（`exec_preview` 截断即告警、`known_hosts` 拒绝 MITM 与 I/O 错误失败关闭、WebView 导航协议白名单、WASM 燃料+内存双重限额、外发与审计强制脱敏），以及**核心逻辑纯函数化以便无窗口确定性验证**。
 
 ---
 
@@ -9,25 +9,25 @@
 | 路径 | 职责 | 行数 (约) |
 |---|---|---:|
 | [src/tools/mod.rs](../../src/tools/mod.rs) | 导出全部 40 个内置开发者工具模块 | 40 |
-| [src/tools/exec_preview.rs](../../src/tools/exec_preview.rs) + [exec_preview/](../../src/tools/exec_preview/) | Preview-Then-Accept 危险命令拦截、`shell_parse` 词法语法解析、`rules` 安全规则、`analysis` 预算化探测 | 3,256 |
+| [src/tools/exec_preview.rs](../../src/tools/exec_preview.rs) + [exec_preview/](../../src/tools/exec_preview/) | Preview-Then-Accept 危险命令拦截、`shell_parse` 词法语法解析、`rules` 安全规则、`analysis` 预算化探测 | 3,900 |
 | [src/tools/command_palette.rs](../../src/tools/command_palette.rs) + [fuzzy.rs](../../src/tools/fuzzy.rs) | Cmd+P 命令面板（DP 模糊匹配、Frecency 衰减、9 种参数化前缀）与轻量贪心模糊匹配器 | 2,550 |
-| [src/tools/tutorial/](../../src/tools/tutorial/mod.rs) | 交互式教程与 `.cast` 播放器（6 文件：格式、生成器、键位解析、状态机、UI、单测） | 3,218 |
-| [src/tools/session.rs](../../src/tools/session.rs) | 多窗口/标签/分屏与工作流队列的手写 JSON 持久化与原子落盘 | 1,330 |
-| [src/tools/regex_playground.rs](../../src/tools/regex_playground.rs) | 实时正则实验面板与自研受限正则引擎 | 1,322 |
+| [src/tools/tutorial/](../../src/tools/tutorial/mod.rs) | 交互式教程与 `.cast` 播放器（6 文件：格式、生成器、键位解析、状态机、UI、100MiB/500k 事件防护） | 3,260 |
+| [src/tools/session.rs](../../src/tools/session.rs) | 多窗口/标签/分屏与工作流队列的手写 JSON 持久化（CJK 双宽保真 + 软链安全 `fsync` 原子落盘） | 1,410 |
+| [src/tools/regex_playground.rs](../../src/tools/regex_playground.rs) | 实时正则实验面板（CJK 单元格宽度对齐）与自研受限正则引擎 | 1,350 |
 | [src/tools/search.rs](../../src/tools/search.rs) | 回滚区搜索浮层（单元格级软换行拼接、有界 Thompson NFA 正则 VM） | 1,080 |
-| [src/tools/hud.rs](../../src/tools/hud.rs) | 实时系统状态 HUD（CPU/内存/磁盘/Git 异步采样与火花线） | 801 |
+| [src/tools/hud.rs](../../src/tools/hud.rs) | 实时系统状态 HUD（CPU/内存/磁盘/Git 异步采样与火花线） | 800 |
 | [src/tools/history.rs](../../src/tools/history.rs) | 跨 Shell（zsh/bash/fish）命令历史异步加载与搜索面板 | 788 |
-| [src/tools/secret_mask.rs](../../src/tools/secret_mask.rs) | 7 阶段线性时间敏感信息脱敏（AI/MCP/审计/屏幕共用） | 650 |
-| [src/tools/blocks.rs](../../src/tools/blocks.rs) + [error_detect.rs](../../src/tools/error_detect.rs) | OSC 133/633 精确命令块状态机（含启发式回退）与 10 类错误模式检测 | 946 |
+| [src/tools/secret_mask.rs](../../src/tools/secret_mask.rs) | 7 阶段线性时间敏感信息脱敏（AI/MCP/审计/屏幕共用，覆盖内嵌引号 Cookie/Digest、短 JSON 密钥与 PEM 尾） | 875 |
+| [src/tools/blocks.rs](../../src/tools/blocks.rs) + [error_detect.rs](../../src/tools/error_detect.rs) | OSC 133/633 精确命令块状态机（含启发式回退）与 10 类错误模式检测 | 955 |
 | [src/tools/bg_cmd.rs](../../src/tools/bg_cmd.rs) | 通用后台子进程与单飞异步任务框架（`CmdSpec`、`BgTask<T>`、`BgCmdRunner`） | 557 |
-| [src/tools/port_dashboard.rs](../../src/tools/port_dashboard.rs) · [cicd.rs](../../src/tools/cicd.rs) · [git_panel.rs](../../src/tools/git_panel.rs) · [docker_panel.rs](../../src/tools/docker_panel.rs) · [file_manager.rs](../../src/tools/file_manager.rs) · [process_tree.rs](../../src/tools/process_tree.rs) · [network_monitor.rs](../../src/tools/network_monitor.rs) · [heatmap.rs](../../src/tools/heatmap.rs) · [system_info.rs](../../src/tools/system_info.rs) · [ssh_tunnel.rs](../../src/tools/ssh_tunnel.rs) | 10 个基于 `BgTask` 的异步轮询开发者面板（端口、CI/CD、Git、Docker、文件、进程树、网络、热力图、系统信息、SSH 隧道） | 3,790 |
-| [src/tools/timewarp.rs](../../src/tools/timewarp.rs) + [recording.rs](../../src/tools/recording.rs) | 行级结构共享终端时间回溯快照与 Asciinema v2 会话录制/回放 | 888 |
+| [src/tools/port_dashboard.rs](../../src/tools/port_dashboard.rs) · [cicd.rs](../../src/tools/cicd.rs) · [git_panel.rs](../../src/tools/git_panel.rs) · [docker_panel.rs](../../src/tools/docker_panel.rs) · [file_manager.rs](../../src/tools/file_manager.rs) · [process_tree.rs](../../src/tools/process_tree.rs) · [network_monitor.rs](../../src/tools/network_monitor.rs) · [heatmap.rs](../../src/tools/heatmap.rs) · [system_info.rs](../../src/tools/system_info.rs) · [ssh_tunnel.rs](../../src/tools/ssh_tunnel.rs) | 基于 `BgTask` 的异步轮询开发者面板（其中 `ssh_tunnel` 为预置数据结构模块，其余 9 个均已接入快捷键/命令面板） | 3,900 |
+| [src/tools/timewarp.rs](../../src/tools/timewarp.rs) + [recording.rs](../../src/tools/recording.rs) | 行级结构共享终端时间回溯快照与 Asciinema v2 会话录制/回放（100MiB/500k 事件加载上限） | 920 |
 | [src/tools/audit.rs](../../src/tools/audit.rs) · [notify.rs](../../src/tools/notify.rs) · [url_detect.rs](../../src/tools/url_detect.rs) · [sync_input.rs](../../src/tools/sync_input.rs) | 审计日志（10 MiB 轮转）、桌面通知、安全 URL 识别与多窗格输入广播 | 632 |
-| 其余 11 个轻量工具 | `chart`、`snippet`、`teaching`、`compare`、`splash`、`codec`、`alias_suggest`、`env_detect`、`diff`、`hex`、`cmd_timer` | 1,465 |
-| [src/network/ssh/](../../src/network/ssh/mod.rs) | 原生 `russh` + 单线程 Tokio SSH 客户端（`SshPty`、`known_hosts`、`SshDialog`） | 1,161 |
-| [src/network/browser/](../../src/network/browser/mod.rs) + [webview.rs](../../src/network/webview.rs) + [webview_dialog.rs](../../src/network/webview_dialog.rs) | `wry` 内嵌浏览器、三栏停靠几何、自绘工具栏、智能 URL 解析与地址栏编辑器 | 2,288 |
-| [src/plugin/](../../src/plugin/mod.rs) + [examples/hello_plugin/](../../examples/hello_plugin/src/lib.rs) | `wasmtime` 49 插件宿主、6 个 `rift` 宿主函数、燃料与内存沙盒、示例插件 | 587 |
-| [src/audit/](../../src/audit/mod.rs) | 仅测试对抗性审查套件（`Soft` 收集器 + 11 个专项审查模块） | 2,785 |
+| 其余 11 个轻量工具 | `chart`、`snippet`（0600 落盘）、`teaching`、`compare`、`splash`、`codec`（严格 Base64 填充校验）、`alias_suggest`、`env_detect`、`diff`、`hex`、`cmd_timer` | 1,550 |
+| [src/network/ssh/](../../src/network/ssh/mod.rs) | 原生 `russh` + 单线程 Tokio SSH 客户端（`SshPty`、自研 OpenSSH `known_hosts`、`SshDialog`、密码零化） | 1,920 |
+| [src/network/browser/](../../src/network/browser/mod.rs) + [webview.rs](../../src/network/webview.rs) + [webview_dialog.rs](../../src/network/webview_dialog.rs) | `wry` 内嵌浏览器（导航协议白名单）、三栏停靠几何、自绘工具栏、智能 URL 解析与 CJK 对齐地址栏 | 2,320 |
+| [src/plugin/](../../src/plugin/mod.rs) + [examples/hello_plugin/](../../examples/hello_plugin/src/lib.rs) | `wasmtime` 49 插件宿主、6 个 `rift` 宿主函数、燃料与内存沙盒、示例插件 | 790 |
+| [src/audit/](../../src/audit/mod.rs) | 仅测试对抗性审查套件（`Soft` 收集器 + 11 个专项审查模块） | 2,788 |
 
 ---
 
@@ -155,8 +155,8 @@ flowchart TD
 **关键工程权衡与反绕过机制**：
 1. **两阶段避免热路径抖动**：常规命令（如 `ls`）和构建产物清理（如 `rm -rf target` 被归为 `Severity::Info`）在 Pass 1 即被快速跳过，绝不启动 `rift-preview-scan` 或 `rift-preview-git` 线程。
 2. **绝不阻塞 UI 线程的严格时间预算**：[analysis.rs](../../src/tools/exec_preview/analysis.rs) 定义 `BUDGET_MS = 120`，甚至连首次 `symlink_metadata` 都放入 `rift-preview-scan` 后台线程执行（防止卡死的 NFS/FUSE/iCloud 挂载冻住主线程）；目录遍历每 256 项检查一次 `deadline` 与 `MAX_ENTRIES = 500_000`，超时即返回已观测到的下界 `Scan::Dir { entries: seen, complete: false }`。Git 探测先通过纯文件系统 `looks_like_git_repo` 向上检查最多 32 层 `.git`，非仓库直接跳过，并通过 `GIT_TERMINAL_PROMPT=0` + `GIT_OPTIONAL_LOCKS=0` + `--no-optional-locks` 避免触发凭据交互或索引锁冲突，结果缓存 `GIT_CACHE_TTL = 2s`。
-3. **Fail-Closed 与反混淆**：`shell_parse` 还原 `\rm`、`r\m`、`'r'm`、`$()` 嵌套、`$(echo rm)` 间接命令与 `sh -c '...'`/`eval` 内嵌脚本；若输入超过 `MAX_CHARS = 1 << 20` 或嵌套深度超过 `MAX_DEPTH = 8`（评估器超过 10 层），`Script::truncated` 置 `true`，规则引擎直接发射 `Severity::Warning`（失败关闭，绝不因截断而放行）。
-4. **策略引擎共享基础**：`exec_preview::flatten_commands()` 复用同一套 `shell_parse` + `resolve` 管线，输出 `Flat { cmds: Vec<FlatCmd>, fork_bomb, truncated }`，供 `agents::autopilot` 的安全策略引擎复用，保证人工回车拦截与代理自动审批遵循同一套 Shell 语义。
+3. **Fail-Closed 与纵深反混淆**：`shell_parse` 还原 `\rm`、`r\m`、`'r'm`、ANSI-C `$'...'`（含八进制 `\162\155` 与 `\u`/`\U` 转义），**并递归解析嵌套在 `${...}` 参数展开、`$((...))` 算术展开与非引号 Heredoc 正文中的 `$(...)` / `` `...` `` 命令替换**；`rules` 进一步剥离并评估 `sh -c`/`fish -C`/`env -S`/`time -o`、shell 标准输入（`sh <<< "..."`、heredoc `sh <<EOF`、`echo/printf "..." | sh` 以及任意未知上游 `| sh` 告警）、`xargs`（含 `shred`/`truncate`/`chmod` 与 `--process-slot-var`）、`chmod`/`chown --reference` 与 `-rwx` 模式串、`git -C`/`--work-tree`/`reset --har*`/`switch -f`/`checkout -B`。若输入超过 `MAX_CHARS = 1 << 20` 或嵌套深度超过 `MAX_DEPTH = 8`，`Script::truncated` 置 `true`，规则引擎直接发射 `Severity::Warning`（失败关闭）。
+4. **策略引擎共享基础**：`exec_preview::flatten_commands()` 复用同一套 `shell_parse` + `resolve` 管线，输出 `Flat { cmds: Vec<FlatCmd>, fork_bomb, truncated }`（同时提取输出重定向 `writes` 与输入重定向 `reads`），供 `agents::autopilot` 的安全策略引擎复用，保证人工回车拦截与代理自动审批遵循同一套 Shell 语义。
 
 ---
 
@@ -414,44 +414,45 @@ sequenceDiagram
 **关键架构亮点与防踩坑设计**（[session.rs](../../src/network/ssh/session.rs)）：
 1. **单线程 Tokio 内的协作式背压**：`SshPty` 输出通道刻意选用 `tokio::sync::mpsc::channel(64)`（异步有界）而非阻塞 `std::sync::mpsc::sync_channel`。当 UI 线程暂时来不及消费远端刷屏输出时，`read_loop` 在 `data_tx.send().await` 上协作让出，而同处 `tokio::select!` 中的 `write_loop`（发送 Ctrl-C、窗口 `window_change`、`Close`）与 `russh` 心跳（`keepalive_interval = 15s`，`inactivity_timeout = 120s`）仍能即时执行，绝不死锁（单测 `async_data_backpressure_does_not_block_write_loop_in_single_thread_rt` 直接验证）。
 2. **双计时器超时解耦**：`SshPty::connect` 与 `ssh_run` 共享 `awaiting: Arc<AtomicBool>`。网络建连限时 30s（每 250ms 轮询一次），但在等待用户核对主机指纹弹窗时暂停扣减 30s 预算，改由 `PROMPT_TIMEOUT = 180s` 管控；断开连接时 `handle.disconnect` 限时 5s，避免死套接字把线程拖满 120s 不活跃超时。
-3. **认证链路与 RSA 哈希协商**：`AuthMethod` 支持 `Password`、`KeyFile(PathBuf)` 与 `Agent`（UI 默认）。`Agent` 在 Unix 上优先通过 `AgentClient::connect_env()` 遍历 `ssh-agent` 密钥，并对 RSA 公钥自动调用 `best_supported_rsa_hash()` 协商 `rsa-sha2-512`/`256`；若 agent 不可用或无匹配密钥，自动回退尝试 `~/.ssh/id_ed25519`、`id_ecdsa`、`id_rsa`。
-4. **主机配置持久化**（[dialog.rs](../../src/network/ssh/dialog.rs)）：`SshDialog` 在 `Mode::List`（已保存主机列表 + `+ New Connection`）与 `Mode::Input`（Alias/Host/User/Port 表单）间切换，保存至 `~/.config/rift/ssh_hosts.json`（通过 `session::write_atomic` 原子写盘，且向后兼容旧版 `label` 字段与 `dirs::config_dir()` 旧路径）。
+3. **认证链路、RSA 哈希协商与密码内存零化**：`AuthMethod` 支持 `Password`（实现 `SshConfig::redact_secrets` 与 `Drop` 逐字节 `write_volatile` 零化内存密码并禁止 `Debug` 明文打印）、`KeyFile(PathBuf)` 与 `Agent`（UI 默认）。`Agent` 在 Unix 上优先通过 `AgentClient::connect_env()` 遍历 `ssh-agent` 密钥，并对 RSA 公钥自动调用 `best_supported_rsa_hash()` 协商 `rsa-sha2-512`/`256`；若 agent 不可用或无匹配密钥，仅在 `HOME` 非空有效时回退尝试 `~/.ssh/id_ed25519`、`id_ecdsa`、`id_rsa`（`HOME` 未设时绝不回退相对路径 `.ssh/...`）。
+4. **主机配置持久化**（[dialog.rs](../../src/network/ssh/dialog.rs)）：`SshDialog` 在 `Mode::List`（已保存主机列表 + `+ New Connection`）与 `Mode::Input`（Alias/Host/User/Port 表单）间切换，保存至 `~/.config/rift/ssh_hosts.json`（通过 `config::write_atomic_mode(..., 0o600)` 软链安全原子写盘，向后兼容旧版 `label` 字段）。
 
-#### `known_hosts` 主机密钥验证状态机
+#### 自研 OpenSSH `known_hosts` 主机密钥验证状态机
 
-[src/network/ssh/known_hosts.rs](../../src/network/ssh/known_hosts.rs) 将网络检索与纯判定函数 `classify(recorded, presented)` 解耦，确保无网络单测可全覆盖：
+为了避免第三方库在权限拒绝时静默返回空集（误降级为 `Unknown` 诱骗首次信任）以及在遇到 Tab 分隔符、通配符或一行旧版 `ssh-dss` 密钥时中断后续有效行解析，[src/network/ssh/known_hosts.rs](../../src/network/ssh/known_hosts.rs) 直接实现了符合 OpenSSH 规范的流式解析器与纯判定函数 `classify(recorded, presented)`：
 
 ```mermaid
 stateDiagram-v2
     [*] --> CheckHome : Handler.check_server_key
     CheckHome --> Unreadable : HOME 未设置或为空 (绝不回退相对 .ssh/known_hosts)
     CheckHome --> ParseFile : 定位 ~/.ssh/known_hosts
-    ParseFile --> Unreadable : 文件不可读或格式损坏
-    ParseFile --> Classify : russh 读取匹配主机与端口的所有公钥 (含 hashed |1|)
+    ParseFile --> Unreadable : 权限拒绝 / EISDIR / I/O 错误 (仅 NotFound 视为空库, 其余全部 Fail-Closed!)
+    ParseFile --> Classify : 流式解析 OpenSSH 记录:<br/>支持空格与Tab分隔 · 大小写/尾点归一化 · */? 通配与 ! 取反<br/>内置 |1|salt|hash HMAC-SHA1 · 跳过 @cert-authority 与损坏旧密钥行<br/>命中 @revoked 全局吊销密钥直接返回 Mismatch!
 
     Classify --> Known : 任意一条同算法公钥完全匹配 (支持多密钥/轮换)
-    Classify --> Mismatch : 存在同算法公钥但全部不匹配
+    Classify --> Mismatch : 命中 @revoked 或存在同算法公钥但全部不匹配
     Classify --> Unknown : 无同算法公钥 (记录 other_keys 标志)
 
     Known --> Connected : 返回 Ok(true)
     Unreadable --> Refused : 返回 Ok(false) + 错误原因
-    Mismatch --> Refused : MITM 告警 / 强制拒绝连接 / 弹出 Notice
+    Mismatch --> Refused : MITM / 吊销告警 / 强制拒绝连接 / 弹出 Notice
 
     Unknown --> PromptUser : 发送 HostKeyPrompt (SHA256 指纹) / 暂停 30s 计时
     PromptUser --> LearnKey : 用户显式选 Trust & connect
     PromptUser --> Refused : 用户选 Cancel (默认选项) / Esc / 180s 超时
-    LearnKey --> Connected : 追加写入 known_hosts 并返回 Ok(true)
+    LearnKey --> Connected : 0700 目录 + 0600 原子写入 known_hosts 成功后返回 Ok(true)<br/>(写盘失败则强制中止连接, 绝不放行未持久化信任的会话!)
 ```
 
-两个极易忽略的安全不变量：
-- **绝不回退相对路径**：当 `HOME` 未设置时 `known_hosts_path()` 返回 `None` 并进入 `Unreadable` 拒绝连接，杜绝攻击者在恶意目录放置 `.ssh/known_hosts` 诱骗信任。
-- **多密钥负载均衡兼容**：`classify` 扫描全部匹配记录，只要任意一条同算法密钥吻合即返回 `Known`，只有同算法密钥全部不吻合才报 `Mismatch`，避免轮换密钥或负载均衡集群触发误报 MITM。
+三个核心安全不变量：
+- **绝不回退相对路径 & I/O 失败即关闭（Fail-Closed）**：`HOME` 未设置时返回 `Unreadable`；打开或读取 `known_hosts` 时仅 `ErrorKind::NotFound` 进入首次连接 `Unknown`，`PermissionDenied`、`IsADirectory` 或中途读错一律返回 `Unreadable` 拒绝建连。
+- **`@revoked` 全局吊销与 `@cert-authority` 隔离**：即使前面某行已匹配为 `Known`，只要文件任意位置存在 `@revoked` 匹配当前呈现公钥，立即判定为 `Mismatch` 阻断；`@cert-authority` CA 条目绝不被误当作普通主机叶密钥比对。
+- **`learn()` 原子持久化与硬门禁**：用户点击信任后，`learn` 自动创建 `0700` `~/.ssh` 目录、修补原文件缺失的尾换行并通过 `0600` 原子替换落盘；若落盘失败，建连立即报错中止。
 
 ---
 
 ### 3.2 内嵌浏览器与 WebView 停靠布局（`src/network/browser/` + `webview.rs`）
 
-内嵌浏览器由编译特性 `--features webview`（`wry = "0.57"`，开启 `devtools`）驱动，采用**混合渲染架构**：网页正文由 OS 原生子视图 `wry::WebView`（`WebViewPane`）承载，而分隔条、工具栏、图标按钮（Bresenham 粗线绘制）、地址栏与 1.1 秒周期加载进度条全部由 Rift 在 CPU/GPU 帧缓冲中自绘（[chrome.rs](../../src/network/browser/chrome.rs)），从而完美适配主题配色且无需额外 GUI 框架。
+内嵌浏览器由编译特性 `--features webview`（`wry = "0.57"`，开启 `devtools`）驱动，采用**混合渲染架构**：网页正文由 OS 原生子视图 `wry::WebView`（`WebViewPane`）承载，而分隔条、工具栏、图标按钮（Bresenham 粗线绘制）、CJK 单元格宽度对齐的地址栏与 1.1 秒周期加载进度条全部由 Rift 在 CPU/GPU 帧缓冲中自绘（[chrome.rs](../../src/network/browser/chrome.rs)），从而完美适配主题配色且无需额外 GUI 框架。
 
 ```mermaid
 flowchart LR
@@ -478,11 +479,11 @@ flowchart LR
    - **页面点击感知**：每个页面注入 `FOCUS_SCRIPT`，监听捕获阶段 `mousedown`/`keydown`，校验 `e.isTrusted`（防网页 JS 伪造事件）后经 `window.ipc.postMessage('focus')` 通知宿主将 `browser.focused = true`；
    - **防地址栏焦点劫持**：用户按 `Cmd+L` 编辑地址栏时，`begin_edit` 调用 `wv.focus_parent()` + `window.focus_window()` 把键盘交还 winit，同时 `about_to_wait` 中的 `browser::poll` 调用 `poll_events_filtered(editing)` 在编辑期间忽略 `WvEvent::Focused` IPC，避免加载中网页脚本抢走光标；
    - **菜单加速器穿透**：原生菜单快捷键（`BrowserCmd`: `Back`/`Forward`/`Reload`/`FocusAddress`/`Close`）在 WebView 持有键盘焦点时依然有效，但非 `FocusAddress` 命令仅在 `focused || editing` 时生效，避免拦截终端自身快捷键。
-3. **安全与健壮性**：
-   - `window.open` / `target=_blank` 回调恒返回 `NewWindowResponse::Deny`，仅当 `is_safe_new_window_url` 校验通过（严格 `http://`/`https://`、无控制字符、非 `https:///path`）时才在当前 WebView 原地导航，阻断 `file://` 与自定义 OS URI scheme；
+3. **全链路协议白名单与健壮性**：
+   - `smart_url`、`WebViewPane::new`、`navigate`、`with_navigation_handler` 以及 `window.open` / `target=_blank` 回调**全链路强制执行 `is_safe_webview_url` 白名单**（仅允许 `http://`、`https://` 与 `about:blank`，无控制字符、非 `https:///path`），彻底阻断页面重定向或地址栏输入触发 `file://`、`javascript:`、`data:` 及自定义 OS URI scheme；
    - 隐藏浏览器时若 DevTools 打开则先 `close_devtools()`，防止残留孤儿检查器窗口；
    - `LOAD_TIMEOUT = 10s` 兜底清除永不触发 `LoadFinished` 的失败导航进度条；每轮 `poll_events_filtered` 主动拉取 `webview.url()` 以同步 SPA `history.pushState` 变更。
-4. **智能地址栏与纯文本模型**：[smart_url.rs](../../src/network/browser/smart_url.rs) 将无 scheme 输入分为三类：`localhost` / `*.localhost` / IPv4 / `[IPv6]` → `http://`，合法域名（非纯数字 TLD）→ `https://`，含空白或普通词 → Google 搜索（百分号编码）。[field.rs](../../src/network/browser/field.rs) 实现纯 `Vec<char>` 单行编辑器（词级跳转、选区、水平滚动、粘贴自动剔除换行控制符），[webview_dialog.rs](../../src/network/webview_dialog.rs) 则在尚未创建 WebView 时提供初次打开 URL 的弹窗。
+4. **智能地址栏与 CJK 对齐纯文本模型**：[smart_url.rs](../../src/network/browser/smart_url.rs) 将无 scheme 输入分为三类：`localhost` / `*.localhost` / IPv4 / `[IPv6]` → `http://`，合法域名（非纯数字 TLD）→ `https://`，含空白、不安全协议或普通词 → Google 搜索（百分号编码）。[field.rs](../../src/network/browser/field.rs) 实现支持 CJK 双宽单元格光标定位与水平滚动的纯 `Vec<char>` 单行编辑器，[webview_dialog.rs](../../src/network/webview_dialog.rs) 则在尚未创建 WebView 时提供初次打开 URL 的弹窗。
 
 ---
 
@@ -563,7 +564,7 @@ sequenceDiagram
     Host->>Guest: "plugin_name() / plugin_version() -> read_cstr_bounded(1024B)"
 
     Note over Host: "运行时事件: on_output(data) / on_key(data)"
-    Host->>Store: "set_fuel(10_000_000)"
+    Host->>Store: "set_fuel(10_000_000) & 清空残留 output_buffer/log_buffer"
     Host->>Guest: "malloc(len) -> ptr"
     Host->>Host: "checked_guest_range(ptr, len, mem.len()) 校验后拷贝 data"
     Host->>Store: "set_fuel(10_000_000)"
@@ -576,15 +577,15 @@ sequenceDiagram
 ```
 
 **沙盒纵深防御常量清单**：
-- **防死循环冻住 UI**：`Engine` 开启 `consume_fuel(true)`，每次调用 `instantiate`、`init`、`malloc`、钩子、`free`、元数据导出前均重置 `DEFAULT_CALL_FUEL = 10_000_000` 条指令预算，耗尽立即 trap 而不阻塞宿主。
+- **防死循环冻住 UI**：`Engine` 开启 `consume_fuel(true)`，每次调用 `instantiate`、`init`、`malloc`、钩子、`free`、元数据导出前均重置 `DEFAULT_CALL_FUEL = 10_000_000` 条指令预算，耗尽立即 trap 而不阻塞宿主；每次调用入口预先清空 `output_buffer`/`log_buffer`，杜绝上一次 trap 残留的输出在下一轮钩子中被误发送到 PTY。
 - **防内存炸弹**：`StoreLimitsBuilder` 限制单插件线性内存上限 `MAX_PLUGIN_MEMORY_BYTES = 16 MiB`、`table_elements = 10_000`、`instances = 4`、`memories = 2`、`tables = 4`。
 - **防宿主机分配攻击与越界 Panic**：`checked_guest_range(ptr, len, mem_len)` 使用 `usize::try_from` + `checked_add` 拒绝负指针、负长度、整型溢出与越界；`clamp_guest_range` **在从线性内存拷贝到宿主 Vec 之前**先按剩余额度截断，避免恶意插件传入超大 `len` 触发宿主机巨额内存分配。单次钩子 `output_buffer` 硬限 `MAX_OUTPUT_BYTES = 64 KiB`、`log_buffer` 硬限 `MAX_LOG_MESSAGES = 256` 条且单条 `MAX_LOG_MSG_BYTES = 4 KiB`（在合法 UTF-8 字符边界截断），元数据 C 字符串硬限 `MAX_PLUGIN_STR_BYTES = 1024`。
 - **无 WASI / 无系统调用**：`Linker` 仅注册 6 个 `rift::*` 纯内存/状态函数，不挂载 WASI，插件天然无文件系统、网络、环境变量或进程派生权限。
 
-> [!IMPORTANT]
-> **当前集成现状与 `examples/hello_plugin` 命名漂移（代码实情）**：
-> 1. `src/plugin/` 已通过 `mod plugin;` 编译并自带边界单测，但在当前仓库版本中 `PluginManager` **尚未接入 `App` 事件循环与 CLI `--plugin` 解析**（属于预置可扩展基础设施）。
-> 2. [src/plugin/host.rs](../../src/plugin/host.rs) 将 6 个宿主函数注册在 `"rift"` 导入模块名下（`linker.func_wrap("rift", ...)`），而 [examples/hello_plugin/src/lib.rs](../../examples/hello_plugin/src/lib.rs) 仍保留早期更名前的 `"rterm"` 注释且使用裸 `extern "C"`（Rust `wasm32-unknown-unknown` 默认将其编译为 `"env"` 模块导入）。实际编写兼容当前宿主的插件时，必须在 `extern "C"` 块上显式添加 `#[link(wasm_import_module = "rift")]`。
+> [!NOTE]
+> **当前集成定位与 ABI 对齐**：
+> 1. `src/plugin/` 为可选编译特性（`--features plugins`）下的预置可扩展沙盒宿主库，由 CI 全量编译并通过 WAT 端到端实例化、钩子调用、燃料耗尽与越界防御单测（当前尚未默认绑定到 GUI 事件循环的自动加载目录）。
+> 2. [examples/hello_plugin/src/lib.rs](../../examples/hello_plugin/src/lib.rs) 已完整对齐 `#[link(wasm_import_module = "rift")]` ABI 命名空间、FFI `unsafe extern "C"` 裸指针契约以及 `malloc(size <= 0)` 零字节防 UB 保护，并在 CI 中编译 `wasm32-unknown-unknown` 目标做持续验证。
 
 ---
 

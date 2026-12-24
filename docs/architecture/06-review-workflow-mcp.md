@@ -589,11 +589,11 @@ flowchart TD
 
 | 类型 | 名称 / URI 模板 | 参数与默认值 / 上限 | 返回与特性 |
 |---|---|---|---|
-| Tool (只读) | `list_panes` | 无 | 所有窗口与标签页的 pane：`id`、`window`、`tab`、`tab_title`、`title`、`cwd`、`running_command`、`cols`/`rows`、`focused`、`alt_screen`、`exited`（标题/cwd/命令均经 `red1` 脱敏） |
+| Tool (只读) | `list_panes` | 无 | 所有窗口与标签页的 pane：`id`、`window`、`tab`、`tab_title`、`title`、`cwd`、`running_command`、`agent`（实时识别出的代理 `slug`/`name`/`state` 或 `null`）、`cols`/`rows`、`focused`、`alt_screen`、`exited`（标题/cwd/命令均经 `red1` 脱敏） |
 | Tool (只读) | `read_pane` | `pane_id`（必填）、`lines`（默认 `200`，`1..=2000`）、`include_scrollback`（默认 `false`） | 去掉末尾空行后取最后 `lines` 行，经 `sanitize(MAX_TEXT_BYTES = 256 KiB)` 剥离 ANSI 并脱敏，附带 `cursor`/`first_line`/`last_line`/`truncated`/`redactions` |
 | Tool (只读) | `list_blocks` | `pane_id`（必填）、`limit`（默认 `20`，`1..=200`） | 最近 OSC 133 命令块元数据（`index`、`command`、`exit_code`、`duration_ms`、`cwd`、`running`、`started_at`）；无 OSC 133 时给出明确 `note` |
 | Tool (只读) | `read_block` | `pane_id`（必填）、`block_index`（必填，`>= 0`） | 读取单个命令块输出（运行中读到当前最后一个非空行），经 `sanitize(MAX_BLOCK_BYTES = 64 KiB)` 保留末尾 |
-| Tool (只读) | `search_scrollback` | `pane_id`（必填）、`query`（必填，`<= 512B`）、`limit`（默认 `20`，`1..=200`）、`context`（默认 `2`，`0..=10`） | 在最近 `SEARCH_WINDOW_ROWS = 5000` 行内**先脱敏再大小写不敏感子串检索**，最新匹配排前，返回前后 `context` 行 |
+| Tool (只读) | `search_scrollback` | `pane_id`（必填）、`query`（必填，`<= 512B`）、`limit`（默认 `20`，`1..=200`）、`context`（默认 `2`，`0..=10`） | 在最近 `SEARCH_WINDOW_ROWS = 5000` 行内**先脱敏再大小写不敏感子串检索**，最新匹配排前，返回前后 `context` 行且总返回体封顶 `MAX_TEXT_BYTES`（256 KiB，超限时设置 `truncated: true`） |
 | Tool (写/破坏性) | `run_command` | `pane_id`（必填）、`command`（必填，`<= 4096B`；预检进一步限 `<= 1000` 字符） | 仅当 `AllowRun::Ask` 时出现在 `tools/list`；须经预检 + 危险度评估 + Autopilot/人工审批，批准后返回 `status: "approved"` 与预测 `block_index` |
 | Resource | `rift://pane/{id}/screen` | `id: usize` | `text/plain`，当前可见屏幕行（`t.rows` 行，`include_scrollback=false`），已脱敏截断 |
 | Resource | `rift://pane/{id}/blocks` | `id: usize` | `application/json`，等价于 `blocks_json(p, 50)` |
@@ -603,29 +603,29 @@ flowchart TD
 ```mermaid
 flowchart LR
     subgraph Sanitize["tools::sanitize(raw, max) 管道"]
-        Raw["原始终端输出"] --> C1["1. tail_capped(raw, 2 * max)<br/>保留尾部, 向前对齐到行首<br/>(避免扫爆超大缓冲)"]
+        Raw["原始终端输出"] --> C1["1. tail_capped(raw, 2 * max)<br/>保留尾部, 向前对齐到行首或空白边界<br/>(避免扫爆超大缓冲或腰斩单行巨型token)"]
         C1 --> ANSI["2. strip_ansi<br/>剥离 CSI/OSC/DCS/APC/PM/SOS<br/>与控制字符 (仅留 \\n \\t)"]
         ANSI --> Red["3. secret_mask::redact<br/>脱敏私钥/Token/Bearer/URL凭据/JWT"]
-        Red --> C2["4. tail_capped(red, max)<br/>二次保留尾部并对齐行首<br/>(64 KiB / 256 KiB)"]
+        Red --> C2["4. tail_capped(red, max)<br/>二次保留尾部并对齐边界<br/>(64 KiB / 256 KiB)"]
         C2 --> Out["(text, redactions, truncated)"]
     end
 
     subgraph Search["search_scrollback 防探测管道"]
         S1["截取最近 5000 行并逐行 strip_ansi"] --> S2["join('\\n') 后整体 redact()"]
         S2 --> S3["在已脱敏文本上逆序 contains(query.to_lowercase())"]
-        S3 --> S4["命中行绝无法反推密钥值"]
+        S3 --> S4["累计总字节 <= MAX_TEXT_BYTES (256 KiB)<br/>命中行绝无法反推密钥值"]
     end
 ```
 
-为什么 [`sanitize`](../../src/mcp/tools.rs#L293-L299) 要在脱敏**前后各做一次 `tail_capped`**，且都要向前对齐到下一个 `\n`？
+为什么 `sanitize` 要在脱敏**前后各做一次 `tail_capped`**，且都要向前对齐到边界？
 - **前截（`2 * max`）**：防止一个上百 MB 的构建日志把正则/模式扫描拖死在 UI 线程上；留 2 倍裕量是因为脱敏前可能含有大量 ANSI 颜色转义字节。
 - **后截（`max`）**：保证最终返回体积严格不超 `MAX_BLOCK_BYTES`（64 KiB）或 `MAX_TEXT_BYTES`（256 KiB）。
-- **行首对齐**：`tail_capped` 不仅按 UTF-8 字符边界对齐，还会跳到下一个 `\n` 之后开始截取，避免把一个跨截断点的密钥腰斩成半截而躲过 `secret_mask::redact`！
-- **先脱敏后搜索（[`search_scrollback`](../../src/mcp/tools.rs#L531-L579)）**：如果先搜原文再脱敏，恶意或被注入的代理就能通过二分猜测 `query = "sk-a"`, `"sk-b"` 是否命中来侧信道套出密钥；先整体 `redact()` 再匹配直接堵死该侧信道（同时比较行数是否变化，若多行私钥被折叠为单行脱敏占位符，自动在 `note` 中标注行号为近似值）。
+- **行首与空白边界对齐**：`tail_capped` 不仅按 UTF-8 字符边界对齐，对多行文本跳到下一个 `\n` 之后，对单行超长 JSON/日志还会跳到下一个空白/分隔符之后，避免把一个跨截断点的密钥腰斩成半截而躲过 `secret_mask::redact`！
+- **先脱敏后搜索（`search_scrollback`）**：如果先搜原文再脱敏，恶意或被注入的代理就能通过二分猜测 `query = "sk-a"`, `"sk-b"` 是否命中来侧信道套出密钥；先整体 `redact()` 再匹配并封顶总输出 256 KiB，直接堵死侧信道与响应膨胀。此外，`as_usize` 严格拒绝超过 IEEE-754 精确整数上界 `2^53 - 1` 的浮点整数，杜绝大整数精度丢失打错 `pane_id`。
 
 ### C.4 无竞态审批状态机（`approval.rs`）与宿主调度（`host.rs` / `overlay.rs`）
 
-`run_command` 跨越了客户端线程（带 300 秒超时与断连撤回）和 UI 主线程（人工点击审批弹窗），最致命的并发 bug 是“**客户端刚超时退出，下一毫秒用户手滑点了 Run，结果命令在无人认领的状态下悄悄跑了**”。[`ApprovalCell`](../../src/mcp/approval.rs#L32-L79) 用一把互斥锁上的单向状态机彻底消灭这个竞态：
+`run_command` 跨越了客户端线程（带 300 秒超时与断连撤回）和 UI 主线程（人工点击审批弹窗），最致命的并发 bug 是“**客户端刚超时退出，下一毫秒用户手滑点了 Run，结果命令在无人认领的状态下悄悄跑了**”。`ApprovalCell` 用一把互斥锁上的单向状态机彻底消灭这个竞态：
 
 ```mermaid
 stateDiagram-v2
@@ -642,7 +642,7 @@ stateDiagram-v2
 - 若客户端线程的 `abandon()` 赢了：立刻返回 `status: "expired"` 并 `wake()`；UI 线程在下一帧 `host::poll` 时由 `ConfirmModal::retain` 自动撤掉已过期的弹窗；就算用户在撤掉前恰好点了 Run，`resolve_run` 里的 `cell.decide(true)` 也会返回 `false`，命令绝不会下发。
 - 若 UI 线程的 `decide()` 赢了：客户端线程看到 `abandon() == false`，进入 `finish_expired` 的等待分支（最多 5 秒 `rx.recv_timeout(5s)`），确保拿到 UI 线程正在送出的最终结果而不丢应答。
 
-#### 预检（[`approval::vet`](../../src/mcp/approval.rs#L99-L127)）与防误触模态框设计（[`modal_spec`](../../src/mcp/host.rs#L374-L407)）
+#### 预检（`approval::vet`）与防误触模态框设计（`modal_spec`）
 
 在弹出任何窗口前，`start_run` 先运行 8 项预检，任一项不通过直接拒绝返回错误（绝不打扰用户）：
 1. 非空且字符数 `<= MAX_REVIEWABLE_COMMAND (1000)`（确保整个命令能完整展示给用户审查）；
@@ -651,13 +651,13 @@ stateDiagram-v2
 4. 当前活跃待审批数 `< MAX_PENDING (3)`（`prune_pending` 会先剔除已 `Abandoned` 的条目，防止断连客户端占死配额）。
 
 通过预检后，危险度分析与弹窗构造如下：
-- **离线评估线程 `mcp-assess`**：[`approval::assess`](../../src/mcp/approval.rs#L139-L146) 复用 Enter 键拦截器 `ExecPreview::check_for_enter`（含 300ms 实时扫描预算），因此由 [`UiState::enqueue_assess`](../../src/mcp/host.rs#L187-L221) 卸载到专用后台线程 `mcp-assess`，避免多个并发请求卡顿渲染帧。
-- **Autopilot 策略分流（[`finish_start_run`](../../src/mcp/host.rs#L453-L508)）**：拿到 `Danger` 级别后先询问 `agents::autopilot::mcp_decision`（默认关闭返回 `Ask`）；仅当用户显式开启策略且命中规则时才自动 `Approve`/`Deny` 并记审计日志，否则走确认弹窗并调用 `request_user_attention`。
+- **离线评估线程 `mcp-assess`**：`approval::assess` 复用 Enter 键拦截器 `ExecPreview::check_for_enter`（含 **120ms** 实时扫描预算），因此由 `UiState::enqueue_assess` 卸载到专用后台线程 `mcp-assess`，避免多个并发请求卡顿渲染帧。
+- **Autopilot 策略分流（`finish_start_run`）**：拿到 `Danger` 级别后先询问 `agents::autopilot::mcp_decision`（默认关闭返回 `Ask`）；仅当用户显式开启策略且命中规则时才自动 `Approve`/`Deny` 并记审计日志，否则走确认弹窗并调用 `request_user_attention`。
 - **分级防误触按钮布局**：
   - 常规命令（`danger == None`）：`["Run", "Deny"]`，`default_sel = 1`（Deny），`run_index = 0`。
   - 风险命令（`!critical`）：`["Run anyway", "Deny"]`，`badge = RISKY`，`default_sel = 1`，`run_index = 0`。
   - **高危命令（`critical == true`）**：按钮顺序**直接翻转**为 `["Deny", "Run anyway"]`，`badge = CRITICAL`（`Tone::Danger`），`default_sel = 0`（Deny），`run_index = 1`——即使肌肉记忆按数字 `1` 或直接敲 `Enter` 也只会点到 Deny！
-- **批准后二次复检（[`resolve_run`](../../src/mcp/host.rs#L534-L561)）**：因为用户可能过了几十秒才点 Run，期间 pane 可能已经跑起其他命令或切入 `vim`，`resolve_run` 在 `cell.decide(true)` 成功后会**再次调用 `approval::vet`**，通过后才调用 `execute_run` 滚到底部并写入 `format!("{command}\r")`，若 OSC 133 已激活则同步返回新块的预测 `block_index` 供代理轮询。
+- **批准后二次复检（`resolve_run`）**：因为用户可能过了几十秒才点 Run，期间 pane 可能已经跑起其他命令或切入 `vim`，`resolve_run` 在 `cell.decide(true)` 成功后会**再次调用 `approval::vet`**，通过后才调用 `execute_run` 滚到底部并写入 `format!("{command}\r")`，若 OSC 133 已激活则同步返回新块的预测 `block_index` 供代理轮询。
 
 ```mermaid
 sequenceDiagram
@@ -674,7 +674,7 @@ sequenceDiagram
     UI->>UI: host::poll (每轮最多处理 16 Job)
     UI->>UI: start_run: allow_run 检查 + approval::vet 预检 + track_pending
     UI->>AS: enqueue_assess(AssessJob)
-    AS->>AS: approval::assess (ExecPreview 300ms 预算)
+    AS->>AS: approval::assess (ExecPreview 120ms 预算)
     AS->>UI: AssessedRun + wake()
     UI->>AP: finish_start_run: 查询 autopilot::mcp_decision
     alt Autopilot 返回 Approve / Deny
@@ -695,23 +695,23 @@ sequenceDiagram
     end
 ```
 
-最后，[`mcp/overlay.rs`](../../src/mcp/overlay.rs) 提供命令面板里的 **“MCP Activity”** 覆盖层：从 `Shared::recent(200)` 读取倒序（最新在前）的活动表格（时间、客户端 `#id`、工具名、经 `protocol::describe` 脱敏且截断至 80 字符的参数摘要、结果与耗时 ms），并在无调用时展示配置指引（`claude mcp add rift -- rift mcp`）。
+最后，`mcp/overlay.rs` 提供命令面板里的 **“MCP Activity”** 覆盖层：从 `Shared::recent(200)` 读取倒序（最新在前）的活动表格（时间、客户端 `#id`、工具名、经 `protocol::describe` 脱敏且截断至 80 字符的参数摘要、结果与耗时 ms），并在无调用时展示配置指引（`claude mcp add rift -- rift mcp`）。
 
 ---
 
 ## 关键不变量与易错点
 
-1. **变更审查永不碰用户真实 git 状态**：`review/git.rs` 的一切快照与回滚只经 `TempIndex`（临时 `GIT_INDEX_FILE`）读写对象库与目标工作区文件；必须移除继承自外部的 `GIT_DIR`/`GIT_WORK_TREE`/`GIT_INDEX_FILE` 并置 `GIT_OPTIONAL_LOCKS=0`，且 `TempIndex::drop` 必须同时清理 `.idx` 和超时可能遗留的 `.idx.lock`。
+1. **变更审查永不碰用户真实 git 状态，且完备记录轮次错误与窗口级 Chip**：`review/git.rs` 的一切快照与回滚只经 `TempIndex`（临时 `GIT_INDEX_FILE`）读写对象库与目标工作区文件；`Pending::TurnEnd` 快照失败时同步写入 `t.error` 供 UI 展示，且 `chip_at_in_window` / `clear_window_chips` 严格按 `WinId` 隔离多窗口点击热区。
 2. **`"Before revert"` 不得污染区间终点**：`review/mod.rs` 的 `range_for` 在为手动检查点寻找下一个区间边界时显式跳过 `label == "Before revert"`，否则每次回滚都会把刚保存的安全点当成终点导致回滚的文件在 diff 里“幽灵重现”。
-3. **回滚的“先安全快照、全量校验、先删后恢”铁律**：`Job::Revert` 必须在安全快照失败时整批中止；`git::revert` 必须在动磁盘前用 `safe_target` 校验全部路径（拦截大小写变体的 `.git` 和出仓符号链接）；必须先 `Delete` 再 `Restore` 并清理文件/目录类型冲突。
-4. **启动噪声与真实轮次的严格隔离**：`BestOfN` 的 `delivered`、`WriteReview` 的 `writer_sent`/`reviewer_sent`、`FixTests` 的 `sent` 都是防误触守卫——代理拉起时的横幅输出常会触发 `TurnStarted`/`TurnFinished`，在任务实际投递之前绝对不能推进状态机。
-5. **宽屏与窄屏下的回复提取陷阱**：`WriteReview` 的审阅提示词本身含 `"VERDICT: APPROVED"` 示例文本；窄分屏软折行会让旧版正则误匹配提示词。必须保留独立成行的尾哨兵 `[/rift-review r{round}]` 以及 `parse_verdict` 对条件句（`IF ` / `OTHERWISE`）的过滤。
+3. **回滚的“先安全快照、全量符号链接防逃逸校验、先删后恢”铁律**：`Job::Revert` 必须在安全快照失败时整批中止；`git::revert` 必须在动磁盘前用 `safe_target` 校验全部路径（不仅拦截出仓符号链接与字面 `.git`，还拦截指向仓库内 `.git` 子目录的内部符号链接！），并在恢复深层路径前自顶向下移除中间层的残留符号链接再建真实目录。
+4. **启动噪声、托管 Pane 队列互斥与多窗口归属**：`BestOfN` / `WriteReview` / `FixTests` 全部含投递前置守卫；受工作流托管的 Pane（`managed(uid)`）在所有入口（含 `toggle_pause`）均禁止触发独立 `TaskQueue` 倒计时，关闭 Pane 时同步清理 `queues` / `countdown`；异步 `start::prepare` 记录 `StartCtx.origin: WinId` 并在原窗口已关闭时自动回滚新建的孤儿 worktree。
+5. **宽屏与窄屏下的回复提取陷阱**：`WriteReview` 的审阅提示词本身含 `"VERDICT: APPROVED"` 示例文本；必须保留独立成行的尾哨兵 `[/rift-review r{round}]` 以及 `parse_verdict` 对条件句（`IF ` / `OTHERWISE`）的过滤。
 6. **并发编辑队列与自动出队的索引漂移**：`QueueEditor` 必须以 `TaskQueue` 内部单调递增的稳定 ID（`set_by_id`）提交编辑，绝不能用列表行号，否则倒计时自动 `pop_front` 会导致保存时覆盖错下一条任务。
-7. **跨 Shell 命令行引用与测试执行**：`fish` 中单引号内 `\` 仍有转义语义，不能复用 POSIX `shell_quote`；`run_shell_cancellable` 不能用 POSIX 专属语法 `({cmd}) 2>&1` 包裹命令，必须由 Rust 独立排空 stdout/stderr 管道并在超时/取消时 `kill_group` 杀整个进程组。
-8. **MCP Socket 权限无全局 `umask` 竞态**：`bind_private` 只能依赖私有 `0700` 父目录或临时 `0700` staging 目录 + `chmod 0600` + 原子 `rename`，禁止修改进程级 `umask`；仅在 `connect()` 返回 `ConnectionRefused` 时才允许 unlink 陈旧 socket，普通文件与符号链接必须报错拒绝。
-9. **MCP 脱敏必须满足“防跨截断点 + 先脱敏后搜索”**：`tools::sanitize` 必须在 `secret_mask::redact` 前后都做 `tail_capped` 且对齐到行首；`search_scrollback` 必须先整体脱敏再子串匹配，防止侧信道套取密钥。
-10. **`ApprovalCell` 竞态闭环与二次复检**：`run_command` 只能在 `ApprovalCell::decide(true)` 返回 `true` 后执行，并且执行前必须再次 `approval::vet`（因为等待人类点击期间 pane 状态可能已经变化）；客户端断连或超时后调用 `abandon()` + `wake()`，UI 端通过 `prune_pending` 与 `ConfirmModal::retain` 及时释放 `MAX_PENDING = 3` 槽位。
-11. **Hook 通道永不被 MCP 客户端饿死**：`MAX_CLIENTS = 8` 与 `MAX_HOOK_CLIENTS = 32` 必须保持分离；`serve_hook_only` 仅允许 `rift/agent_event` 且带 2 秒超时，保证 Mission Control 的实时状态上报始终畅通。
+7. **跨 Shell 命令行引用、`--help` 并发排空与 Detached HEAD 保护**：以 `-` 开头的 prompt 强制回退 `Typed` 投递防 CLI 误解析为选项；`deliver::probe` 并发排空 `--help` 的 stdout/stderr（上限 64 KiB）防满管道死锁；`gitops` 在初始处于 detached `HEAD` 的运行上若中途检出了具名分支，拒绝自动合并且保护用户分支。
+8. **双向 UID 对端校验与无 `umask` 竞态**：不仅服务端 `mcp/server.rs` 对连入客户端校验 `peer_is_us`，瘦客户端 `rift mcp`（`mcp/bridge.rs`）与 `rift agent-event`（`agents/cli.rs`）在连接 `$RIFT_MCP_SOCK` 后也会**反向校验服务端 Socket 的 `peer_is_us`**，防止恶意环境变量诱骗客户端把事件或请求发给同机其他用户的假 Socket。
+9. **MCP 脱敏必须满足“防跨截断点 + 先脱敏后搜索 + 256KiB 封顶”**：`tools::sanitize` 在 `secret_mask::redact` 前后都做边界对齐的 `tail_capped`；`search_scrollback` 先整体脱敏再检索并对总响应施加 `MAX_TEXT_BYTES` 上限。
+10. **`ApprovalCell` 竞态闭环与二次复检**：`run_command` 只能在 `ApprovalCell::decide(true)` 返回 `true` 后执行，并且执行前必须再次 `approval::vet`；客户端断连或超时后调用 `abandon()` + `wake()`，UI 端及时释放 `MAX_PENDING = 3` 槽位。
+11. **Hook 通道永不被 MCP 客户端饿死**：`MAX_CLIENTS = 8` 与 `MAX_HOOK_CLIENTS = 32` 保持分离；`serve_hook_only` 仅允许 `rift/agent_event` 且带 2 秒超时，保证 Mission Control 的实时状态上报始终畅通。
 
 ---
 

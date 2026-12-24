@@ -114,63 +114,72 @@ sequenceDiagram
             L->>R: render_terminal_only(wm, content_area, ...)
             R->>GT: 仅重建脏行 RowSlot (零 UI buffer 拷贝)
             R-->>L: need_ui == false
-            L->>GP: render_scene_opt(Some(gpu), None, keyed=true, ...)
+            L->>GP: render_scene_status(Some(gpu), None, keyed=true, ...)
             GP->>GP: upload_atlas + sync_instances + terminal_pass + composite_pass
-            GP-->>L: presented = true/false
+            GP-->>L: PresentOutcome (Presented / Reconfigured / Unavailable)
         else 需要重绘 UI 层 (或快路径返回 need_ui == true)
             L->>L: paint_frame_into_buffer(ui_buf)
             L->>R: render_tabbed_with_cmd(wm, ..., ui_buf)
-            R->>GT: 脏行重建 + key_band (若有 Kitty 图像)
+            R->>GT: 脏行重建 + key_band (若有或刚清除 Kitty 图像)
             R->>R: copy_frame(ui_buf, back) + 瞬态 Chrome (滚动条/分屏线/暗化)
             L->>L: 依次绘制 blocks_ui → review → agents → IME → HUD → Chat → Overlays → Toasts → Modals
             alt FrameKind::Opaque (Splash/Tutorial/TimeWarp)
-                L->>GP: render_frame(ui_buf, keyed=false)
+                L->>GP: render_frame_status(ui_buf, keyed=false)
             else FrameKind::Normal
-                L->>GP: render_scene_opt(Some(gpu), Some(ui_buf), keyed=true)
+                L->>GP: render_scene_status(Some(gpu), Some(ui_buf), keyed=true)
             end
         end
-        alt presented == false (Outdated/Lost/Timeout/Occluded)
-            L->>R: mark_ui_dirty() 并 request_redraw()
-        else presented == true
-            L->>L: finish_frame() 记录 Present 耗时与帧采样
+        alt PresentOutcome::Reconfigured (Outdated/Lost)
+            L->>R: mark_ui_dirty() 并立即 request_redraw()
+        else PresentOutcome::Unavailable (Timeout/Occluded)
+            L->>R: mark_ui_dirty() + note_unavailable(250ms 退避, 不空转 CPU)
+        else PresentOutcome::Presented
+            L->>L: clear_unavailable_backoff() + finish_frame()
         end
     else CPU 回退路径 (softbuffer)
         L->>SB: surface.resize() & buffer_mut()
         L->>L: paint_frame_into_buffer(buffer, gpu_text=false)
-        L->>R: render_tabbed_with_cmd + ShaderPipeline::apply
+        L->>R: render_tabbed_with_cmd (内部含 ShaderPipeline::apply) + 后续叠加层
         L->>SB: buffer.present()
         L->>L: finish_frame()
     end
 ```
 
-### 1.2 GPU 初始化、Surface 容错与设备丢失恢复
+### 1.2 GPU 初始化、硬件上限适配与三态 Surface 容错
 
 多窗口场景下，[gpu.rs](../../src/renderer/gpu.rs) 通过进程级单例 `SHARED_GPU: OnceLock<Mutex<Option<Arc<SharedGpuDevice>>>>` 共享同一个 `wgpu::Instance`、`Adapter`、`Device`、`Queue` 以及预编译的 `text_pipeline`、`blit_shader`、`fx_shader` 和按表面格式缓存的 `comp_pipelines`。新建 OS 窗口只需为该窗口创建新的 `wgpu::Surface` 与 `GpuCore`，无需重新枚举显卡或重编译 WGSL 着色器。
 
-更重要的是运行时错误处理：
+更重要的是跨平台硬件兼容性与运行时容错：
+- **硬件纹理上限协商与钳制**：请求 `Device` 时通过 `Limits::default().using_resolution(adapter.limits())` 继承显卡真实 `max_texture_dimension_2d`（而非锁死 WebGPU 默认 8192），并在 `surface.configure`、`GpuCore::resize` 与 `OffscreenGpu::render` 入口统一经 `clamp_texture_dims(w, h, max_texture_dim)` 钳制，彻底杜绝 5K/8K 超宽屏与高倍率缩放触发 `wgpu` 校验崩溃。
 - `device.on_uncaptured_error` 显式覆盖了 wgpu 默认的 panic 行为，改为 `log::error!` 记录日志，防止显示器热插拔或驱动瞬时重置导致整个终端崩溃。
-- `GpuPipeline::render_scene_opt` 对 `surface.get_current_texture()` 的每一种返回状态都有明确恢复策略：一旦某帧未成功 `present`，调用方 `redraw()` 会立刻执行 `renderer.mark_ui_dirty()` + `needs_render = true` + `window.request_redraw()`，防止关闭中的弹窗或 Toast 因跳过 `sync_ui` 而残留“幽灵帧”。
+- **三态 `PresentOutcome` 防空转**：`GpuPipeline::render_scene_status` / `render_frame_status` 将 `surface.get_current_texture()` 精确区分为三种结果：
+  - `PresentOutcome::Presented`：正常呈现，清除不可用退避计时；
+  - `PresentOutcome::Reconfigured`（`Outdated` / `Lost`）：重配 `surface` 后返回，调用方置 `mark_ui_dirty()` 并立即 `request_redraw()`，消除瞬态重配掉帧与幽灵弹窗；
+  - `PresentOutcome::Unavailable`（`Timeout` / `Occluded`）：跳过本帧，调用方保持 `mark_ui_dirty()` + `needs_render = true`，但调用 `sched.note_unavailable(now)` 启动 **250 ms** 退避（配合 `WindowEvent::Occluded`），绝不因连续 `request_redraw()` 把单核 CPU 烧至 100%。
 
 ```mermaid
 stateDiagram-v2
     [*] --> ResolveMode : attach_window / init_gpu
     state "解析 RendererMode (RIFT_RENDERER 或 config)" as ResolveMode
     state "CPU 渲染模式 (softbuffer)" as CpuMode
-    state "GPU 正常呈现 (GpuPipeline)" as GpuReady
-    state "重配 Surface (surface.configure)" as Reconfig
-    state "标记 UI 脏并请求重绘" as RetryFrame
+    state "GPU 正常呈现 (Presented)" as GpuReady
+    state "重配 Surface (Reconfigured)" as Reconfig
+    state "立即重绘恢复 (mark_ui_dirty + request_redraw)" as RetryNow
+    state "退避等待 250ms (Unavailable / Occluded)" as Backoff
 
     ResolveMode --> CpuMode : mode == Cpu 或未编译 gpu 特性
     ResolveMode --> GpuReady : GpuPipeline.new 成功 (enable_gpu_text=true)
     ResolveMode --> CpuMode : GpuPipeline.new 失败 (降级回退)
 
-    GpuReady --> GpuReady : Success - render() + queue.present()
-    GpuReady --> Reconfig : Suboptimal (先 present 再重配)
+    GpuReady --> GpuReady : Success -> render() + present()
+    GpuReady --> Reconfig : Suboptimal (先 present 再 configure)
     Reconfig --> GpuReady : configure 完成
 
-    GpuReady --> RetryFrame : Outdated / Lost (先 configure 后返回 false)
-    GpuReady --> RetryFrame : Timeout / Occluded (跳过本帧返回 false)
-    RetryFrame --> GpuReady : mark_ui_dirty() + request_redraw()
+    GpuReady --> RetryNow : Outdated / Lost (configure -> Reconfigured)
+    RetryNow --> GpuReady : 下一帧重绘并上传干净 UI
+
+    GpuReady --> Backoff : Timeout / Occluded (-> Unavailable)
+    Backoff --> GpuReady : 曝光恢复或 250ms 退避到期
 ```
 
 ### 1.3 内置 6 阶段帧性能剖析器（`Profiler`）
@@ -282,10 +291,10 @@ flowchart TD
 ### 3.3 字形图集装箱与整页 LRU 淘汰（`atlas.rs`）
 
 GPU 文本路径需要把光栅化掩码打包进 `texture_2d_array`（默认单页 `2048 × 2048`、`max_pages = 4` 的 `R8Unorm` 灰度图集，另预留 `1024 × 1024 × 1` 的 `Rgba8Unorm` 彩色图集）。`Atlas` 纯 CPU 记账、不依赖 `wgpu`：
-- **紧致裁剪**：`Bitmap::crop_mask` 剔除四周全 0 像素，仅把最小墨水包围盒（ink box）与偏移 `(off_x, off_y)` 写入图集，大幅提升打包密度并减少纹理上传字节。
+- **紧致裁剪与超页字形防御**：`Bitmap::crop_mask` 剔除四周全 0 像素，仅把最小墨水包围盒（ink box）与偏移 `(off_x, off_y)` 写入图集；`rasterize_gid` 限制像素尺寸 `<= 2048.0`，且 `GpuText` 在调用 `Atlas::insert` 前先校验 `Atlas::fits_page(w, h)`——任何超出单页物理尺寸的极端字形直接降级为空白（绝不误置 `starved = true` 触发无限清空重建循环）。
 - **Best-Fit 货架（Shelf）分配**：在最新页到最旧页中寻找能容纳 `(w, h)` 的最矮货架；若最矮货架高度浪费过大（`s.h > h + h / 2 + 1`）且页底还有空间，则新开一条刚好高 `h` 的货架。
 - **整页 LRU 回收与当帧保护**：当所有页均满且 `pages.len() == max_pages` 时，`evict_lru_page` 仅在 `p.last_used < self.frame` 的页中选择 `last_used` 最小者整页清空并置 `evicted = true`——**绝不淘汰本帧已被引用过的页**。若本帧工作集大到所有页均已被使用（`insert` 返回 `None`），`GpuText` 会置 `starved = true`。
-- **同步重绘防闪烁**：每帧结束前，`render_tabbed_with_cmd` 检查 `g.take_stale()`（涵盖 `evicted`、`starved`、`grow_cap`）。一旦触发，**在提交 GPU 之前当场执行一次同步全量重建**（若因 `starved` 则在 `begin_rebuild` 中先清空图集；若因 `grow_cap` 则将每列实例配额 `cap_per_col` 步进 `+2` 直至上限 `16`），从而彻底杜绝一帧缺字或截断闪烁。
+- **同步重绘防闪烁与无短路标志排空**：每帧结束前，`render_tabbed_with_cmd` 检查 `g.take_stale()`（采用按位或 `evicted | c_evicted | starved | grow` 无短路一次性排空全部四个陈旧标志，防止残留标志误触发下一帧多余重建）。一旦触发，**在提交 GPU 之前当场执行一次同步全量重建**（若因 `starved` 则在 `begin_rebuild` 中先清空图集；`grow_cap` 仅在 `cap_per_col < 16` 尚未触顶时置位，将每列实例配额步进 `+2` 直至硬上限 `16`），从而彻底杜绝缺字闪烁与触顶后的空转重绘。
 
 ```mermaid
 flowchart TD
@@ -312,7 +321,7 @@ flowchart TD
     end
 
     Raster --> R1
-    Geo & Styled & FB & Box --> Crop["Bitmap::crop_mask 裁剪墨水框"]
+    Geo & Styled & FB & Box --> Crop["Bitmap::crop_mask 裁剪墨水框<br/>并校验 Atlas::fits_page(w, h)"]
     Crop --> Pack{"Page::alloc Best-Fit Shelf"}
     Pack -- 成功 --> PushUp["写入 pending: Vec Upload<br/>插入 map 并返回 AtlasEntry"]
     Pack -- 页满 --> NewPage{"pages.len < max_pages?"}
@@ -328,7 +337,7 @@ flowchart TD
 
 [gpu.rs](../../src/renderer/gpu.rs) 与 [gpu_text.rs](../../src/renderer/gpu_text.rs) 将整个终端窗口拆解为**终端文本层**、**CPU UI 层**和**全屏合成/特效层**三个清晰边界。这样设计的核心权衡在于：终端主体是高刷新率、规则网格化的海量字形，适合 GPU 实例化；而 30+ 开发者工具弹窗、Markdown 聊天侧栏、命令块工具栏、右键菜单与偏好设置面板是低频变化、布局复杂的 2D 矢量/文字界面，保留在 CPU `ui/kit` 中渲染并做按行差分上传，既免去了为所有工具重写两套渲染器的维护灾难，又能让高吞吐滚屏帧完全绕过 CPU UI 层。
 
-### 4.1 三阶段 GPU 管线与 Gamma 空间像素对齐
+### 4.1 三阶段 GPU 管线与跨后端 Gamma 空间像素对齐
 
 ```mermaid
 flowchart LR
@@ -345,12 +354,12 @@ flowchart LR
         direction TB
         Diff["diff_rows(ui, ui_prev)<br/>整片 SIMD memcmp 快路径<br/>+ 32-u32 分块扫描 + 脏矩形合并"]
         Conv["convert_row()<br/>0xTTRRGGBB → RGBA8 (a = 255 - TT)"]
-        UpUI["write_texture 脏矩形<br/>→ ui_tex (Rgba8UnormSrgb)"]
+        UpUI["write_texture 脏矩形<br/>→ ui_tex (Rgba8Unorm)"]
         Diff --> Conv --> UpUI
     end
 
-    TermTex[("term_tex<br/>Rgba8UnormSrgb<br/>(渲染与采样均用 Rgba8Unorm 视图)")]
-    UiTex[("ui_tex<br/>Rgba8UnormSrgb<br/>(采样用 Rgba8Unorm 视图)")]
+    TermTex[("term_tex<br/>Rgba8Unorm (view_formats: &[])")]
+    UiTex[("ui_tex<br/>Rgba8Unorm (view_formats: &[])")]
 
     DrawInst --> TermTex
     UpUI --> UiTex
@@ -371,11 +380,11 @@ flowchart LR
     Pass3 --> Swap[["Swapchain / Offscreen Target<br/>(PreMultiplied / PostMultiplied / Opaque)"]]
 ```
 
-**关键色彩空间与性能设计**：
-- **为何在 `Rgba8UnormSrgb` 纹理上创建 `Rgba8Unorm` 视图做混合？** CPU 渲染器是在 gamma 编码的 sRGB 字节上直接做整数线性插值（`blend`）。若 GPU 在线性空间混合字形覆盖率，细笔画抗锯齿观感会与 CPU 路径产生肉眼可见的粗细偏差。因此 `term_tex` 与 `ui_tex` 虽然格式是 `Rgba8UnormSrgb`，但 `term_render_view` 以及合成阶段的 `term_sample`/`ui_view` 均强制使用 `TERM_RENDER_FORMAT = Rgba8Unorm` 原始视图，让字形混合与图层叠加都在 gamma 空间完成，只在输出到 sRGB Swapchain（或进入 `FX_WGSL` 物理特效）时才做精确的 `srgb_to_linear` / `linear_to_srgb` 转换。
+**关键色彩空间、跨后端兼容与性能设计**：
+- **为何直接将 `term_tex` 与 `ui_tex` 声明为 `Rgba8Unorm`（`view_formats: &[]`）？** CPU 渲染器是在 gamma 编码的 sRGB 字节上直接做整数线性插值（`blend`）。若 GPU 在线性空间混合字形覆盖率，细笔画抗锯齿观感会与 CPU 路径产生肉眼可见的粗细偏差；而且在 Linux OpenGL/GLES 后端（`DownlevelFlags::VIEW_FORMATS == false`）上，无法在 `Rgba8UnormSrgb` 纹理上重解释 `Rgba8Unorm` 视图（会触发 `wgpu` 校验错误导致黑屏）。直接以 `TERM_RENDER_FORMAT = Rgba8Unorm`（`view_formats: &[]`）创建两张中间纹理，既实现了 Metal / Vulkan / OpenGL 全后端原生零重解释兼容，又让字形混合与图层叠加全部在 gamma 空间与 CPU 100% 像素级对齐，仅在最终输出到 sRGB Swapchain（或进入 `FX_WGSL` 物理特效）时才做精确的 `srgb_to_linear` / `linear_to_srgb` 转换。
 - **单次 Staging Buffer 批量上传**：`sync_instances` 不对每个脏行单独调用 `queue.write_buffer`（驱动开销大），而是把所有脏槽位的 `Inst`（28 B/个，旧尾部用全 0 退化四边形清零）紧凑拼进 CPU `staging` 字节缓冲，执行**唯一一次** `queue.write_buffer(stage_buf, 0, &self.staging)`，再在 `CommandEncoder` 里录制若干 `copy_buffer_to_buffer` 到主顶点缓冲 `inst_buf` 的各槽位偏移。
 - **每窗格硬件 Scissor 裁剪**：`TEXT_WGSL` 渲染时按 `GpuText::pane_scissors()` 逐窗格调用 `pass.set_scissor_rect(sx, sy, sw, sh)` 后再 `pass.draw(0..6, start..end)`，确保宽 CJK 字符或跨格连字的溢出墨水绝不会越界污染相邻分屏。
-- **单行 4 Pass 实例化顺序**（[gpu_text.rs](../../src/renderer/gpu_text.rs) `gpu_build_row`）：① 整行底色 + 水平合并的连续同色单元格背景 + 选区尾部 + 光标形状；② 普通字形 + 整形连字 + 组合变音符（`KIND_MASK`，`TEXT_WGSL` 用 `textureLoad` 1:1 采样，绝不插值糊字）；③ 下划线/删除线/上划线与 OSC 8 / URL 虚线；④ 搜索匹配半透明高亮。
+- **单行 4 Pass 实例化顺序**（[gpu_text.rs](../../src/renderer/gpu_text.rs) `gpu_build_row`）：① 整行底色 + 水平合并的连续同色单元格背景 + 选区尾部 + 光标形状；② 普通字形 + 整形连字 + 组合变音符（`KIND_MASK`，`TEXT_WGSL` 用 `textureLoad` 1:1 采样，绝不插值糊字）；③ 下划线/删除线/上划线与 OSC 8 / URL 虚线；④ 搜索匹配半透明高亮（CPU 与 GPU 双路径共用 `Renderer::set_highlights` + `hl_row_hash`）。
 
 ### 4.2 GPU 核心资源类图
 
@@ -560,9 +569,9 @@ flowchart TD
 基于 Shell Integration（OSC 133 `A/B/C/D`）记录的 `terminal.blocks`，[blocks_ui/](../../src/blocks_ui/mod.rs) 提供了左侧状态槽条、命令头耗时/退出码 Chip、失败红底纹、折叠/展开长输出、选中块与悬浮快捷工具栏。
 
 其架构最核心的解耦原则是**“视图折叠进模型，视觉装饰走叠加层”**：
-- **折叠视图（[view.rs](../../src/blocks_ui/view.rs)）**：当存在已结束且处于 `collapsed` 状态的命令块时，`folded_view(terminal)` 调用纯函数 `build_view(total, rows, scroll_offset, &folds)`，从当前视口底端 `total - scroll_offset` **自底向上**回溯构造 `Vec<ViewRow>`——遇到被折叠块的输出区间 `start..=end`，将其原子性地压缩为单行 `ViewRow::Folded { block, start, hidden }`（渲染为斜体淡色占位符 `▸ N lines hidden`），并在视口顶部多拉入若干更早的历史行填满窗格。**因为底部锚点不动，折叠历史块绝不会导致正在输入的实时光标跳动。** 渲染器只需消费 `FoldedView::cell_rows`，行哈希自动适配，脏区机制无需任何特殊分支。
+- **折叠视图与视觉滚动条映射（[view.rs](../../src/blocks_ui/view.rs)）**：当存在已结束且处于 `collapsed` 状态的命令块时，`folded_view(terminal)` 调用纯函数 `build_view(total, rows, scroll_offset, &folds)`，从当前视口底端 `total - scroll_offset` **自底向上**回溯构造 `Vec<ViewRow>`——遇到被折叠块的输出区间 `start..=end`，将其原子性地压缩为单行 `ViewRow::Folded { block, start, hidden }`（渲染为斜体淡色占位符 `▸ N lines hidden`），并在视口顶部多拉入若干更早的历史行填满窗格。**因为底部锚点不动，折叠历史块绝不会导致正在输入的实时光标跳动。** 同时，覆盖滚动条与鼠标拖拽/轨道翻页统一走 `visual_total_rows`、`raw_to_visual_offset` 与 `visual_to_raw_offset` 视觉行换算，避免折叠上万行输出后滑块高度失真或拖动跳变。
 - **纯输出缓冲叠加层（[draw.rs](../../src/blocks_ui/draw.rs)）**：所有槽条、分隔线、Tint 淡底、Chip 与悬浮工具栏都在 `render_tabbed_with_cmd` 之后画在瞬态输出缓冲上，绝不写入 `self.back`。对于左边缘窗格，`gutter_room` 将 3 px（随 DPI 缩放）槽条居中画在窗口左内边距里；对于右侧分屏窗格，`gutter_room` 返回 `0` 使槽条紧贴 `rect.x`，彻底避开分屏拖拽热区（`divider_hit_tolerance`），确保右侧分屏槽条可点击。
-- **单一几何真源与防劫持键盘决策（[mod.rs](../../src/blocks_ui/mod.rs)）**：绘制、鼠标悬停、点击命中测试、选区与搜索全部共用 `pane_geom` / `pane_view` / `spans_of` / `toolbar_layout`。对于选中块，`decide_selected_key` 严格规定只有带主修饰键的组合（如 macOS `Cmd+Enter` 重跑、`Cmd+C` 复制输出、`Cmd+Shift+C` 复制命令）或 `Esc` 才会被消费；任何裸打字键（字母、回车、空格、退格）都会返回 `SelectedKeyDecision::DeselectAndPass`，立即取消块选中并把按键透传给 Shell，杜绝误触重跑命令的危险。
+- **HiDPI 单一几何真源与防劫持键盘决策（[mod.rs](../../src/blocks_ui/mod.rs)）**：绘制、鼠标悬停、点击命中测试、选区与搜索全部共用 `pane_geom` / `pane_view` / `spans_of` / `toolbar_layout_scaled`（按 `effective_scale` 留足右侧 HiDPI 覆盖滚动条避让宽度）。对于选中块，`decide_selected_key` 严格规定只有带主修饰键的组合（如 macOS `Cmd+Enter` 重跑、`Cmd+C` 复制输出、`Cmd+Shift+C` 复制命令）或 `Esc` 才会被消费；任何裸打字键（字母、回车、空格、退格）都会返回 `SelectedKeyDecision::DeselectAndPass`，立即取消块选中并把按键透传给 Shell，杜绝误触重跑命令的危险。
 
 ```mermaid
 flowchart LR
@@ -575,7 +584,7 @@ flowchart LR
         Folds["folds_of()<br/>提取已结束且 collapsed 的互不相交区间"]
         Build["build_view() 自底向上回溯<br/>产出 Vec ViewRow (Line | Folded)"]
         Spans["spans_of()<br/>连续视图行按 block 聚合为 Span"]
-        TB["toolbar_layout()<br/>计算 5 按钮像素热区<br/>(CopyCmd/CopyOutput/AskAi/Rerun/Collapse)"]
+        TB["toolbar_layout_scaled()<br/>计算 5 按钮像素热区并避让 HiDPI 滚动条<br/>(CopyCmd/CopyOutput/AskAi/Rerun/Collapse)"]
         Folds --> Build --> Spans --> TB
     end
 
@@ -606,7 +615,7 @@ flowchart LR
 ### 7.1 窗口几何区域划分
 
 整个 OS 窗口的像素区域由 [src/app/mod.rs](../../src/app/mod.rs) 的 `chrome_area_for(w, h)` 与 `content_area_for(w, h)` 作为**唯一真源**统一划分，渲染、鼠标命中测试、选区、IME 定位以及无头截图全部遵循同一套切分公式：
-- **顶部标签栏**：高度 `tab_bar_height() = cell_height + round(16 * scale_factor)`。宽度超过 `MIN_TAB_COLS = 12` 单元格阈值时，[tabbar.rs](../../src/ui/tabbar.rs) 的 `layout_scrolled_with_reserve` 自动在右侧为 MCP 连接指示胶囊预留空间，在左右溢出端按需显示 `‹` / `›` 滚动箭头，且不留死空白。
+- **顶部标签栏**：高度 `tab_bar_height() = cell_height + round(16 * scale_factor)`。宽度超过 `MIN_TAB_COLS = 12` 单元格阈值时，[tabbar.rs](../../src/ui/tabbar.rs) 的 `layout_scrolled_with_reserve`（由 `tabs::mcp_reserve_px` 统一供给渲染、点击命中、横向滚动与双击重命名）自动在右侧为 MCP 连接指示胶囊预留空间，在左右溢出端按需显示 `‹` / `›` 滚动箭头，且不留死空白。
 - **底部 HUD 仪表盘**：开启时占用 `hud_h = cell_height * 3 + 20`。
 - **左侧 Mission Control Dock**：`agents::runtime::dock_w(app, w)`（内嵌浏览器开启时自动让位隐藏）。
 - **右侧停靠区**：最右侧可停靠 AI Chat 侧栏（`chat.dock_w(w)`），其左侧可并列内嵌浏览器（`BrowserLayout` 占据剩余区域右半，左侧 `terminal_w` 归终端）。
@@ -630,23 +639,23 @@ flowchart TD
 
 为了彻底消除 30+ 弹窗配色割裂与亮/暗主题可读性问题，[src/ui/kit/](../../src/ui/kit/mod.rs) 构建了纯 Rust 零外部依赖的 UI Kit：
 - **主题派生与 WCAG 对比度强制保证（[tokens.rs](../../src/ui/kit/tokens.rs)）**：`Tokens::new` / `Tokens::with_scale` 根据背景相对亮度 `luminance(theme.bg) < 0.4` 判定暗/亮模式，自动生成 4 级表面色（`bg` / `field` / `surface` / `surface_alt` / `elevated`）。所有前景文字经 `ensure_contrast(fg, surface, 7.0)` 迭代推向纯白/纯黑直至满足 WCAG AAA（7.0）；次级文字满足 3.6；强调色（取 `theme.cursor`，若色度 `chroma < 24` 则回退至色板蓝/青）满足 3.2；语义色 `danger`/`warning`/`success` 满足 AA（4.5）。
-- **抗锯齿 SDF 与透明兼容绘制（[draw.rs](../../src/ui/kit/draw.rs)）**：`fill_rrect_ex`、`stroke_rrect` 和 `shadow` 均基于精确圆角矩形有符号距离场 `rr_sdf`，阴影绘制自动跳过面板核心区避免无用计算；所有半透明像素通过 `blend_px` → `ui::blend_ui` 兼容 GPU UI 层的 `KEY` 透明通道。
+- **抗锯齿 SDF 与透明兼容绘制（[draw.rs](../../src/ui/kit/draw.rs) & [primitives.rs](../../src/ui/primitives.rs)）**：`fill_rrect_ex`、`stroke_rrect` 和 `shadow` 均基于精确圆角矩形有符号距离场 `rr_sdf`，阴影绘制自动跳过面板核心区避免无用计算；所有半透明像素（包括 `tabbar::draw_text` 与 `ui::dim_backdrop`）统一经 `ui::blend_ui`（内部钳制 `alpha <= 255`）处理，100% 兼容 GPU UI 层的 `KEY` 透明通道。
 - **典型核心 UI 模块**：
   - **Toast 管理器（[toast.rs](../../src/ui/toast.rs)）**：`DEFAULT_TOAST_TTL = 2400ms`，按 `ToastSeverity` 优先级（`Info(0) < Success(1) < Warning(2) < Danger(3)`）防覆盖——高危安全警告在未过期前不会被普通 Info/Success 冲掉，低优先级消息暂存在 `pending` 槽，前一条过期后自动顶上，且 `tick()` 返回精确的 `next_deadline` 供事件循环零轮询休眠。
-  - **队列确认弹窗（[confirm.rs](../../src/ui/confirm.rs)）**：封装 `VecDeque<ConfirmRequest>` 覆盖 12 种关键审批（AI 云端同意、多行粘贴防护、SSH 主机密钥信任、MCP 命令执行审批、Git 回滚、关闭活跃窗口/标签/窗格等）。内置 **`ENTER_GUARD = 400ms`** 防护：弹窗刚出现 400 ms 内忽略 `Enter` 与数字快捷键，避免用户正在终端敲回车时误同意危险操作。
+  - **队列确认弹窗（[confirm.rs](../../src/ui/confirm.rs)）**：封装 `VecDeque<ConfirmRequest>` 覆盖 12 种关键审批（AI 云端同意、多行粘贴防护、SSH 主机密钥信任、MCP 命令执行审批、Git 回滚、关闭活跃窗口/标签/窗格等），同动作（如连按 `Cmd+Q` 或重复关窗请求）自动去重避免队列叠罗汉，且内置 **`ENTER_GUARD = 400ms`** 防护：弹窗刚出现 400 ms 内忽略 `Enter` 与数字快捷键，避免用户正在终端敲回车时误同意危险操作。
   - **偏好设置面板（[preferences.rs](../../src/ui/preferences.rs)）**：渲染时将计算出的标签页与行按钮几何缓存进 `RefCell<PrefsLayout>`，使鼠标悬停/点击命中与渲染像素绝对一致；打开时通过 `sync_from_config` 与实时配置、快捷键表和当前渲染器名同步。
   - **原生菜单栏（[menubar.rs](../../src/ui/menubar.rs)）**：基于 `muda` 构建平台原生菜单，并在 `set_gpu_effects(bool)` 时动态置灰 CPU 模式下不可用的特效菜单项；菜单点击回调经 `mpsc` 通道发送并调用 `wake::wake()` 唤醒主循环。
 
 ### 7.3 覆盖层绘制 Z-Order 与输入拦截分层
 
-渲染顺序（[lifecycle.rs](../../src/app/lifecycle.rs) `paint_frame_into_buffer`）与输入拦截顺序（[overlays.rs](../../src/app/overlays.rs) `OverlayLayer`）严格对齐（越晚绘制视觉越靠前，输入拦截越优先）：
+渲染顺序（[lifecycle.rs](../../src/app/lifecycle.rs) `paint_frame_into_buffer`）与输入拦截顺序（[overlays.rs](../../src/app/overlays.rs) `OverlayLayer`）严格对齐（`FullOverlay` 通过 `overlays::active_modal(app)` 单路派发确保同一帧最多绘制一个主覆盖层，越晚绘制视觉越靠前，输入拦截越优先）：
 
 ```mermaid
 flowchart TB
     L6["Layer 6 (最顶层 · 严格阻塞模态)<br/>ConfirmModal > ExecPreview<br/>(不可点暗幕关闭 · 阻塞菜单栏 · 位于 Toast 之上)"]
     L5["Layer 5 (顶层反馈层)<br/>blocks_ui.toasts (ToastManager 底部居中提示)<br/>始终位于全部工具面板与菜单之上, 永不被遮挡"]
     L4["Layer 4 (瞬态浮层 · TransientPopover)<br/>TabContextMenu · ContextMenu · TabRename 内联框<br/>异步进度 Spinner Toast · 拖拽文件 Drop Overlay"]
-    L3["Layer 3 (互斥全覆盖面板 · FullOverlay + SshDialog/WebViewDialog)<br/>History · UiGallery · ObserverSummary · Welcome · TutorialPicker<br/>CommandPalette · WebViewDialog · SshDialog · Preferences<br/>Teaching · ErrorNotif · Regex · Port · SysInfo · PolicyLog · MCP<br/>Workflow · Review · ProcTree · NetMon · Docker · Heatmap · CI/CD · Git · Files · Compare · Search"]
+    L3["Layer 3 (互斥全覆盖面板 · active_modal 单路绘制 + SshDialog/WebViewDialog)<br/>History · UiGallery · ObserverSummary · Welcome · TutorialPicker<br/>CommandPalette · WebViewDialog · SshDialog · Preferences<br/>Teaching · ErrorNotif · Regex · Port · SysInfo · PolicyLog · MCP<br/>Workflow · Review · ProcTree · NetMon · Docker · Heatmap · CI/CD · Git · Files · Compare · Search"]
     L2["Layer 2 (停靠区与交互浮条)<br/>Browser Chrome · AI Chat Sidebar · Autocomplete Popup · 底部 HUD<br/>Inline AI (Cmd+K Popover / Fix Bar / NL Ghost) · 终端 IME 预编辑条"]
     L1["Layer 1 (窗格级语义叠加层)<br/>Agents Mission Control (Dock / 标签徽章 / 琥珀等待边框)<br/>Change Review 窗格右下摘要 Chip · blocks_ui (槽条 / Chip / 悬浮工具栏)"]
     L0["Layer 0 (基础渲染层)<br/>render_tabbed_with_cmd: 终端内容 + TabBar + 回滚胶囊 [offset/total]<br/>+ 失焦窗格暗化 (28%) + 分屏分割线 + 覆盖滚动条 + CPU 特效"]
@@ -660,14 +669,14 @@ flowchart TB
 
 ## 8. 无头截图管线（`screenshot/`）
 
-执行 `rift --screenshot <scene|all> --out <dir> [--width 1600] [--height 1000] [--theme rift-neon] [--font-size 24]` 时，[src/screenshot/](../../src/screenshot/mod.rs) 无需任何 OS 窗口、无需启动真实 Shell、无需录屏权限即可生成 26 个产品宣传与回归测试场景的高清 PNG。
+执行 `rift --screenshot <scene|all> --out <dir> [--width 1600] [--height 1000] [--theme rift-neon] [--font-size 24]` 时，[src/screenshot/](../../src/screenshot/mod.rs) 无需任何 OS 窗口、无需启动真实 Shell、无需录屏权限即可生成 26 个产品宣传与回归测试场景的高清 PNG（CLI 入口对 `--font-size`、`--width`、`--height` 均做有限性与下界校验，`Stage::new` 自动匹配 `2.0` Retina 缩放因子）。
 
 它的核心价值在于**“不伪造 UI，直接复用真实代码路径”**：
 - `Stage`（[scenes.rs](../../src/screenshot/scenes.rs)）镜像了 `App` 在 `redraw` 时读取的所有真实结构体（`WindowManager`、`Renderer`、`BlocksUi`、`InlineAi`、`ChatUi`、`AgentRegistry`、`Preferences`、`CommandPalette`、`ExecPreview`、`Hud`、`ToastManager` 等）。
 - 每个场景脚本用 [shell.rs](../../src/screenshot/shell.rs) 构造带 ANSI SGR 与 OSC 133 序列的字节流，喂给真实的 `Pane::scripted` VT 解析器。
 - `Stage::render()` 按照与 `app::lifecycle::redraw` 完全一致的图层顺序依次调用 `render_tabbed_with_cmd`、`blocks_ui::draw`、各停靠栏、面板、Toast 与弹窗，输出 `0x00RRGGBB` 应用帧缓冲。
 - 对于带视觉特效的场景（如 `effects-crt`），`Stage::render_final()` 在启用 `gpu` 特性时优先调用 `gpu::render_offscreen`（基于 `OffscreenGpu` 的真实 `FX_WGSL` 着色器 + `read_pixels()` 回读）；若 CI 环境无可用 GPU 适配器，则自动降级回 CPU `ShaderPipeline::apply`。
-- 最后，[frame.rs](../../src/screenshot/frame.rs) 用 `FrameGeom` 为应用缓冲套上仅截图专用的装饰（主题色径向渐变 + 抖动防色带背景、SDF 软阴影、macOS 圆角标题栏与红黄绿三色交通灯、`PropFont` 系统无衬线标题文字），并由手写的零依赖 [png.rs](../../src/screenshot/png.rs)（RGBA8 + 每行 Sub 滤波器 + `flate2` zlib 压缩）写出最终 PNG 文件。
+- 最后，[frame.rs](../../src/screenshot/frame.rs) 用 `FrameGeom` 为应用缓冲套上仅截图专用的装饰（主题色径向渐变 + 抖动防色带背景、SDF 软阴影、macOS 圆角标题栏与红黄绿三色交通灯、`PropFont` 系统无衬线标题文字并按合成粗体精确居中），并由手写的零依赖 [png.rs](../../src/screenshot/png.rs)（RGBA8 + 每行 Sub 滤波器 + `flate2` zlib 压缩）写出最终 PNG 文件。
 
 ```mermaid
 flowchart LR
@@ -689,15 +698,15 @@ flowchart LR
 ## 9. 关键不变量与易错点
 
 1. **禁止向 `Renderer::back` 写入任何瞬态视觉元素**：回滚胶囊 `[offset/total]`、分屏失焦暗化（`dim_unfocused_panes`）、分屏边框、覆盖滚动条、命令块装饰（`blocks_ui::draw`）以及 CPU 特效都**只能画在 `copy_frame` 之后的瞬态输出缓冲上**。若误画进 `self.back`，失焦暗化会逐帧叠加变黑，且 GPU 路径在回滚归零或关闭覆盖层后会产生永久幽灵残留。
-2. **所有读取目标像素做半透明混合的 UI 代码必须走 `ui::blend_ui`**：在 GPU 模式下，终端区域的 UI 缓冲像素携带 `KEY = 0xFF00_0000`。若新代码直接对 `buffer[idx]` 做 `(r * inv + ...)` 而忽略 `dst >> 24 != 0`，会把透明像素误当成不透明黑色混合，导致 GPU 终端文字被一块不透明黑框彻底遮死。
+2. **所有读取目标像素做半透明混合的 UI 代码必须走 `ui::blend_ui`**：在 GPU 模式下，终端区域的 UI 缓冲像素携带 `KEY = 0xFF00_0000`。若新代码（包括 `dim_backdrop` 或文字抗锯齿）直接对 `buffer[idx]` 做不透明混合而忽略 `dst >> 24 != 0`，会把透明像素误当成不透明黑色混合，导致 GPU 终端文字被一块不透明黑框彻底遮死。
 3. **修改 `ui_buf` 状态必须与 `has_dynamic_ui`、`chrome_sig` 和 `ui_dirty` 同步**：若新增一个画在 `ui_buf` 上的动态元素（例如角落徽章或动画条）却忘记把它加入 `lifecycle.rs::has_dynamic_ui`（或 `compute_frame_sigs` 的 `chrome_sig`），GPU 终端独占快路径 `render_terminal_only` 会跳过 UI 渲染与上传，导致该元素冻结或无法消失。
-4. **GPU Surface 获取失败后必须 `mark_ui_dirty()`**：当 `surface.get_current_texture()` 返回 `Outdated`/`Lost`/`Timeout`/`Occluded` 时，`sync_ui` 根本没有执行；调用方必须恢复 `ui_dirty = true` 并请求重绘，否则正在关闭的弹窗/Toast 会被下一帧的快路径跳过而卡在屏幕上。
+4. **GPU Surface 非 `Presented` 时必须区分 `Reconfigured` 与 `Unavailable`**：`Outdated`/`Lost`（`Reconfigured`）恢复 `mark_ui_dirty()` 并立即 `request_redraw()`；`Timeout`/`Occluded`（`Unavailable`）恢复 `mark_ui_dirty()` 并调用 `sched.note_unavailable()` 退避 250 ms，既防幽灵弹窗又防遮挡态 100% CPU 空转。
 5. **`FX_WGSL` / `TEXT_WGSL` 结构体布局必须与 Rust `#[repr(C)]` 字节级精确对齐**：`Inst` 固定 28 字节、`FxUniforms`（`Params`）固定 64 字节（且由 `gpu.rs` 单元测试用 `naga` 静态校验）。修改任意字段顺序或类型未同步更新 WGSL 会导致静默花屏或 wgpu 校验错误。
-6. **GPU 与 CPU 必须保持 Gamma 空间混合一致**：`term_tex` 与 `ui_tex` 虽声明为 `Rgba8UnormSrgb`，但渲染视图与合成采样视图必须保持 `Rgba8Unorm`，且 `TEXT_WGSL` 字形覆盖率阈值（`250.0 / 255.0`）须与 CPU `build_tile`（`>= 250`）一致。
-7. **图集页在当帧内永不可淘汰，且溢出必须同步重建**：`Atlas::evict_lru_page` 严格过滤 `p.last_used < self.frame`，滚屏复用行实例时（`shift_pane_rows`）必须同步调用 `atlas.touch_page()` 续期；当帧发生淘汰、`starved` 或 `grow_cap` 时，必须在呈现前完成同步重建。
-8. **命令块几何与滚动必须严格使用视图坐标系**：一旦有折叠块，终端屏幕行与绝对行号不再是线性平移。所有选区、搜索高亮、链接悬停与点击命中都必须经 `blocks_ui::view::pane_view` / `view_abs_rows` 映射，禁止直接用 `scrollback.len() + row - scroll_offset`。
-9. **Kitty 图像清除必须同步触发 `key_band` 清理**：因为 Kitty 图像像素被 blit 到 GPU 的 CPU UI 层中（`0x00RRGGBB`），即使当前帧 `has_placements()` 已变为 `false`，只要 `pane_had_images` 上一帧为 `true`，就必须回退完整 UI 路径执行 `key_band` 把对应行重新填回 `KEY | bg`，避免已删除图片残留。
-10. **模态确认必须保留 `ENTER_GUARD` 防误触**：通过 `ConfirmModal::push` 弹出的任何危险操作确认自动享有 400 ms `Enter`/数字键保护；不要绕过 `ConfirmModal` 自写无延迟回车确认弹窗。
+6. **GPU 与 CPU 必须保持跨后端 Gamma 空间混合一致**：`term_tex` 与 `ui_tex` 必须直接声明为 `Rgba8Unorm`（`view_formats: &[]`，兼容无视图重解释能力的 Linux OpenGL/GLES 后端），且 `TEXT_WGSL` 字形覆盖率阈值（`250.0 / 255.0`）须与 CPU `build_tile`（`>= 250`）一致。
+7. **图集页在当帧内永不可淘汰，且溢出必须有界同步重建**：`Atlas::evict_lru_page` 严格过滤 `p.last_used < self.frame`，滚屏复用行实例时（`shift_pane_rows`）必须同步调用 `atlas.touch_page()` 续期；超出单页尺寸的字形必须由 `Atlas::fits_page` 拦截；`take_stale` 必须用无短路按位或排空全部标志。
+8. **命令块几何与滚动条必须严格使用视图坐标系**：一旦有折叠块，终端屏幕行与绝对行号不再是线性平移。选区、搜索高亮、链接悬停、点击命中以及覆盖滚动条（`visual_total_rows` / `raw_to_visual_offset` / `visual_to_raw_offset`）都必须经 `blocks_ui::view` 映射，禁止直接用裸 `scroll_offset`。
+9. **Kitty 图像清除或上滚回滚必须同步触发整窗格 `key_band` 清理**：因为 Kitty 图像像素被 blit 到 GPU 的 CPU UI 层中（`0x00RRGGBB`），一旦当前帧图像不可见（删除图片或用户上滚进入回滚历史 `scroll_offset > 0`），只要 `had_gpu_images` 上一帧为 `true`，就必须对整块窗格全部可见行执行 `key_band` 重新填回 `KEY | bg`，彻底杜绝回滚时旧图片悬浮在历史文本上的残影。
+10. **模态确认必须保留去重与 `ENTER_GUARD` 防误触**：通过 `ConfirmModal` 弹出的任何危险操作确认自动享有同类去重与 400 ms `Enter`/数字键保护；不要绕过 `ConfirmModal` 自写无延迟回车确认弹窗。
 
 ---
 

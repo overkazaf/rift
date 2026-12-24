@@ -285,13 +285,13 @@ Also included: **Advisor** (second-opinion command risk review), **Teaching Mode
 Rift ships with **32 built-in developer tools** engineered so slow shells, network mounts, or hung subprocesses can never freeze the UI:
 
 - **Unified PGID-Timeout Background Runner (`src/tools/bg_cmd.rs`):** Every dev-tool command runs asynchronously in its own Unix process group (`process_group(0)`) with bounded concurrent stdout/stderr draining, single-flight generation deduplication, cooperative cancellation, and `SIGHUP → grace → SIGKILL` group teardown. Powers **Git Panel, CI/CD Panel, Docker Panel, Port Dashboard, SSH Tunnels, Process Tree, Network Monitor, System Info, HUD, and File Manager** — all wired to the active pane's live CWD and PID.
-- **Hardened SSH (`russh`):** Native `SSH_AUTH_SOCK` agent authentication, `~/.ssh/known_hosts` host-key verification (prompts on unknown keys, flags changed keys as MITM), and non-blocking I/O backpressure.
+- **Hardened SSH (`russh`):** Native `SSH_AUTH_SOCK` agent authentication, built-in OpenSSH `~/.ssh/known_hosts` host-key verification (`|1|` HMAC-SHA1, wildcards, `!negation`, `@revoked`, fail-closed on unreadable stores, `0700`/`0600` atomic learning), volatile password zeroization, and non-blocking I/O backpressure.
 - **WASM Plugin Sandboxing (`--features plugins`):** `wasmtime`-based plugin host hardened with fuel metering and strict memory bounds.
-- **MCP Server Hardening (`rift mcp`):** Zero-window safety, umask-free `0600` Unix socket bind, UID peer verification, 20 req/s per-client rate limiting, secret redaction on all reads, and `Preview-Then-Accept` gating on `run_command`.
-- **Atomic Persistence:** `config.toml` and `session.json` write to PID+sequence-unique temporary files followed by atomic `rename` (zero partial writes, zero multi-instance `.tmp` races), merging config edits while preserving comments and secrets.
+- **MCP Server Hardening (`rift mcp`):** Zero-window safety, umask-free `0600` Unix socket bind, bidirectional UID peer verification across server and client bridges, 20 req/s per-client rate limiting, secret redaction on all reads, and `Preview-Then-Accept` gating on `run_command`.
+- **Atomic Symlink-Preserving Persistence:** `config.toml` and `session.json` write to sibling PID+sequence-unique `0600` temporary files with `fsync` followed by atomic `rename` (preserving dotfile symlinks, comments, and secrets while preventing partial writes or multi-instance `.tmp` races).
 - **Rich Shell History (`Cmd+Y`):** Full `~/.zsh_history` un-metafy decoding alongside Fish and Bash history parsing.
 - **Private Rotated Audit Log (`Cmd+Shift+U`):** Written with `0600` permissions to `~/.config/rift/audit.log`, secret-redacted by default, and auto-rotated at 10 MiB (`audit.log.1`).
-- **URL Scheme Validation:** Strict scheme allowlisting before launching external or embedded browser URLs.
+- **URL Scheme Validation:** Strict `http`/`https` scheme allowlisting across smart URL launching and embedded WebView navigation guards.
 
 ---
 
@@ -313,7 +313,7 @@ args = ["mcp"]
 
 | Tool / Resource | Description |
 |---|---|
-| `list_panes` | Tabs and panes: id, title, cwd, running command, dimensions, focus |
+| `list_panes` | Tabs and panes: id, title, cwd, running command, detected coding agent, dimensions, focus |
 | `read_pane` | Last N rows (optional scrollback), ANSI stripped and secrets redacted |
 | `list_blocks` / `read_block` | Recent OSC 133 command blocks and block output (64 KB tail cap) |
 | `search_scrollback` | Case-insensitive search over redacted scrollback with surrounding lines |
@@ -509,7 +509,7 @@ Commercial-standard macOS and Linux defaults (defined in `src/app/keymap.rs`). O
 
 ## Architecture
 
-~114k lines of Rust across ~234 source files, compiling into a single native binary.
+~139k lines of Rust across 234 source files, compiling into a single native binary. See [`ARCHITECTURE.md`](ARCHITECTURE.md) and [`docs/architecture/`](docs/architecture/) for full subsystem architecture deep dives and diagrams.
 
 ```
 src/
