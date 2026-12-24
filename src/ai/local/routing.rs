@@ -61,19 +61,39 @@ pub fn is_local(c: &LlmConfig) -> bool {
     is_loopback_url(&c.api_url)
 }
 
+/// Strip a trailing `/v1/chat/completions`, `/api/chat`, or `/v1` suffix
+/// (case-insensitively) so configured chat URLs match discovered base URLs.
+fn strip_known_api_suffix(path: &str) -> &str {
+    let p = path.trim_end_matches('/');
+    let low = p.to_ascii_lowercase();
+    for suffix in ["/v1/chat/completions", "/api/chat", "/v1"] {
+        if low.ends_with(suffix) {
+            return p[..p.len() - suffix.len()].trim_end_matches('/');
+        }
+    }
+    p
+}
+
 /// Canonicalize an endpoint URL for equality comparison: lowercase scheme and
-/// host, trim trailing slashes, and map loopback aliases (`localhost`, `[::1]`)
-/// to `127.0.0.1` so `LlmConfig::default()` matches `default_probes()`.
+/// host, trim trailing slashes and standard API suffixes (`/v1`,
+/// `/v1/chat/completions`, `/api/chat`), and map all loopback aliases
+/// (`localhost`, `*.localhost`, `127.0.0.0/8`, `[::1]`, `[0:0:0:0:0:0:0:1]`,
+/// `[::ffff:127.0.0.1]`) to `127.0.0.1` so `LlmConfig` matches discovered bases.
 pub fn normalize_url(url: &str) -> String {
     let trimmed = url.trim().trim_end_matches('/');
     let (scheme, rest) = match trimmed.split_once("://") {
         Some((s, r)) => (Some(s.to_ascii_lowercase()), r),
         None => (None, trimmed),
     };
-    let (auth, path) = match rest.find(['/', '?', '#']) {
+    let (auth, tail) = match rest.find(['/', '?', '#']) {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, ""),
     };
+    let (raw_path, query_frag) = match tail.find(['?', '#']) {
+        Some(i) => (&tail[..i], &tail[i..]),
+        None => (tail, ""),
+    };
+    let clean_path = strip_known_api_suffix(raw_path);
     let (userinfo, hostport) = match auth.rsplit_once('@') {
         Some((u, hp)) => (Some(u), hp),
         None => (None, auth),
@@ -92,13 +112,28 @@ pub fn normalize_url(url: &str) -> String {
     } else {
         (hostport, "")
     };
-    let host_low = host.trim_end_matches('.').to_ascii_lowercase();
-    let canon_host = if host_low == "localhost" || host_low == "::1" || host_low == "127.0.0.1" {
+    let host_clean = host
+        .split('%')
+        .next()
+        .unwrap_or(host)
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let canon_host = if host_clean == "localhost" || host_clean.ends_with(".localhost") {
         "127.0.0.1".to_string()
-    } else if host_low.contains(':') {
-        format!("[{host_low}]")
+    } else if let Ok(ip) = host_clean.parse::<std::net::IpAddr>() {
+        let canon = ip.to_canonical();
+        if canon.is_loopback() {
+            "127.0.0.1".to_string()
+        } else {
+            match canon {
+                std::net::IpAddr::V4(v4) => v4.to_string(),
+                std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+            }
+        }
+    } else if host_clean.contains(':') {
+        format!("[{host_clean}]")
     } else {
-        host_low
+        host_clean
     };
     let mut out = String::with_capacity(trimmed.len());
     if let Some(s) = scheme {
@@ -111,7 +146,8 @@ pub fn normalize_url(url: &str) -> String {
     }
     out.push_str(&canon_host);
     out.push_str(port);
-    out.push_str(path.trim_end_matches('/'));
+    out.push_str(clean_path);
+    out.push_str(query_frag);
     out
 }
 
@@ -119,23 +155,39 @@ pub fn same_url(a: &str, b: &str) -> bool {
     normalize_url(a) == normalize_url(b)
 }
 
-/// The local model to use when `default` is not already an enabled local model:
-/// the user's last local selection if its server is still up AND still serves
-/// that model, else the first discovered server's default chat model.
+fn server_serves(servers: &[LocalServer], cfg: &LlmConfig) -> bool {
+    let want = cfg.model.trim();
+    servers
+        .iter()
+        .any(|s| same_url(&s.base_url, &cfg.api_url) && s.models.iter().any(|m| m == want))
+}
+
+fn is_stock_default_local(cfg: &LlmConfig) -> bool {
+    let stock = LlmConfig::default();
+    cfg.provider.trim().eq_ignore_ascii_case(&stock.provider)
+        && cfg.model.trim() == stock.model
+        && same_url(&cfg.api_url, &stock.api_url)
+}
+
+/// The local model to use: when `default` is an enabled local model, keep it if
+/// it is served by a discovered server, has an explicit non-default URL/model,
+/// or no servers were discovered; otherwise prefer the user's last live local
+/// selection or the first discovered server's default chat model.
 pub fn local_candidate(default: &LlmConfig, last_local: Option<&LlmConfig>, servers: &[LocalServer]) -> Option<LlmConfig> {
-    if default.enabled && is_local(default) {
+    if default.enabled
+        && is_local(default)
+        && (servers.is_empty() || server_serves(servers, default) || !is_stock_default_local(default))
+    {
         return Some(default.clone());
     }
     if let Some(l) = last_local {
-        if l.enabled
-            && servers
-                .iter()
-                .any(|s| same_url(&s.base_url, &l.api_url) && s.models.iter().any(|m| m == &l.model))
-        {
+        if l.enabled && server_serves(servers, l) {
             return Some(l.clone());
         }
     }
-    discovery::first_choice(servers).map(|c| c.to_config())
+    discovery::first_choice(servers)
+        .map(|c| c.to_config())
+        .or_else(|| (default.enabled && is_local(default)).then(|| default.clone()))
 }
 
 /// Pure routing decision. `None` = no eligible model: send nothing.
@@ -150,19 +202,19 @@ pub fn pick(
     let default_local = default.enabled && is_local(default);
     let default_cloud = default.enabled && !is_local(default);
     match pref {
-        // Unset: fix / # prefer local when available, everything else uses the default.
+        // Unset: fix / # prefer local when available, everything else uses the default
+        // (upgraded to `local` when `default` is an unserved stock local placeholder).
         None => match feature {
             Feature::Fix | Feature::Nl => local.cloned().or_else(|| Some(default.clone())),
+            _ if default_local && is_stock_default_local(default) => {
+                local.cloned().or_else(|| Some(default.clone()))
+            }
             _ => Some(default.clone()),
         },
         Some(Route::Default) => Some(default.clone()),
-        Some(Route::Local) => {
-            if default_local {
-                Some(default.clone())
-            } else {
-                local.cloned()
-            }
-        }
+        Some(Route::Local) => local
+            .cloned()
+            .or_else(|| default_local.then(|| default.clone())),
         Some(Route::Cloud) => {
             if default_cloud {
                 Some(default.clone())
@@ -277,5 +329,43 @@ mod tests {
             local_candidate(&cloud(), Some(&last_gone), std::slice::from_ref(&srv)).unwrap().model,
             "qwen2.5-coder:7b"
         );
+    }
+
+    #[test]
+    fn normalize_url_handles_canonical_loopback_ips_and_api_path_suffixes() {
+        assert!(same_url("http://[0:0:0:0:0:0:0:1]:11434/api/chat/", "http://127.0.0.1:11434"));
+        assert!(same_url("http://[::ffff:127.0.0.1]:1234/v1/chat/completions", "http://127.0.0.1:1234"));
+        assert!(same_url("http://localhost:1234/v1", "http://127.0.0.1:1234"));
+        assert!(same_url("http://127.0.1.1:8080/v1/", "http://ollama.localhost:8080"));
+        assert!(!same_url("http://[::ffff:192.168.1.5]:1234/v1", "http://127.0.0.1:1234"));
+    }
+
+    #[test]
+    fn enabled_stock_default_prefers_live_discovered_server_but_preserves_explicit_custom_local() {
+        let lm_studio = LocalServer {
+            kind: discovery::ServerKind::LmStudio,
+            base_url: "http://127.0.0.1:1234".into(),
+            models: vec!["qwen2.5-coder-7b".into()],
+        };
+        let stock_enabled = LlmConfig { enabled: true, ..LlmConfig::default() };
+
+        // Stock default (localhost:11434 / llama3.2) is NOT among discovered servers -> prefer live LM Studio.
+        let cand = local_candidate(&stock_enabled, None, std::slice::from_ref(&lm_studio)).unwrap();
+        assert_eq!(cand.model, "qwen2.5-coder-7b");
+        assert!(same_url(&cand.api_url, "http://127.0.0.1:1234"));
+
+        // `pick` also upgrades unserved stock default to the live discovered candidate.
+        let r = Routing { chat: Some(Route::Local), ..Routing::default() };
+        let picked = pick(Feature::Chat, &r, &stock_enabled, Some(&cand), None).unwrap();
+        assert_eq!(picked.model, "qwen2.5-coder-7b");
+
+        // When no servers were discovered, stock enabled default is still kept.
+        assert_eq!(local_candidate(&stock_enabled, None, &[]).unwrap().model, "llama3.2");
+
+        // Explicit non-default user config (custom port/model) is preserved even if not in discovered list.
+        let custom = cfg("http://localhost:8090/v1", "openai-compatible-local", "my-custom-vllm");
+        let kept = local_candidate(&custom, None, std::slice::from_ref(&lm_studio)).unwrap();
+        assert_eq!(kept.model, "my-custom-vllm");
+        assert_eq!(kept.api_url, "http://localhost:8090/v1");
     }
 }

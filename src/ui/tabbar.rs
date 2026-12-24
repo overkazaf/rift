@@ -145,7 +145,44 @@ pub fn ensure_tab_visible(
     cell_w: usize,
     scroll_offset: usize,
 ) -> usize {
-    let vp = layout_scrolled(total_w, tab_count, plus_w, cell_w, scroll_offset);
+    ensure_tab_visible_for(total_w, tab_count, plus_w, 0, active, cell_w, scroll_offset)
+}
+
+/// Adjust `scroll_offset` in place so `active` tab is guaranteed inside the
+/// visible range when `reserve_right` pixels are reserved on the right edge.
+#[allow(dead_code)]
+pub fn ensure_tab_visible_with_reserve(
+    buf_width: usize,
+    tab_count: usize,
+    active: usize,
+    cw: usize,
+    reserve_right: usize,
+    scroll_offset: &mut usize,
+) {
+    let plus_w = cw.max(1) * 4;
+    *scroll_offset = ensure_tab_visible_for(
+        buf_width,
+        tab_count,
+        plus_w,
+        reserve_right,
+        active,
+        cw,
+        *scroll_offset,
+    );
+}
+
+fn ensure_tab_visible_for(
+    total_w: usize,
+    tab_count: usize,
+    plus_w: usize,
+    reserve_right: usize,
+    active: usize,
+    cell_w: usize,
+    scroll_offset: usize,
+) -> usize {
+    let n = tab_count.max(1);
+    let active = active.min(n - 1);
+    let vp = layout_scrolled_with_reserve(total_w, n, plus_w, reserve_right, cell_w, scroll_offset);
     let vis = vp.visible_end.saturating_sub(vp.visible_start).max(1);
     if active < vp.visible_start {
         active
@@ -354,12 +391,8 @@ impl ChromeUi {
 // ── Drawing ─────────────────────────────────────────────────────────────
 
 #[inline]
-fn blend(color: Rgb, base: u32, cov: u32) -> u32 {
-    let inv = 255 - cov;
-    let r = (color.0 as u32 * cov + ((base >> 16) & 0xff) * inv) / 255;
-    let g = (color.1 as u32 * cov + ((base >> 8) & 0xff) * inv) / 255;
-    let b = (color.2 as u32 * cov + (base & 0xff) * inv) / 255;
-    (r << 16) | (g << 8) | b
+fn blend(fg: Rgb, base: u32, a: u32) -> u32 {
+    crate::ui::blend_ui(base, fg, a)
 }
 
 /// Draw `text` with one or two cells per char (CJK / emoji aware) at (x, y),
@@ -780,4 +813,24 @@ mod tests {
         assert_eq!(fit_title_ellipsized("终端标签管理", 5), ("终端\u{2026}".into(), 5));
         assert_eq!(fit_title_ellipsized("终端", 1), ("\u{2026}".into(), 1));
     }
+
+    #[test]
+    fn ensure_tab_visible_with_reserve_accounts_for_right_pill() {
+        let mut off = 0usize;
+        ensure_tab_visible_with_reserve(800, 10, 9, 10, 200, &mut off);
+        assert!(off > 0);
+        let vp = layout_scrolled_with_reserve(800, 10, 40, 200, 10, off);
+        assert!(vp.visible_start <= 9 && 9 < vp.visible_end);
+        ensure_tab_visible_with_reserve(800, 10, 1, 10, 200, &mut off);
+        assert!(off <= 1);
+    }
+
+    #[test]
+    fn tabbar_blend_preserves_gpu_ui_translucency() {
+        let px = blend((200, 100, 50), crate::ui::UI_TRANSPARENT, 128);
+        let top = px >> 24;
+        assert!(top > 0 && top < 0xff, "translucent base must stay translucent: {top:#x}");
+        assert_eq!(blend((200, 100, 50), crate::ui::UI_TRANSPARENT, 255), crate::ui::pack(200, 100, 50));
+    }
 }
+

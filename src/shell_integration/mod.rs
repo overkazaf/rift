@@ -74,16 +74,13 @@ pub fn install_scripts(dir: &Path) -> std::io::Result<()> {
 fn installed_dir() -> Option<PathBuf> {
     static CACHED: Mutex<Option<PathBuf>> = Mutex::new(None);
     let dir = shell_dir()?;
-    if let Ok(guard) = CACHED.lock() {
-        if guard.as_ref() == Some(&dir) {
-            return Some(dir);
-        }
+    let mut guard = CACHED.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref() == Some(&dir) {
+        return Some(dir);
     }
     match install_scripts(&dir) {
         Ok(()) => {
-            if let Ok(mut guard) = CACHED.lock() {
-                *guard = Some(dir.clone());
-            }
+            *guard = Some(dir.clone());
             Some(dir)
         }
         Err(e) => {
@@ -193,6 +190,39 @@ mod tests {
             FISH_INIT.contains("string replace") && FISH_INIT.contains("%2f"),
             "rift.fish must unescape %2F to / for OSC 7"
         );
+    }
+
+    #[test]
+    fn fish_escape_preserves_multiline_via_string_collect() {
+        assert!(
+            FISH_INIT.contains("string collect") && FISH_INIT.contains("\"$s\""),
+            "rift.fish __rift_escape must use string collect and quoted \"$s\""
+        );
+    }
+
+    #[test]
+    fn bash_and_zsh_scripts_preserve_pipestatus_and_resize_hooks() {
+        assert!(BASH_RC.contains("PIPESTATUS[@]"));
+        assert!(BASH_RC.contains("local LC_ALL=C"));
+        assert!(BASH_RC.contains("_rift_cmd_started=1"));
+        assert!(ZSH_HOOKS.contains("pipestatus"));
+        assert!(ZSH_HOOKS.contains("COLUMNS"));
+
+        // Verify bash syntax with `bash -n` when bash is available on the host.
+        let bash = ["/bin/bash", "/usr/bin/bash"]
+            .into_iter()
+            .find(|p| Path::new(p).exists());
+        if let Some(bash) = bash {
+            let dir = std::env::temp_dir().join(format!("rift-bash-check-{}", std::process::id()));
+            install_scripts(&dir).unwrap();
+            let st = std::process::Command::new(bash)
+                .arg("-n")
+                .arg(dir.join("bash").join("rift.bash"))
+                .status()
+                .expect("bash -n");
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(st.success(), "rift.bash failed syntax check");
+        }
     }
 
     #[test]

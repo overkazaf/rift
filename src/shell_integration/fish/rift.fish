@@ -7,18 +7,18 @@ set -q __rift_integration_loaded; and return 0
 set -g __rift_integration_loaded 1
 
 function __rift_escape
-    set -l s (string sub -l 8192 -- $argv[1])
-    set s (string replace -a '\\' '\\\\' -- $s)
-    set s (string replace -a ';' '\x3b' -- $s)
-    set s (string replace -a \n '\x0a' -- $s)
-    set s (string replace -a \r '\x0d' -- $s)
-    set s (string replace -a \e '\x1b' -- $s)
-    set s (string replace -a \a '\x07' -- $s)
-    printf '%s' $s
+    set -l s (string sub -l 8192 -- "$argv[1]" | string collect)
+    set s (string replace -a '\\' '\\\\' -- "$s" | string collect)
+    set s (string replace -a ';' '\x3b' -- "$s" | string collect)
+    set s (string replace -a \n '\x0a' -- "$s" | string collect)
+    set s (string replace -a \r '\x0d' -- "$s" | string collect)
+    set s (string replace -a \e '\x1b' -- "$s" | string collect)
+    set s (string replace -a \a '\x07' -- "$s" | string collect)
+    printf '%s' "$s"
 end
 
 function __rift_preexec_cmd --on-event fish_preexec
-    set -l esc (__rift_escape "$argv[1]")
+    set -l esc (__rift_escape "$argv[1]" | string collect)
     printf '\e]633;E;%s\a' "$esc"
 end
 

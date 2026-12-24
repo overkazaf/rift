@@ -211,8 +211,22 @@ fn clean_suggestion(raw: Option<&str>) -> Option<String> {
     })
 }
 
+const MAX_PARSE_INPUT: usize = 128 * 1024;
+
+fn cap_input(text: &str) -> &str {
+    if text.len() <= MAX_PARSE_INPUT {
+        return text;
+    }
+    let mut end = MAX_PARSE_INPUT;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 fn parse_review(text: &str) -> Result<AdvisorReview, String> {
     use super::chat::json::Json;
+    let text = cap_input(text);
 
     // Prefer the first valid JSON object parsed by `Json::parse` so prose
     // placeholders like `{path}` before the JSON never downgrade a `DANGER`
@@ -248,10 +262,12 @@ fn parse_review(text: &str) -> Result<AdvisorReview, String> {
 
     // Lenient fallback for slightly malformed JSON (e.g. trailing commas) from
     // small local models: look for a balanced `{...}` that carries review keys.
-    let json = find_balanced_objects(text)
-        .into_iter()
+    let balanced = find_balanced_objects(text);
+    let json = balanced
+        .iter()
+        .copied()
         .find(|cand| cand.contains("\"risk\"") || cand.contains("\"safe\""))
-        .or_else(|| extract_json_object(text))
+        .or_else(|| balanced.first().copied())
         .ok_or_else(|| format!("Advisor: no JSON object in response: {}", trunc(text, 150)))?;
 
     let risk_level = super::backend::extract_json_string(json, "risk")
@@ -287,37 +303,21 @@ fn parse_first_valid_json_object(text: &str) -> Option<super::chat::json::Json> 
     fallback
 }
 
-/// Yield every balanced `{...}` slice starting at each `{` in `text`,
-/// respecting JSON string literals.
+/// Yield every balanced `{...}` slice in `text` in a single `O(N)` pass using
+/// an explicit brace stack, respecting JSON string literals without quadratic
+/// rescanning on unclosed multi-KB brace runs.
 fn find_balanced_objects(text: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    for (start, ch) in text.char_indices() {
-        if ch != '{' {
-            continue;
-        }
-        if let Some(obj) = extract_json_object_at(&text[start..]) {
-            out.push(obj);
-        }
-    }
-    out
-}
-
-/// Find the first balanced `{...}` object in `text`, ignoring braces inside
-/// string literals.
-fn extract_json_object(text: &str) -> Option<&str> {
-    let start = text.find('{')?;
-    extract_json_object_at(&text[start..])
-}
-
-fn extract_json_object_at(rest: &str) -> Option<&str> {
-    if !rest.starts_with('{') {
-        return None;
-    }
-    let mut depth = 0i32;
+    let text = cap_input(text);
+    let mut stack: Vec<usize> = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut in_string = false;
     let mut escape = false;
-    let mut end = None;
-    for (i, c) in rest.char_indices() {
+    for (i, c) in text.char_indices() {
+        if c == '\n' || c == '\r' {
+            in_string = false;
+            escape = false;
+            continue;
+        }
         if in_string {
             if escape {
                 escape = false;
@@ -329,19 +329,18 @@ fn extract_json_object_at(rest: &str) -> Option<&str> {
             continue;
         }
         match c {
-            '"' => in_string = true,
-            '{' => depth += 1,
+            '"' if !stack.is_empty() => in_string = true,
+            '{' => stack.push(i),
             '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    end = Some(i + c.len_utf8());
-                    break;
+                if let Some(open) = stack.pop() {
+                    spans.push((open, i + c.len_utf8()));
                 }
             }
             _ => {}
         }
     }
-    end.map(|e| &rest[..e])
+    spans.sort_unstable_by_key(|&(open, _)| open);
+    spans.into_iter().map(|(s, e)| &text[s..e]).collect()
 }
 
 fn extract_bool(json: &str, key: &str) -> Option<bool> {
@@ -509,5 +508,17 @@ mod hygiene_tests {
         assert!(!adv.is_loading(), "disconnected worker must clear rx so UI stops spinning");
         assert!(adv.error.is_some(), "disconnect must surface an error");
         assert!(adv.review.is_none());
+    }
+
+    #[test]
+    fn find_balanced_objects_is_linear_on_pathological_unclosed_braces() {
+        let t0 = std::time::Instant::now();
+        let unclosed = "{".repeat(100_000);
+        assert!(find_balanced_objects(&unclosed).is_empty());
+        assert!(parse_review(&unclosed).is_err());
+
+        let unclosed_in_str = format!("{{\"{}", "{".repeat(100_000));
+        assert!(find_balanced_objects(&unclosed_in_str).is_empty());
+        assert!(t0.elapsed().as_secs() < 2);
     }
 }

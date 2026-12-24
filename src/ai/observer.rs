@@ -4,17 +4,35 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
 
-static OBSERVER_SAVE_NONCE: AtomicU64 = AtomicU64::new(0);
-static OBSERVER_WRITER: OnceLock<mpsc::Sender<(PathBuf, String)>> = OnceLock::new();
+enum WriterCmd {
+    Save(PathBuf, String),
+    Clear(PathBuf, mpsc::SyncSender<()>),
+    Flush(PathBuf, String, mpsc::SyncSender<()>),
+}
 
-fn observer_writer() -> &'static mpsc::Sender<(PathBuf, String)> {
+static OBSERVER_SAVE_NONCE: AtomicU64 = AtomicU64::new(0);
+static OBSERVER_WRITER: OnceLock<mpsc::Sender<WriterCmd>> = OnceLock::new();
+
+fn observer_writer() -> &'static mpsc::Sender<WriterCmd> {
     OBSERVER_WRITER.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<(PathBuf, String)>();
+        let (tx, rx) = mpsc::channel::<WriterCmd>();
         let _ = std::thread::Builder::new()
             .name("observer-save".into())
             .spawn(move || {
-                while let Ok((dir, data)) = rx.recv() {
-                    let _ = write_stats_atomic(&dir, &data);
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        WriterCmd::Save(dir, data) => {
+                            let _ = write_stats_atomic(&dir, &data);
+                        }
+                        WriterCmd::Clear(dir, ack) => {
+                            let _ = std::fs::remove_dir_all(&dir);
+                            let _ = ack.send(());
+                        }
+                        WriterCmd::Flush(dir, data, ack) => {
+                            let _ = write_stats_atomic(&dir, &data);
+                            let _ = ack.send(());
+                        }
+                    }
                 }
             });
         tx
@@ -23,7 +41,7 @@ fn observer_writer() -> &'static mpsc::Sender<(PathBuf, String)> {
 
 fn write_stats_atomic(dir: &Path, data: &str) -> std::io::Result<()> {
     use std::io::Write;
-    std::fs::create_dir_all(dir)?;
+    crate::ai::profile::ensure_private_dir(dir)?;
     let path = dir.join("stats.txt");
     let nonce = OBSERVER_SAVE_NONCE.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!(".stats.txt.tmp.{}.{nonce}", std::process::id()));
@@ -36,6 +54,11 @@ fn write_stats_atomic(dir: &Path, data: &str) -> std::io::Result<()> {
             opts.mode(0o600);
         }
         let mut f = opts.open(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
         f.write_all(data.as_bytes())?;
         f.flush()?;
         drop(f);
@@ -83,7 +106,7 @@ const TRANSPARENT_WRAPPERS: &[&str] = &["command", "time", "nohup", "exec", "bui
 
 /// Extract the effective program basename, skipping leading `VAR=val` env
 /// assignments, transparent wrappers, and directory prefixes (`/usr/bin/sudo` -> `sudo`).
-fn extract_command_name(command: &str) -> Option<String> {
+pub(crate) fn extract_command_name(command: &str) -> Option<String> {
     let mut after_wrapper = false;
     for word in command.split_whitespace() {
         let is_assign = word.split_once('=').is_some_and(|(k, _)| {
@@ -96,6 +119,10 @@ fn extract_command_name(command: &str) -> Option<String> {
         }
         if after_wrapper && word.starts_with('-') {
             continue;
+        }
+        // Reject raw URLs or redacted secret tokens pasted directly at the prompt.
+        if word.contains("://") || word.contains("[REDACTED") {
+            return None;
         }
         let base = word.rsplit('/').next().unwrap_or(word);
         let clean = sanitize_key(base);
@@ -143,13 +170,12 @@ pub struct Observer {
     data_dir: PathBuf,
     last_save: Instant,
     save_interval: Duration,
+    dirty: bool,
 }
 
 impl Observer {
     pub fn new() -> Self {
-        let data_dir = dirs::home_dir()
-            .unwrap_or_default()
-            .join(".config/rift/observer");
+        let data_dir = crate::ai::profile::rift_config_dir().join("observer");
         Self::new_in(data_dir)
     }
 
@@ -170,6 +196,7 @@ impl Observer {
             data_dir,
             last_save: Instant::now(),
             save_interval: Duration::from_secs(300),
+            dirty: false,
         };
         obs.load();
         obs
@@ -177,6 +204,9 @@ impl Observer {
 
     pub fn toggle(&mut self) {
         self.enabled = !self.enabled;
+        if !self.enabled && self.dirty {
+            self.save();
+        }
         log::info!("AI Observer: {}", if self.enabled { "ON" } else { "OFF" });
     }
 
@@ -223,6 +253,7 @@ impl Observer {
         if self.current_sequence.len() > 10 {
             self.current_sequence.remove(0);
         }
+        self.dirty = true;
 
         if self.last_save.elapsed() >= self.save_interval {
             self.save();
@@ -233,6 +264,7 @@ impl Observer {
     pub fn on_output(&mut self, line: &str) {
         if !self.enabled { return; }
         self.total_output_bytes += line.len() as u64;
+        self.dirty = true;
 
         if line.contains("error") || line.contains("Error") {
             let error_type = Self::classify_error(line);
@@ -249,6 +281,7 @@ impl Observer {
         }
         self.current_dir = clean.clone();
         *self.project_dirs.entry(clean).or_insert(0) += 1;
+        self.dirty = true;
     }
 
     /// Generate a human-readable summary of observed patterns.
@@ -304,7 +337,8 @@ impl Observer {
         )
     }
 
-    /// Delete all collected data.
+    /// Delete all collected data, serialized behind any in-flight background save
+    /// so `OBSERVER_WRITER` cannot recreate deleted files after `clear_all_data` returns.
     pub fn clear_all_data(&mut self) {
         self.command_freq.clear();
         self.command_sequences.clear();
@@ -316,9 +350,34 @@ impl Observer {
         self.common_errors.clear();
         self.project_dirs.clear();
         self.total_output_bytes = 0;
-        let _ = std::fs::remove_dir_all(&self.data_dir);
+        self.dirty = false;
+
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if observer_writer().send(WriterCmd::Clear(self.data_dir.clone(), ack_tx)).is_err()
+            || ack_rx.recv_timeout(Duration::from_secs(2)).is_err()
+        {
+            let _ = std::fs::remove_dir_all(&self.data_dir);
+        }
         log::info!("AI Observer: all data cleared");
     }
+
+    /// Synchronously flush any unsaved observer stats to disk (e.g. on clean exit).
+    pub fn flush_on_exit(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        self.last_save = Instant::now();
+        let data = self.serialize_stats();
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if observer_writer().send(WriterCmd::Flush(self.data_dir.clone(), data.clone(), ack_tx)).is_ok()
+            && ack_rx.recv_timeout(Duration::from_secs(2)).is_ok()
+        {
+            return;
+        }
+        let _ = write_stats_atomic(&self.data_dir, &data);
+    }
+    // Note: `Drop` (below) calls `flush_on_exit()` in non-test builds.
 
     /// Transparency: list exactly what data is stored.
     pub fn data_inventory(&self) -> Vec<String> {
@@ -338,7 +397,7 @@ impl Observer {
 
     // ── Private ──
 
-    fn is_sensitive_command(cmd: &str) -> bool {
+    pub(crate) fn is_sensitive_command(cmd: &str) -> bool {
         matches!(cmd,
             "sudo" | "passwd" | "ssh-keygen" | "gpg" | "openssl" |
             "mysql" | "psql" | "mongo" | "redis-cli" |
@@ -400,13 +459,15 @@ impl Observer {
     }
 
     fn save(&mut self) {
+        self.dirty = false;
         self.last_save = Instant::now();
         let data = self.serialize_stats();
-        let _ = observer_writer().send((self.data_dir.clone(), data));
+        let _ = observer_writer().send(WriterCmd::Save(self.data_dir.clone(), data));
     }
 
     #[cfg(test)]
     fn save_sync(&mut self) -> std::io::Result<()> {
+        self.dirty = false;
         self.last_save = Instant::now();
         let data = self.serialize_stats();
         write_stats_atomic(&self.data_dir, &data)
@@ -474,6 +535,13 @@ impl Observer {
             self.daily_commands = 0;
         }
         self.daily_date = today.to_string();
+    }
+}
+
+#[cfg(not(test))]
+impl Drop for Observer {
+    fn drop(&mut self) {
+        self.flush_on_exit();
     }
 }
 
@@ -565,6 +633,34 @@ mod tests {
         next_day.load_for_date("2025-01-02");
         assert_eq!(next_day.daily_commands, 0);
         assert_eq!(next_day.daily_date, "2025-01-02");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_all_data_serializes_behind_background_saves_and_flush_on_exit_works() {
+        let dir = std::env::temp_dir().join(format!("rift-obs-clear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut obs = Observer::new_in(dir.clone());
+        obs.enabled = true;
+
+        // Queue several async saves and immediately clear_all_data(): the clear must win.
+        for _ in 0..5 {
+            obs.on_command("cargo build");
+            obs.save();
+        }
+        obs.clear_all_data();
+        assert!(!dir.exists(), "clear_all_data must remove dir after all prior queued saves finish");
+
+        // flush_on_exit when clean must NOT recreate deleted data_dir.
+        obs.flush_on_exit();
+        assert!(!dir.exists());
+
+        // Recording new activity marks dirty and flush_on_exit persists it synchronously.
+        obs.on_command("rg pattern");
+        obs.flush_on_exit();
+        let reloaded = Observer::new_in(dir.clone());
+        assert_eq!(reloaded.command_freq.get("rg"), Some(&1));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1212,7 +1212,7 @@ mod tests {
         each_theme("agents-dock", |b, w, h, f, t| {
             let dock = Rect::new(0, 40, ui::dock_width(w, f.cell_width), h - 40);
             draw_dock(b, w, h, f, t, dock, &r, &mut ui, now, 0.3, "");
-            ui::draw_tab_badges(b, w, h, f, t, 40, &r, 0, 3, 0.3);
+            ui::draw_tab_badges(b, w, h, f, t, 40, &r, 0, 3, 0, 0, 0.3);
             ui::draw_attention_borders(b, w, h, &[Rect::new(dock.right() + 4, 44, 400, 300)], t, 2, 0.3);
             assert!(ui.hits.iter().any(|(_, h)| matches!(h, Hit::Answer { uid: 2, option: 0 })), "approve button is clickable");
             assert!(ui.hits.iter().any(|(_, h)| *h == Hit::Edge));

@@ -127,7 +127,7 @@ impl TeachingMode {
         let mut cx = Ctx::new(buffer, width, height, font, &tk);
 
         let lines: Vec<&str> = text.lines().take(6).collect();
-        let max_line_len = lines.iter().map(|l| l.chars().count()).max().unwrap_or(20);
+        let max_line_len = max_line_cells(&lines);
 
         let tip_w = ((max_line_len + 2) * tk.cw + 2 * tk.sp.md + 2 * tk.sp.sm).clamp(20 * tk.cw, (width / 2).max(20 * tk.cw)).min(width);
         let tip_h = lines.len().max(1) * tk.row_h + 2 * tk.sp.sm;
@@ -145,6 +145,14 @@ impl TeachingMode {
             cx.line_fit(inner.x + tk.sp.xs, inner.y + i * tk.row_h, inner.w.saturating_sub(2 * tk.sp.xs), line, c);
         }
     }
+}
+
+pub(crate) fn max_line_cells(lines: &[&str]) -> usize {
+    lines
+        .iter()
+        .map(|l| crate::ai::chat::markdown::str_cells(l))
+        .max()
+        .unwrap_or(20)
 }
 
 #[cfg(test)]
@@ -170,6 +178,14 @@ mod prompt_tests {
         assert!(!t.has_explanation());
         assert!(!t.explain_now("export TOKEN=abcdef123456", &crate::ai::LlmConfig::default()));
         assert!(t.has_explanation());
+    }
+
+    #[test]
+    fn popup_width_counts_cjk_wide_cells() {
+        assert_eq!(max_line_cells(&[]), 20);
+        assert_eq!(max_line_cells(&["abc"]), 3);
+        // 10 CJK ideographs occupy 20 terminal cells, not 10 chars.
+        assert_eq!(max_line_cells(&["short", "列出当前目录所有文件"]), 20);
     }
 }
 

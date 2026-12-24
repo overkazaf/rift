@@ -158,7 +158,7 @@ impl Heatmap {
         cx.line(x, ly, "Less", tk.text_muted);
         x += cx.tw("Less") + tk.sp.sm;
         for c in ramp {
-            cx.fill_rrect(Rect::new(x, ly + (tk.row_h - cell) / 2, cell, cell), tk.scale.max(1), c);
+            cx.fill_rrect(Rect::new(x, ly + tk.row_h.saturating_sub(cell) / 2, cell, cell), tk.scale.max(1), c);
             x += cell + gap;
         }
         x += tk.sp.sm;
@@ -248,5 +248,18 @@ mod qa_tests {
         let (data, max_count) = aggregate_daily_counts(&entries);
         assert_eq!(data.len(), 2);
         assert_eq!(max_count, 2);
+    }
+
+    #[test]
+    fn legend_does_not_underflow_when_cell_exceeds_row_height() {
+        let Some(mut font) = crate::ui::kit::gallery::qa::font() else { return };
+        font.cell_height = 4; // forces tk.row_h < cell (12 * scale)
+        let mut hm = Heatmap::new();
+        hm.visible = true;
+        hm.data = vec![("2026-01-01".into(), 5)];
+        hm.max_count = 5;
+        let theme = crate::config::Theme::rift_neon();
+        let mut buf = vec![0u32; 600 * 300];
+        hm.render(&mut buf, 600, 300, &mut font, &theme);
     }
 }

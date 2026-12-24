@@ -778,7 +778,8 @@ impl Terminal {
         if !attach {
             return false;
         }
-        if prev_extra.chars().count() < 16 {
+        let attached_to_cluster = prev_extra.chars().count() < 16;
+        if attached_to_cluster {
             let mut ne = prev_extra;
             ne.push(c);
             self.grid.rows[r][col].set_cluster(&ne);
@@ -788,31 +789,69 @@ impl Terminal {
                 let ulc = prev.underline_color();
                 self.record_local_extra(x, &ne, link, ulc);
             }
-            self.grid.mark_row_dirty(r);
+            self.grid.raise(r, (col + 1).min(self.cols));
         }
         // Emoji presentation (VS16) and regional-indicator pairs are wide.
         let widen = (c == '\u{fe0f}' && prev.c as u32 >= 0xA9) || ri;
-        if widen
-            && prev.c.width() == Some(1)
-            && !self.wrap_next
-            && r == self.cursor_row
-            && self.cursor_col == col + 1
-            && col + 1 < self.cols
-        {
-            let mut cont = prev;
-            cont.c = '\0';
-            cont.clear_cluster();
-            cont.set_wrap(false);
-            let cont_x = cont.extra_id();
-            self.grid.rows[r][col + 1] = cont;
-            if cont_x != 0 {
-                self.sync_local_extra_id(cont_x);
-            }
-            self.grid.raise(r, (col + 2).min(self.cols));
-            self.cursor_col += 1;
-            if self.cursor_col >= self.cols {
-                self.cursor_col = self.cols - 1;
-                self.wrap_next = true;
+        if attached_to_cluster && widen && prev.c.width() == Some(1) && r == self.cursor_row {
+            if !self.wrap_next && self.cursor_col == col + 1 && col + 1 < self.cols {
+                let mut cont = prev;
+                cont.c = '\0';
+                cont.clear_cluster();
+                cont.set_wrap(false);
+                let cont_x = cont.extra_id();
+                self.grid.rows[r][col + 1] = cont;
+                if col + 2 < self.cols
+                    && self.grid.rows[r][col + 2].c == '\0'
+                    && !self.grid.rows[r][col + 2].is_spacer()
+                {
+                    self.grid.rows[r][col + 2].c = ' ';
+                }
+                if cont_x != 0 {
+                    self.sync_local_extra_id(cont_x);
+                }
+                self.grid.raise(r, (col + 2).min(self.cols));
+                self.cursor_col += 1;
+                if self.cursor_col >= self.cols {
+                    self.cursor_col = self.cols - 1;
+                    self.wrap_next = true;
+                }
+            } else if self.wrap_next
+                && col + 1 == self.cols
+                && self.cursor_col == col
+                && self.autowrap
+                && self.cols >= 2
+            {
+                let mut moved = self.grid.rows[r][col];
+                moved.set_wrap(false);
+                let mut cont = prev;
+                cont.c = '\0';
+                cont.clear_cluster();
+                cont.set_wrap(false);
+                let cont_x = cont.extra_id();
+
+                self.wrap_next = false;
+                self.soft_wrap(true);
+                let nr = self.cursor_row;
+                self.grid.rows[nr][0] = moved;
+                self.grid.rows[nr][1] = cont;
+                if 2 < self.cols
+                    && self.grid.rows[nr][2].c == '\0'
+                    && !self.grid.rows[nr][2].is_spacer()
+                {
+                    self.grid.rows[nr][2].c = ' ';
+                }
+                if cont_x != 0 {
+                    self.sync_local_extra_id(cont_x);
+                }
+                self.grid.raise(nr, 2);
+                if self.cols == 2 {
+                    self.cursor_col = 1;
+                    self.wrap_next = true;
+                } else {
+                    self.cursor_col = 2;
+                    self.wrap_next = false;
+                }
             }
         }
         true
@@ -1180,7 +1219,7 @@ impl Terminal {
         let full_screen = top == 0 && bottom + 1 == self.rows;
         let blank = Cell::blank_with(self.fg, self.bg);
         let blank_is_default = blank.is_default_blank();
-        let keep_history = !self.using_alt_screen && self.max_scrollback > 0;
+        let keep_history = top == 0 && !self.using_alt_screen && self.max_scrollback > 0;
         self.grid.refresh_hints();
         for _ in 0..n {
             // Rotate the top row to the bottom: only the row headers move, the
@@ -1189,7 +1228,7 @@ impl Terminal {
             self.grid.hi[top..=bottom].rotate_left(1);
             self.grid.dirty_rows[top..=bottom].rotate_left(1);
             if !keep_history {
-                if !self.using_alt_screen {
+                if top == 0 && !self.using_alt_screen {
                     self.shift_top_lines(1);
                 }
                 self.grid.fill_row(bottom, blank);
@@ -1516,10 +1555,11 @@ impl Terminal {
 
     /// Feed one raw PTY byte to the out-of-band APC scanner. See [`ApcScan`]
     /// for why this has to happen outside of `vte`'s `Perform` callbacks.
-    /// Safe (and meant) to call on every byte unconditionally, independently
-    /// of also feeding the same byte to the `vte` parser — a well-formed
-    /// `ESC _ ... ST` run is a no-op as far as `vte`/`Perform` is concerned.
-    pub fn feed_apc_byte(&mut self, byte: u8) {
+    /// Returns `true` iff this byte was `0x07` (BEL) terminating an APC
+    /// string, so callers driving `vte::Parser` in parallel can feed a
+    /// synthetic `ESC \` to exit `vte`'s `SosPmApcString` state (which does
+    /// not treat `0x07` as a string terminator).
+    pub fn feed_apc_byte(&mut self, byte: u8) -> bool {
         const MAX_APC_LEN: usize = 64 * 1024 * 1024;
         // VT500/ECMA-48: CAN (0x18) and SUB (0x1a) immediately abort any in-flight
         // escape or control string (including APC).
@@ -1528,7 +1568,7 @@ impl Terminal {
                 self.clear_apc_buffer();
                 self.apc_scan = ApcScan::Idle;
             }
-            return;
+            return false;
         }
         match self.apc_scan {
             ApcScan::Idle => {
@@ -1536,22 +1576,30 @@ impl Terminal {
                     self.apc_scan = ApcScan::Esc;
                 }
             }
-            ApcScan::Esc => {
-                if byte == b'_' {
+            ApcScan::Esc => match byte {
+                b'_' => {
                     self.clear_apc_buffer();
                     self.apc_scan = ApcScan::Apc;
-                } else if byte == 0x1b {
-                    // Stay in Esc so `ESC ESC _` still introduces an APC string.
-                } else {
-                    self.apc_scan = ApcScan::Idle;
                 }
-            }
+                // Match `vte`'s `Escape` state: ESC, C0 controls (except CAN/SUB
+                // handled above), and DEL (0x7f) execute/ignore in place without
+                // leaving `Escape`.
+                0x00..=0x17 | 0x19 | 0x1b | 0x1c..=0x1f | 0x7f => {}
+                _ => self.apc_scan = ApcScan::Idle,
+            },
             ApcScan::Apc => match byte {
                 0x1b => self.apc_scan = ApcScan::ApcEsc,
-                // Lenient: accept BEL as a terminator too, in addition to ST.
+                // C1 ST (0x9c) terminates `SosPmApcString` natively in `vte`.
+                0x9c => {
+                    self.dispatch_apc();
+                    self.apc_scan = ApcScan::Idle;
+                }
+                // Lenient: accept BEL as a terminator too; signal caller so it
+                // can exit `vte`'s `SosPmApcString` with synthetic `ESC \`.
                 0x07 => {
                     self.dispatch_apc();
                     self.apc_scan = ApcScan::Idle;
+                    return true;
                 }
                 _ => {
                     if self.apc_buffer.len() < MAX_APC_LEN {
@@ -1559,25 +1607,29 @@ impl Terminal {
                     }
                 }
             },
-            ApcScan::ApcEsc => {
-                if byte == b'\\' {
+            ApcScan::ApcEsc => match byte {
+                b'\\' => {
                     self.dispatch_apc();
                     self.apc_scan = ApcScan::Idle;
-                } else if byte == b'_' {
+                }
+                b'_' => {
                     // Unterminated APC followed directly by a fresh `ESC _`.
                     self.clear_apc_buffer();
                     self.apc_scan = ApcScan::Apc;
-                } else if byte != 0x1b {
+                }
+                // Stay in `ApcEsc` across extra ESC or C0/DEL bytes, matching `vte`.
+                0x00..=0x17 | 0x19 | 0x1b | 0x1c..=0x1f | 0x7f => {}
+                _ => {
                     // Not a valid ST after all — abandon this APC string.
                     self.clear_apc_buffer();
                     self.apc_scan = ApcScan::Idle;
                 }
-                // else: a stray extra ESC — keep waiting for `\`.
-            }
+            },
         }
+        false
     }
 
-    fn clear_apc_buffer(&mut self) {
+    pub(super) fn clear_apc_buffer(&mut self) {
         const APC_RETAIN_CAP: usize = 64 * 1024;
         self.apc_buffer.clear();
         if self.apc_buffer.capacity() > APC_RETAIN_CAP {

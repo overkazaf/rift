@@ -148,7 +148,7 @@ impl DockerPanel {
                     if let Some(c) = self.containers.get(self.selected) {
                         let action = if c.running { "stop" } else { "start" };
                         return Some(DockerAction::RunCommand(format!(
-                            "docker {} {}",
+                            "docker {} -- {}",
                             action,
                             shell_quote(&c.name)
                         )));
@@ -160,7 +160,7 @@ impl DockerPanel {
                 if self.active_tab == 0 {
                     if let Some(c) = self.containers.get(self.selected) {
                         return Some(DockerAction::RunCommand(format!(
-                            "docker logs -f --tail 100 {}",
+                            "docker logs -f --tail 100 -- {}",
                             shell_quote(&c.name)
                         )));
                     }
@@ -369,7 +369,10 @@ fn parse_images(text: &str) -> Vec<DockerImage> {
 }
 
 fn shell_quote(s: &str) -> String {
-    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c)) {
+    if !s.is_empty()
+        && !s.starts_with('-')
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+    {
         s.to_string()
     } else {
         format!("'{}'", s.replace('\'', "'\\''"))
@@ -393,6 +396,49 @@ mod tests {
         assert_eq!(imgs.len(), 1);
         assert_eq!(imgs[0].repo, "nginx");
         assert_eq!(imgs[0].size, "187MB");
+    }
+
+    #[test]
+    fn shell_quote_and_actions_protect_leading_dash_and_metacharacters() {
+        assert_eq!(shell_quote("web_1.prod-a"), "web_1.prod-a");
+        assert_eq!(shell_quote("-flag"), "'-flag'");
+        assert_eq!(shell_quote("--help"), "'--help'");
+        assert_eq!(shell_quote(""), "''");
+        assert_eq!(shell_quote("a'b; rm -rf /"), "'a'\\''b; rm -rf /'");
+
+        let mut d = DockerPanel::new();
+        d.containers = vec![
+            Container {
+                id: "1".into(),
+                name: "-malicious".into(),
+                image: "alpine".into(),
+                status: "Up 1m".into(),
+                ports: String::new(),
+                running: true,
+            },
+            Container {
+                id: "2".into(),
+                name: "db_main".into(),
+                image: "postgres:16".into(),
+                status: "Exited (0)".into(),
+                ports: String::new(),
+                running: false,
+            },
+        ];
+
+        match d.handle_key(DockerKey::Char('s')) {
+            Some(DockerAction::RunCommand(cmd)) => assert_eq!(cmd, "docker stop -- '-malicious'"),
+            None => panic!("expected stop command"),
+        }
+        match d.handle_key(DockerKey::Char('l')) {
+            Some(DockerAction::RunCommand(cmd)) => assert_eq!(cmd, "docker logs -f --tail 100 -- '-malicious'"),
+            None => panic!("expected logs command"),
+        }
+        d.handle_key(DockerKey::Down);
+        match d.handle_key(DockerKey::Char('s')) {
+            Some(DockerAction::RunCommand(cmd)) => assert_eq!(cmd, "docker start -- db_main"),
+            None => panic!("expected start command"),
+        }
     }
 
     #[test]

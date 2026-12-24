@@ -12,10 +12,10 @@ impl<'a> AnsiHandler<'a> {
     }
 
     /// Feed one raw PTY byte to the Kitty graphics (APC) scanner, in
-    /// parallel with the normal `vte` feed in `Pane::process_output`. See
-    /// `Terminal::feed_apc_byte` for why this can't be done via `Perform`.
-    pub fn feed_apc_byte(&mut self, byte: u8) {
-        self.terminal.feed_apc_byte(byte);
+    /// parallel with the normal `vte` feed in `Pane::process_output`. Returns
+    /// `true` when `0x07` (BEL) just terminated an APC string.
+    pub fn feed_apc_byte(&mut self, byte: u8) -> bool {
+        self.terminal.feed_apc_byte(byte)
     }
 }
 
@@ -256,6 +256,7 @@ impl Perform for AnsiHandler<'_> {
                         c.c = 'E';
                     }
                 }
+                t.invalidate_scroll_shift();
                 t.set_cursor(0, 0);
             }
             return;

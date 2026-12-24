@@ -19,6 +19,14 @@ impl SshConfig {
     pub fn display_name(&self) -> String {
         format!("{}@{}:{}", self.user, self.host, self.port)
     }
+
+    /// Zeroize any in-memory plaintext password and shrink its heap buffer so
+    /// credentials do not linger in `SshConfig` for the session lifetime.
+    pub fn redact_secrets(&mut self) {
+        if let AuthMethod::Password(ref mut pw) = self.auth {
+            zeroize_string(pw);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -27,6 +35,26 @@ pub enum AuthMethod {
     Password(String),
     KeyFile(PathBuf),
     Agent,
+}
+
+impl Drop for AuthMethod {
+    fn drop(&mut self) {
+        if let AuthMethod::Password(ref mut pw) = self {
+            zeroize_string(pw);
+        }
+    }
+}
+
+fn zeroize_string(s: &mut String) {
+    // Safety: writing 0x00 bytes preserves UTF-8 validity; volatile writes +
+    // compiler_fence prevent dead-store elimination prior to deallocation.
+    let bytes = unsafe { s.as_bytes_mut() };
+    for b in bytes.iter_mut() {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    s.clear();
+    s.shrink_to_fit();
 }
 
 #[derive(Debug)]
@@ -112,7 +140,17 @@ impl SshPty {
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<SshCommand>();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), SshError>>(1);
 
-        let cfg = config.clone();
+        let stored_config = SshConfig {
+            host: config.host.clone(),
+            port: config.port,
+            user: config.user.clone(),
+            auth: match &config.auth {
+                AuthMethod::Password(_) => AuthMethod::Password(String::new()),
+                AuthMethod::KeyFile(p) => AuthMethod::KeyFile(p.clone()),
+                AuthMethod::Agent => AuthMethod::Agent,
+            },
+        };
+        let cfg = config;
         let awaiting = Arc::new(AtomicBool::new(false));
         let awaiting_t = awaiting.clone();
         let handle = thread::Builder::new()
@@ -154,7 +192,7 @@ impl SshPty {
                 cmd_tx,
                 data_rx: Mutex::new(data_rx),
                 status: SessionStatus::Connected,
-                config,
+                config: stored_config,
                 _thread: handle,
             }),
             Err(e) => Err(e),
@@ -181,6 +219,25 @@ impl Drop for SshPty {
 }
 
 // ── Async internals ──
+
+fn persist_trusted_host_key(
+    host: &str,
+    port: u16,
+    pk: &russh::keys::PublicKey,
+    path: Option<&std::path::Path>,
+) -> Result<(), String> {
+    match path {
+        Some(p) => known_hosts::learn(host, port, pk, p).map_err(|e| {
+            format!(
+                "could not record host key for {host}:{port} in {} ({e}). Connection refused.",
+                p.display()
+            )
+        }),
+        None => Err(format!(
+            "cannot record host key for {host}:{port}: HOME directory is unset. Connection refused."
+        )),
+    }
+}
 
 struct Handler {
     host: String,
@@ -262,14 +319,10 @@ impl russh::client::Handler for Handler {
                     let answer = tokio::time::timeout(PROMPT_TIMEOUT, rx).await;
                     awaiting.store(false, Ordering::Relaxed);
                     match answer {
-                        Ok(Ok(true)) => {
-                            if let Some(ref p) = path {
-                                if let Err(e) = known_hosts::learn(&host, port, &pk, p) {
-                                    log::warn!("SSH: could not record host key in {}: {e}", p.display());
-                                }
-                            }
-                            Ok(true)
-                        }
+                        Ok(Ok(true)) => match persist_trusted_host_key(&host, port, &pk, path.as_deref()) {
+                            Ok(()) => Ok(true),
+                            Err(msg) => refuse(msg),
+                        },
                         _ => refuse(format!("host key for {host}:{port} was not trusted. Connection cancelled.")),
                     }
                 }
@@ -298,7 +351,7 @@ async fn ssh_main(
 
 #[allow(clippy::too_many_arguments)]
 async fn ssh_run(
-    config: SshConfig,
+    mut config: SshConfig,
     cols: u16,
     rows: u16,
     data_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
@@ -329,34 +382,40 @@ async fn ssh_run(
     // Budget it to the same 30 s of network time the UI wait loop allows;
     // dropping the future aborts the attempt and frees both. Time spent in
     // the host-key prompt does not count (the user gets PROMPT_TIMEOUT).
-    let connect = russh::client::connect(ssh_cfg, (&*config.host, config.port), handler);
-    tokio::pin!(connect);
-    let tick = std::time::Duration::from_millis(250);
-    let mut waited = std::time::Duration::ZERO;
-    let mut handle = loop {
-        match tokio::time::timeout(tick, &mut connect).await {
-            Ok(result) => {
-                let handle = result.map_err(|e| {
-                    // A refused host key surfaces as a generic protocol error; show why.
-                    match refusal.lock().ok().and_then(|mut r| r.take()) {
-                        Some(reason) => SshError::Connection(reason),
-                        None => SshError::Connection(e.to_string()),
-                    }
-                });
-                break handle?;
-            }
-            Err(_) => {
-                if !awaiting.load(Ordering::Relaxed) {
-                    waited += tick;
+    let host_owned = config.host.clone();
+    let port = config.port;
+    let mut handle = {
+        let connect = russh::client::connect(ssh_cfg, (host_owned.as_str(), port), handler);
+        tokio::pin!(connect);
+        let tick = std::time::Duration::from_millis(250);
+        let mut waited = std::time::Duration::ZERO;
+        loop {
+            match tokio::time::timeout(tick, &mut connect).await {
+                Ok(result) => {
+                    let handle = result.map_err(|e| {
+                        // A refused host key surfaces as a generic protocol error; show why.
+                        match refusal.lock().ok().and_then(|mut r| r.take()) {
+                            Some(reason) => SshError::Connection(reason),
+                            None => SshError::Connection(e.to_string()),
+                        }
+                    });
+                    break handle?;
                 }
-                if waited >= std::time::Duration::from_secs(30) {
-                    return Err(SshError::Connection("connection timeout".into()));
+                Err(_) => {
+                    if !awaiting.load(Ordering::Relaxed) {
+                        waited += tick;
+                    }
+                    if waited >= std::time::Duration::from_secs(30) {
+                        return Err(SshError::Connection("connection timeout".into()));
+                    }
                 }
             }
         }
     };
 
-    authenticate(&mut handle, &config).await?;
+    let auth_res = authenticate(&mut handle, &config).await;
+    config.redact_secrets();
+    auth_res?;
     log::info!("SSH: authenticated as {}", config.user);
 
     let channel = handle
@@ -522,8 +581,21 @@ async fn auth_with_key(
 }
 
 fn default_key_paths() -> Vec<PathBuf> {
-    let home = dirs::home_dir().unwrap_or_default().join(".ssh");
-    vec![home.join("id_ed25519"), home.join("id_ecdsa"), home.join("id_rsa")]
+    default_key_paths_from_home(dirs::home_dir())
+}
+
+fn default_key_paths_from_home(home: Option<PathBuf>) -> Vec<PathBuf> {
+    let Some(ssh_dir) = home
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join(".ssh"))
+    else {
+        return Vec::new();
+    };
+    vec![
+        ssh_dir.join("id_ed25519"),
+        ssh_dir.join("id_ecdsa"),
+        ssh_dir.join("id_rsa"),
+    ]
 }
 
 #[cfg(test)]
@@ -574,5 +646,54 @@ mod tests {
             auth: AuthMethod::Agent,
         };
         assert_eq!(cfg.display_name(), "alice@example.com:2222");
+    }
+
+    #[test]
+    fn default_key_paths_returns_empty_when_home_missing_or_empty() {
+        assert!(default_key_paths_from_home(None).is_empty());
+        assert!(default_key_paths_from_home(Some(PathBuf::new())).is_empty());
+        let paths = default_key_paths_from_home(Some(PathBuf::from("/home/alice")));
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("/home/alice/.ssh/id_ed25519"),
+                PathBuf::from("/home/alice/.ssh/id_ecdsa"),
+                PathBuf::from("/home/alice/.ssh/id_rsa"),
+            ]
+        );
+        assert!(paths.iter().all(|p| p.is_absolute()));
+    }
+
+    #[test]
+    fn redact_secrets_zeroizes_and_clears_password_in_place() {
+        let mut cfg = SshConfig {
+            host: "example.com".into(),
+            port: 22,
+            user: "alice".into(),
+            auth: AuthMethod::Password("s3cr3t-p@ssw0rd!".into()),
+        };
+        cfg.redact_secrets();
+        match &cfg.auth {
+            AuthMethod::Password(pw) => {
+                assert!(pw.is_empty());
+                assert_eq!(pw.capacity(), 0);
+            }
+            _ => panic!("expected Password variant"),
+        }
+    }
+
+    #[test]
+    fn persist_trusted_host_key_fails_closed_when_learn_errors() {
+        let pk = russh::keys::parse_public_key_base64(
+            "AAAAC3NzaC1lZDI1NTE5AAAAIAosITxL2LkDCNXUgylBm4oj5v+6gHVNBvcE0qHeUmOn",
+        )
+        .unwrap();
+        assert!(persist_trusted_host_key("example.com", 22, &pk, None).is_err());
+
+        // Passing a directory as the target file path forces learn() to fail; must return Err.
+        let dir = std::env::temp_dir().join(format!("rift-ssh-learn-fail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(persist_trusted_host_key("example.com", 22, &pk, Some(&dir)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

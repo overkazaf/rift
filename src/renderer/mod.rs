@@ -1,6 +1,6 @@
 pub mod font;
 pub mod shape;
-mod cells;
+pub mod cells;
 #[cfg(any(feature = "gpu", test))]
 pub mod atlas;
 #[cfg(feature = "gpu")]
@@ -9,6 +9,8 @@ pub mod gpu;
 pub mod gpu_text;
 #[cfg(all(test, feature = "gpu"))]
 mod gpu_tests;
+
+pub use cells::HlRect;
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -410,6 +412,26 @@ fn detect_scroll_shift(old: &[u64], new: &[u64]) -> Option<isize> {
     (best_delta != 0).then_some(best_delta)
 }
 
+/// Visual `(visible_rows, scrollback_rows, scroll_offset)` for `t`'s scrollbar,
+/// collapsing folded command blocks into 1 placeholder row each.
+pub(crate) fn scrollbar_metrics(t: &Terminal) -> (usize, usize, usize) {
+    let folds = if t.is_alt_screen() || !t.blocks.osc_seen() {
+        Vec::new()
+    } else {
+        crate::blocks_ui::view::folds_of(&t.blocks)
+    };
+    if folds.is_empty() {
+        (t.rows, t.scrollback_len(), t.scroll_offset)
+    } else {
+        let raw_total = t.scrollback_len() + t.grid.len();
+        let vis_rows = t.rows.min(t.grid.len());
+        let vis_total = crate::blocks_ui::view::visual_total_rows(raw_total, &folds);
+        let vis_sb = vis_total.saturating_sub(vis_rows);
+        let vis_off = crate::blocks_ui::view::raw_to_visual_offset(raw_total, t.scroll_offset, &folds).min(vis_sb);
+        (vis_rows, vis_sb, vis_off)
+    }
+}
+
 const GID_CACHE_CAP: usize = 2048;
 
 /// Marker for "no damage cache" (external buffers, tests): every row is dirty.
@@ -495,10 +517,9 @@ pub struct Renderer {
     #[cfg(feature = "gpu")]
     redraw_requested: bool,
     /// Highlighted ranges (search matches) for the GPU path; they also
-    /// break ligature runs.
+    /// break ligature runs on both CPU and GPU paths.
     hl_pane: usize,
-    hl_rows: HashMap<usize, Vec<cells::HlRect>>,
-    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    hl_rows: HashMap<usize, Vec<HlRect>>,
     hl_hash: HashMap<usize, u64>,
     /// Glyph bitmaps of shaped (ligature) glyphs for the CPU path (bounded LRU).
     gid_cache: font::TwoGenCache<(usize, u16, u8), font::GidBitmap>,
@@ -613,13 +634,43 @@ impl Renderer {
     /// Re-initialize the font only when the resolved path or pixel size
     /// actually changed (eliminates redundant font reloads during startup).
     pub fn reinit_font_if_needed(&mut self, font_path: &str, font_size: f32) -> bool {
+        let clamped = if font_size.is_finite() {
+            font_size.clamp(4.0, 256.0)
+        } else {
+            14.0
+        };
         if self.font.primary_path() == std::path::Path::new(font_path)
-            && (self.font.font_size() - font_size).abs() < 0.01
+            && (self.font.font_size() - clamped).abs() < 0.01
         {
             return false;
         }
-        self.reinit_font(font_path, font_size);
+        self.reinit_font(font_path, clamped);
         true
+    }
+
+    /// Replace the highlight set (search matches) of `pane`.
+    /// Rows are repainted only if their highlights changed (and on the CPU
+    /// path when ligatures are enabled so ligatures split across matches).
+    #[allow(dead_code)]
+    pub fn set_highlights(&mut self, pane: usize, rects: Vec<HlRect>) {
+        self.hl_pane = pane;
+        self.hl_rows.clear();
+        self.hl_hash.clear();
+        for r in rects {
+            let h = self.hl_hash.entry(r.row).or_insert(0x4c1);
+            *h = mix(*h, (r.c0 as u64) << 32 | r.c1 as u64);
+            *h = mix(*h, u32::from_le_bytes(r.rgba) as u64);
+            self.hl_rows.entry(r.row).or_default().push(r);
+        }
+    }
+
+    /// Hash of the highlights on `row` of the pane being rendered (0 = none).
+    #[inline]
+    pub(super) fn hl_row_hash(&self, row: usize) -> u64 {
+        if self.cur_pane != self.hl_pane {
+            return 0;
+        }
+        self.hl_hash.get(&row).copied().unwrap_or(0)
     }
 
     /// Whether the CPU UI layer (tab bar, overlays, split chrome, scrollbar,
@@ -863,8 +914,10 @@ impl Renderer {
             csig = mix(csig, bar.alpha as u64);
             csig = mix(csig, bar.emphasized as u64);
             if let Some(pane) = active_tab.pane(bar.pane) {
-                csig = mix(csig, pane.terminal.scroll_offset as u64);
-                csig = mix(csig, pane.terminal.scrollback_len() as u64);
+                let (vis_rows, vis_sb, vis_off) = scrollbar_metrics(&pane.terminal);
+                csig = mix(csig, vis_rows as u64);
+                csig = mix(csig, vis_off as u64);
+                csig = mix(csig, vis_sb as u64);
             }
         }
         (sig, tsig, csig)
@@ -1113,7 +1166,8 @@ impl Renderer {
                 let t = &pane.terminal;
                 if !t.is_alt_screen() {
                     let scale = self.effective_scale();
-                    if let Some(th) = crate::ui::scrollbar::thumb_scaled(rect.height, t.rows, t.scrollback_len(), t.scroll_offset, scale) {
+                    let (vis_rows, vis_sb, vis_off) = scrollbar_metrics(t);
+                    if let Some(th) = crate::ui::scrollbar::thumb_scaled(rect.height, vis_rows, vis_sb, vis_off, scale) {
                         crate::ui::scrollbar::draw_scaled(buffer, w, *rect, cw, th, bar.alpha, bar.emphasized, self.theme.fg, scale);
                     }
                 }
@@ -1466,6 +1520,17 @@ impl Renderer {
                 self.sel_spans.push(span);
             }
         }
+        #[cfg(feature = "gpu")]
+        let gpu_paint = self.gpu_text_on();
+        #[cfg(not(feature = "gpu"))]
+        let gpu_paint = false;
+
+        #[cfg(feature = "gpu")]
+        let had_gpu_images = gpu_paint
+            && self.gpu.as_ref().is_some_and(|g| g.pane_had_images(key));
+        #[cfg(not(feature = "gpu"))]
+        let had_gpu_images = false;
+
         let sel_bits = rgb_bits(self.sel_bg);
         for row in 0..nrows {
             let cells = visible.row(row);
@@ -1498,10 +1563,11 @@ impl Renderer {
                     }
                 }
             }
-            #[cfg(feature = "gpu")]
-            {
+            if gpu_paint || self.ligatures {
                 let hl = self.hl_row_hash(row);
-                if hl != 0 { base_h = mix(base_h, hl); }
+                if hl != 0 {
+                    base_h = mix(base_h, hl);
+                }
             }
             let mut h = base_h;
             // Edge rows may carry pane-border pixels that interior rows don't.
@@ -1511,15 +1577,10 @@ impl Renderer {
             new_base.push(base_h);
         }
 
-        #[cfg(feature = "gpu")]
-        let gpu_paint = self.gpu_text_on();
-        #[cfg(not(feature = "gpu"))]
-        let gpu_paint = false;
-
         // ── Vertical scroll-shift reuse (CPU `copy_within` / GPU `RowSlot` shift) ──
         // Because the scrollback indicator is rendered strictly onto the transient
         // output buffer (never into `self.back`), every unchanged row is safe to shift.
-        if use_cache && !has_images && old_base.len() == nrows && nrows >= 4 {
+        if use_cache && !has_images && !had_gpu_images && old_base.len() == nrows && nrows >= 4 {
             let unshifted_clean = dirty.iter().filter(|d| !**d).count();
             if unshifted_clean < nrows {
                 if let Some(delta) = detect_scroll_shift(&old_base, &new_base) {
@@ -3585,4 +3646,25 @@ mod tests {
         assert_eq!(phase_after, 0);
         assert!(next > std::time::Instant::now());
     }
+
+    #[test]
+    fn scrollbar_metrics_reflect_collapsed_command_blocks() {
+        let mut t = Terminal::new(40, 10);
+        for _ in 0..90 {
+            t.scrollback.push_back(vec![Cell::default(); 40]);
+        }
+        // 100 raw lines total (90 scrollback + 10 grid); block output spans 20..=69 (50 lines).
+        t.blocks.on_prompt_start(19);
+        t.blocks.on_command_start(19, 0);
+        t.blocks.on_command_output(20, "cargo test".into());
+        t.blocks.on_command_finished(69, Some(0));
+        assert_eq!(scrollbar_metrics(&t), (10, 90, 0));
+
+        // Collapsing 50 output lines into 1 placeholder row saves 49 rows -> 51 visual total, 41 visual scrollback.
+        t.blocks.toggle_collapse(0);
+        assert_eq!(scrollbar_metrics(&t), (10, 41, 0));
+        t.scroll_offset = 80;
+        assert_eq!(scrollbar_metrics(&t), (10, 41, 31));
+    }
 }
+

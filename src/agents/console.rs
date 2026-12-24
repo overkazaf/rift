@@ -57,8 +57,17 @@ struct RiskWorker {
 #[derive(Default)]
 struct Scan {
     bytes: u64,
+    render_gen: u64,
+    last_input: Option<Instant>,
     waiting: bool,
     at: Option<Instant>,
+}
+
+/// Clear IME preedit/focus state whenever `agents_ui` leaves inline reply/broadcast composing mode.
+pub(crate) fn clear_ime_if_left_compose(app: &mut App, was_composing: bool) {
+    if was_composing && !app.win.agents_ui.composing() {
+        crate::app::overlays::clear_ime(app);
+    }
 }
 
 /// Delay between the first and second Ctrl+C / Ctrl+D on agent restart.
@@ -231,9 +240,18 @@ pub fn refresh(app: &mut App, now: Instant) {
             if let Some(wm) = crate::app::window_ops::wm_in(&app.win, &app.parked, s.uid) {
                 if let Some(pane) = wm.locate_pane(s.uid).and_then(|(ti, pi)| wm.tabs[ti].pane(pi)) {
                     let bytes = pane.act.bytes;
+                    let render_gen = pane.act.render_gen;
+                    let dirty = scan.bytes != bytes
+                        || scan.render_gen != render_gen
+                        || scan.waiting != waiting
+                        || (waiting && scan.last_input != pane.act.last_input);
                     let stale = scan.at.is_none_or(|t| now.saturating_duration_since(t) >= REFRESH_EVERY);
-                    if (scan.bytes != bytes || scan.waiting != waiting) && stale || scan.at.is_none() {
+                    if (dirty && stale) || scan.at.is_none() {
                         scan.bytes = bytes;
+                        scan.render_gen = render_gen;
+                        if waiting {
+                            scan.last_input = pane.act.last_input;
+                        }
                         scan.waiting = waiting;
                         scan.at = Some(now);
                         let lines = screen_lines(&pane.terminal);
@@ -286,9 +304,11 @@ pub fn refresh(app: &mut App, now: Instant) {
         }
         app.win.agents_ui.info.insert(s.uid, info);
     }
+    let was_composing = app.win.agents_ui.composing();
     app.win.agents_ui.info.retain(|u, _| uids.contains(u));
     app.agents_rt.console.scans.retain(|u, _| uids.contains(u));
     app.win.agents_ui.ctl.prune(&uids);
+    clear_ime_if_left_compose(app, was_composing);
     if auto {
         super::autopilot::evaluate_all(app, now);
     }
@@ -390,7 +410,9 @@ pub(crate) fn send_verified(app: &mut App, uid: usize, p: &prompt::ApprovalPromp
         i.raw_tail.clear();
         i.risk = Risk::Safe;
     }
+    let was_composing = app.win.agents_ui.composing();
     app.win.agents_ui.ctl.mode = Mode::Browse;
+    clear_ime_if_left_compose(app, was_composing);
     app.agents_rt.console.next_refresh = None;
     app.request_redraw();
     Ok(())
@@ -504,6 +526,7 @@ pub fn close_pane(app: &mut App, uid: usize) {
 /// Carry out what the key handler (or a click) decided.
 /// Returns false when the key should go on to the terminal.
 pub fn apply(app: &mut App, action: Action) -> bool {
+    let was_composing = app.win.agents_ui.composing();
     match action {
         Action::None => {}
         Action::Jump(uid) => runtime::jump(app, uid),
@@ -511,6 +534,7 @@ pub fn apply(app: &mut App, action: Action) -> bool {
         Action::Blur => app.win.agents_ui.focused = false,
         Action::PassThrough => {
             app.win.agents_ui.focused = false;
+            clear_ime_if_left_compose(app, was_composing);
             app.request_redraw();
             return false;
         }
@@ -539,6 +563,7 @@ pub fn apply(app: &mut App, action: Action) -> bool {
         Action::AlwaysAllow(uid) => super::autopilot::always_allow(app, uid),
         Action::Notice(msg) => toast(app, msg),
     }
+    clear_ime_if_left_compose(app, was_composing);
     app.request_redraw();
     true
 }
@@ -620,7 +645,9 @@ pub fn handle_key(app: &mut App, event: &KeyEvent) -> bool {
         ui.ctl.on_key(key, &mut ui.selected, &env)
     };
     app.win.agents_ui.follow = true;
-    apply(app, action)
+    let handled = apply(app, action);
+    clear_ime_if_left_compose(app, composing);
+    handled
 }
 
 /// IME commit / paste text into the composer. True when consumed.
@@ -690,30 +717,38 @@ pub fn on_cursor_moved(app: &mut App) -> bool {
 
 /// Run a menu item or confirmation through the state machine.
 fn run_item(app: &mut App, item: MenuItem, uid: usize) -> bool {
+    let was_composing = app.win.agents_ui.composing();
     let now = Instant::now();
     let action = {
         let ui = &mut app.win.agents_ui;
         let env = DockEnv::new(&app.agents, &ui.info, now);
         ui.ctl.run_item(item, uid, &mut ui.selected, &env)
     };
-    apply(app, action)
+    let handled = apply(app, action);
+    clear_ime_if_left_compose(app, was_composing);
+    handled
 }
 
 fn press_key(app: &mut App, key: DockKey) -> bool {
+    let was_composing = app.win.agents_ui.composing();
     let now = Instant::now();
     let action = {
         let ui = &mut app.win.agents_ui;
         let env = DockEnv::new(&app.agents, &ui.info, now);
         ui.ctl.on_key(key, &mut ui.selected, &env)
     };
-    apply(app, action)
+    let handled = apply(app, action);
+    clear_ime_if_left_compose(app, was_composing);
+    handled
 }
 
 pub fn on_mouse_press(app: &mut App) -> bool {
+    let was_composing = app.win.agents_ui.composing();
     let (x, y) = (app.win.cursor_x, app.win.cursor_y);
     if !app.win.agents_ui.visible || !pointer_in_dock(app) {
         if app.win.agents_ui.focused {
             app.win.agents_ui.focused = false;
+            clear_ime_if_left_compose(app, was_composing);
             app.request_redraw();
         }
         return false;
@@ -806,12 +841,14 @@ pub fn on_mouse_press(app: &mut App) -> bool {
         }
         None => {}
     }
+    clear_ime_if_left_compose(app, was_composing);
     app.request_redraw();
     true
 }
 
 /// Right click on a card opens its context menu.
 pub fn on_right_press(app: &mut App) -> bool {
+    let was_composing = app.win.agents_ui.composing();
     if !app.win.agents_ui.visible || !pointer_in_dock(app) {
         return false;
     }
@@ -825,6 +862,7 @@ pub fn on_right_press(app: &mut App) -> bool {
         app.win.agents_ui.selected = Some(uid);
         app.win.agents_ui.ctl.open_menu(uid);
     }
+    clear_ime_if_left_compose(app, was_composing);
     app.request_redraw();
     true
 }

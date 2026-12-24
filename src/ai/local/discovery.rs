@@ -149,9 +149,10 @@ pub fn parse_openai_models(body: &str) -> Vec<String> {
 // ── Probing ──
 
 fn http_get(url: &str, timeout: Duration) -> Option<String> {
-    let mut resp = ureq::get(url)
+    let mut resp = ureq::get(url.trim())
         .config()
         .http_status_as_error(false)
+        .max_redirects(0)
         .timeout_global(Some(timeout))
         // Loopback traffic must never be routed through an HTTP proxy.
         .proxy(None)
@@ -166,7 +167,7 @@ fn http_get(url: &str, timeout: Duration) -> Option<String> {
 
 /// Probe one server. `None` when nothing answers or it lists no models.
 pub fn probe(kind: ServerKind, base_url: &str, timeout: Duration) -> Option<LocalServer> {
-    let base = base_url.trim_end_matches('/');
+    let base = base_url.trim().trim_end_matches('/');
     let body = http_get(&format!("{base}{}", kind.models_path()), timeout)?;
     let models = match kind {
         ServerKind::Ollama => parse_ollama_tags(&body),
@@ -370,5 +371,44 @@ mod tests {
         assert!(cooldown_elapsed(None, now, REFRESH_COOLDOWN));
         assert!(!cooldown_elapsed(Some(now), now + Duration::from_secs(1), REFRESH_COOLDOWN));
         assert!(cooldown_elapsed(Some(now), now + REFRESH_COOLDOWN, REFRESH_COOLDOWN));
+    }
+
+    #[test]
+    fn probe_refuses_http_redirects() {
+        use std::sync::Arc;
+        let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_port = target_listener.local_addr().unwrap().port();
+        let target_hit = Arc::new(AtomicBool::new(false));
+        let hit_clone = Arc::clone(&target_hit);
+        std::thread::spawn(move || {
+            let _ = target_listener.set_nonblocking(false);
+            if let Ok((mut s, _)) = target_listener.accept() {
+                hit_clone.store(true, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{OLLAMA}",
+                    OLLAMA.len()
+                );
+            }
+        });
+
+        let redir_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redir_url = format!("http://127.0.0.1:{}", redir_listener.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = redir_listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{target_port}/api/tags\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            }
+        });
+
+        let res = probe(ServerKind::Ollama, &redir_url, Duration::from_millis(500));
+        assert!(res.is_none(), "redirected discovery probe must fail");
+        assert!(!target_hit.load(Ordering::SeqCst), "redirect target must never be contacted");
     }
 }

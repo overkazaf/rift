@@ -756,7 +756,7 @@ id = "go-checks"
 tool = "bash"
 program = "go"
 subcommand = ["test", "vet"]
-without_flags = ["-exec", "--exec", "-toolexec", "--toolexec", "-vettool", "--vettool", "-o", "-C", "-modfile", "-overlay", "-pkgdir", "-outputdir", "-cpuprofile", "-memprofile", "-blockprofile", "-mutexprofile", "-coverprofile", "-trace"]
+without_flags = ["-exec", "--exec", "-toolexec", "--toolexec", "-vettool", "--vettool", "-o", "-C", "-modfile", "-overlay", "-pkgdir", "-outputdir", "-cpuprofile", "-memprofile", "-blockprofile", "-mutexprofile", "-coverprofile", "-trace", "-test.outputdir", "-test.cpuprofile", "-test.memprofile", "-test.coverprofile", "-test.trace", "-test.blockprofile", "-test.mutexprofile"]
 paths = ["{repo}/**"]
 action = "approve"
 reason = "go test/vet"
@@ -900,7 +900,7 @@ pub fn glob_escape(s: &str) -> String {
 /// Where relative paths start and what "inside the repo" means.
 #[derive(Clone, Debug, Default)]
 pub struct PathEnv {
-    /// Canonical repo root (git root, else the agent's directory).
+    /// Canonical git repo root (`None` outside a git repository; never falls back to non-git `cwd`).
     pub root: Option<PathBuf>,
     pub cwd: Option<PathBuf>,
     pub home: Option<PathBuf>,
@@ -908,7 +908,7 @@ pub struct PathEnv {
 
 impl PathEnv {
     pub fn new(root: Option<&str>, cwd: Option<&str>, home: Option<PathBuf>) -> Self {
-        let root = root.or(cwd).map(PathBuf::from).filter(|p| p.is_absolute()).map(|p| canonical(&p));
+        let root = root.map(PathBuf::from).filter(|p| p.is_absolute()).map(|p| canonical(&p));
         let cwd = cwd.map(PathBuf::from).filter(|p| p.is_absolute()).map(|p| canonical(&p)).or_else(|| root.clone());
         PathEnv { root, cwd, home: home.map(|h| canonical(&h)) }
     }
@@ -1202,7 +1202,11 @@ fn flag_set(args: &[FlatArg], program: &str) -> Vec<String> {
             break;
         }
         if let Some(l) = t.strip_prefix("--") {
-            v.push(format!("--{}", l.split('=').next().unwrap_or("")));
+            let name = l.split('=').next().unwrap_or("");
+            v.push(format!("--{name}"));
+            if single_dash_long && !name.is_empty() {
+                v.push(format!("-{name}"));
+            }
         } else if t.len() > 1 && t.starts_with('-') {
             let head = t.split('=').next().unwrap_or(t);
             v.push(head.to_string());
@@ -1418,11 +1422,15 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    /// Check every positional argument AND path-bearing flag values (`--flag=val`, `-fval`)
-    /// against the rule's path globs and the protected list.
+    /// Check every positional argument, path-bearing flag values (`--flag=val`, `-fval`),
+    /// and I/O redirections (`c.writes` and `c.reads`) against the rule's path globs
+    /// and the protected list.
     fn args_in_paths(&self, r: &Rule, c: &FlatCmd) -> Result<(), PathErr> {
         if r.paths.is_empty() {
             return Ok(());
+        }
+        if r.paths.iter().all(|p| expand_pattern(p, self.env).is_none()) {
+            return Err(PathErr::Unsafe("rule requires a git repository (`{repo}`)".into()));
         }
         let mut dd = false;
         for a in &c.args {
@@ -1463,11 +1471,21 @@ impl Ctx<'_> {
                 }
             }
         }
+        for io_arg in c.writes.iter().chain(c.reads.iter()) {
+            if !io_arg.dynamic && !io_arg.glob && io_arg.text == "/dev/null" {
+                continue;
+            }
+            if io_arg.dynamic || io_arg.glob {
+                return Err(PathErr::Unsafe(format!("redirect target `{}` is not known before the shell expands it", io_arg.text)));
+            }
+            self.check_one_path(r, &io_arg.text)?;
+        }
         Ok(())
     }
 
-    /// Does any positional (or flag-attached path) argument fall under the rule's path globs?
-    /// Arguments that cannot be resolved count as a hit (a deny / ask rule errs on the strict side).
+    /// Does any positional (or flag-attached path) argument or I/O redirection fall
+    /// under the rule's path globs? Arguments that cannot be resolved count as a hit
+    /// (a deny / ask rule errs on the strict side).
     fn any_arg_in_paths(&self, r: &Rule, c: &FlatCmd) -> bool {
         let matches_val = |val: &str| match resolve_path(self.env, val) {
             Some(res) => r.paths.iter().any(|p| path_matches(p, &res, self.env)),
@@ -1493,6 +1511,14 @@ impl Ctx<'_> {
                 continue;
             }
             if a.dynamic || matches_val(&a.text) {
+                return true;
+            }
+        }
+        for io_arg in c.writes.iter().chain(c.reads.iter()) {
+            if !io_arg.dynamic && !io_arg.glob && io_arg.text == "/dev/null" {
+                continue;
+            }
+            if io_arg.dynamic || io_arg.glob || matches_val(&io_arg.text) {
                 return true;
             }
         }
@@ -1536,7 +1562,7 @@ impl Ctx<'_> {
     /// Output redirections must be harmless: /dev/null or an ordinary in-repo file.
     fn writes_ok(&self, c: &FlatCmd) -> Result<(), String> {
         for w in &c.writes {
-            if w.text == "/dev/null" {
+            if !w.dynamic && !w.glob && w.text == "/dev/null" {
                 continue;
             }
             if w.dynamic || w.glob {
@@ -1548,6 +1574,26 @@ impl Ctx<'_> {
             }
             if is_protected(&res, self.env) {
                 return Err(format!("redirects output to a protected path (`{}`)", w.text));
+            }
+        }
+        Ok(())
+    }
+
+    /// Input redirections must be harmless: /dev/null or an ordinary in-repo, non-protected file.
+    fn reads_ok(&self, c: &FlatCmd) -> Result<(), String> {
+        for r in &c.reads {
+            if !r.dynamic && !r.glob && r.text == "/dev/null" {
+                continue;
+            }
+            if r.dynamic || r.glob {
+                return Err(format!("input redirect `{}` is not known before expansion", r.text));
+            }
+            let res = resolve_path(self.env, &r.text).ok_or_else(|| format!("cannot place input redirect `{}`", r.text))?;
+            if !res.inside() {
+                return Err(format!("reads input outside the repo (`{}`)", r.text));
+            }
+            if is_protected(&res, self.env) {
+                return Err(format!("reads input from a protected path (`{}`)", r.text));
             }
         }
         Ok(())
@@ -1570,7 +1616,8 @@ impl Ctx<'_> {
         if !trusted_program_path(&c.raw) {
             return Err(format!("runs `{}` by path", c.raw));
         }
-        self.writes_ok(c)
+        self.writes_ok(c)?;
+        self.reads_ok(c)
     }
 
     fn command_one(&self, c: &FlatCmd, agent: Option<AgentKind>) -> (Decision, Option<&Rule>) {
@@ -1942,14 +1989,55 @@ pub fn suggest_rules(policy: &Policy, p: &ApprovalPrompt, env: &PathEnv, severit
     out
 }
 
-/// Append rule text to the user policy file (created when missing).
-pub fn append_rules(path: &Path, rules: &[String]) -> std::io::Result<()> {
+/// Ensure `dir` exists with `0700` permissions when created (and tighten `~/.config/rift` if already present).
+pub(crate) fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if !dir.exists() {
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        } else if dir.file_name().is_some_and(|n| n == "rift" || n == ".rift-config") {
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+/// Write `data` atomically via `path.with_extension(tmp_ext)` with `0600` file permissions.
+pub(crate) fn write_private_atomic(path: &Path, tmp_ext: &str, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        ensure_private_dir(dir)?;
     }
+    let tmp = path.with_extension(tmp_ext);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)
+}
+
+/// Append rule text to the user policy file (created when missing).
+pub fn append_rules(path: &Path, rules: &[String]) -> std::io::Result<()> {
     let existing = std::fs::read_to_string(path).unwrap_or_default();
-    let mut text = existing.clone();
+    let mut text = existing;
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
@@ -1959,12 +2047,8 @@ pub fn append_rules(path: &Path, rules: &[String]) -> std::io::Result<()> {
         }
         text.push_str(r);
     }
-    // Write-then-rename so a crash never leaves half a policy behind.
-    let tmp = path.with_extension("toml.tmp");
-    let mut f = std::fs::File::create(&tmp)?;
-    f.write_all(text.as_bytes())?;
-    f.sync_all()?;
-    std::fs::rename(&tmp, path)
+    // Write-then-rename with 0600 permissions so a crash never leaves half a policy behind.
+    write_private_atomic(path, "toml.tmp", text.as_bytes())
 }
 
 // ───────────────────────────── trust (repo policies) ─────────────────────────────
@@ -2060,12 +2144,7 @@ impl TrustStore {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, self.render())?;
-        std::fs::rename(&tmp, path)
+        write_private_atomic(path, "tmp", self.render().as_bytes())
     }
 }
 
@@ -2162,7 +2241,18 @@ fn parse_iso(s: &str) -> Option<u64> {
 impl LogEntry {
     /// `time \t agent \t pane N \t request \t decision \t rule \t reason`
     pub fn to_line(&self) -> String {
-        format!("{}\t{}\tpane {}\t{}\t{}\t{}\t{}", iso_utc(self.ts), esc_field(&self.agent), self.pane, esc_field(&self.request), esc_field(&self.decision), esc_field(&self.rule), esc_field(&self.reason))
+        let req = crate::tools::secret_mask::redact(&self.request).0;
+        let reason = crate::tools::secret_mask::redact(&self.reason).0;
+        format!(
+            "{}\t{}\tpane {}\t{}\t{}\t{}\t{}",
+            iso_utc(self.ts),
+            esc_field(&self.agent),
+            self.pane,
+            esc_field(&req),
+            esc_field(&self.decision),
+            esc_field(&self.rule),
+            esc_field(&reason)
+        )
     }
 
     pub fn parse_line(line: &str) -> Option<LogEntry> {
@@ -2226,7 +2316,7 @@ pub fn tail_entries_file(path: &Path, n: usize) -> Vec<LogEntry> {
 pub fn append_log(path: &Path, e: &LogEntry) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        ensure_private_dir(dir)?;
     }
     if let Ok(meta) = std::fs::metadata(path) {
         if meta.is_file() && meta.len() >= MAX_LOG_BYTES {
@@ -2238,11 +2328,17 @@ pub fn append_log(path: &Path, e: &LogEntry) -> std::io::Result<()> {
             }
             body.push_str(&e.to_line());
             body.push('\n');
-            let tmp = path.with_extension("log.tmp");
-            std::fs::write(&tmp, body)?;
-            return std::fs::rename(&tmp, path);
+            return write_private_atomic(path, "log.tmp", body.as_bytes());
         }
     }
+    #[cfg(unix)]
+    let mut f = {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let f = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path)?;
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        f
+    };
+    #[cfg(not(unix))]
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
     writeln!(f, "{}", e.to_line())
 }
@@ -3295,5 +3391,132 @@ action = "deny"
         rd.question = "Read file?".into();
         rd.subject = vec!["/etc/passwd".into()];
         assert!(suggest_rules(&defaults(), &rd, &env, None).is_empty());
+    }
+
+    #[test]
+    fn security_non_git_cwd_input_redirects_go_flags_and_shell_wrappers() {
+        let repo = Repo::new("sec_hardening");
+        let env = repo.env();
+        let p = defaults();
+
+        // [D5-P0-5]: Outside a git repository (`root = None`, `cwd = Some($HOME)` or `/`),
+        // `{repo}/**` rules and `res.inside()` must NEVER fall back to `cwd`.
+        for non_git_cwd in ["/Users/test", "/"] {
+            let outside_env = PathEnv::new(None, Some(non_git_cwd), Some(PathBuf::from("/Users/test")));
+            assert!(outside_env.root.is_none());
+            for cmd in ["ls", "find", "cargo test", "cat README.md", "git status"] {
+                assert_eq!(full(&p, &outside_env, cmd).verdict, Verdict::Ask, "non-git cwd {non_git_cwd} must not auto-approve `{cmd}`");
+            }
+            assert_eq!(
+                evaluate(&p, &Request { tool: Tool::Edit, subject: "notes.txt".into(), agent: None }, &outside_env, None).verdict,
+                Verdict::Ask
+            );
+            assert_eq!(
+                evaluate(&p, &Request { tool: Tool::Read, subject: "notes.txt".into(), agent: None }, &outside_env, None).verdict,
+                Verdict::Ask
+            );
+        }
+
+        // [D5-P0-1 & D5-P1-1]: Input/output redirections (`<`, `<>`, dynamic `<<<`, `time -o`)
+        assert_eq!(full(&p, &env, "cat src/main.rs </dev/null 2>/dev/null").verdict, Verdict::Approve);
+        assert_eq!(full(&p, &env, "cat < src/main.rs").verdict, Verdict::Approve);
+        for ask_cmd in [
+            "cat < .env",
+            "cat < /etc/passwd",
+            "cat <> .git/config",
+            "cat <<< \"$AWS_SECRET_ACCESS_KEY\"",
+            "cat <<EOF\n$SECRET_TOKEN\nEOF",
+            "/usr/bin/time -o /tmp/out.log cargo check",
+            "time --output=.env cargo check",
+            "bash --rcfile /tmp/evil -c 'ls'",
+            "fish -C 'echo init' -c 'ls'",
+            "bash -ic 'ls'",
+            "env -S 'cargo check'",
+        ] {
+            assert_eq!(full(&p, &env, ask_cmd).verdict, Verdict::Ask, "must ask: {ask_cmd}");
+        }
+        assert_eq!(full(&p, &env, "env -S 'rm -rf /'").verdict, Verdict::Deny);
+
+        // Scoped Approve / Deny path rules check `c.reads` and `c.writes` too.
+        let layered = load_merged(
+            Some(
+                r#"
+[policy]
+defaults = false
+[[rule]]
+id = "src-only"
+program = "cat"
+paths = ["{repo}/src/**"]
+action = "approve"
+[[rule]]
+id = "deny-secrets"
+program = "cat"
+paths = ["{repo}/secrets/**"]
+action = "deny"
+"#,
+            ),
+            None,
+        );
+        assert_eq!(full(&layered, &env, "cat < src/main.rs").verdict, Verdict::Approve);
+        assert_eq!(full(&layered, &env, "cat < docs/a.md").verdict, Verdict::Ask);
+        assert_eq!(full(&layered, &env, "cat < secrets/token.txt").verdict, Verdict::Deny);
+        assert_eq!(full(&layered, &env, "cat src/main.rs > secrets/token.txt").verdict, Verdict::Deny);
+
+        // [D5-P2-1]: Go `--flag` -> `-flag` normalization and `-test.*` profile/output flags
+        for go_bad in [
+            "go test --exec=/bin/sh ./...",
+            "go test --modfile=/tmp/evil.mod ./...",
+            "go test --outputdir=/tmp ./...",
+            "go test -test.outputdir=/tmp ./...",
+            "go test -test.cpuprofile=/tmp/cpu.pprof ./...",
+            "go test -test.memprofile=/tmp/mem.pprof ./...",
+            "go test -test.coverprofile=/tmp/cov.out ./...",
+            "go test --test.coverprofile=/tmp/cov.out ./...",
+            "go test -test.trace=/tmp/trace.out ./...",
+            "go test -test.blockprofile=/tmp/blk.out ./...",
+            "go test -test.mutexprofile=/tmp/mtx.out ./...",
+        ] {
+            assert_ne!(full(&p, &env, go_bad).verdict, Verdict::Approve, "must not approve: {go_bad}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn security_private_permissions_and_log_secret_redaction() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("rift-policy-perms-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let cfg_dir = base.join("rift");
+        let policy_file = cfg_dir.join("policy.toml");
+        let trust_file = cfg_dir.join("policy-trust");
+        let log_file = cfg_dir.join("policy.log");
+
+        append_rules(&policy_file, &["[[rule]]\nid = \"a\"\nprogram = \"ls\"\naction = \"approve\"\n".into()]).unwrap();
+        let mut ts = TrustStore::default();
+        ts.trust("/repo", &sha256_hex(b"x"));
+        ts.save(&trust_file).unwrap();
+
+        let secret = "ghp_1234567890abcdefghijklmnopqrstuv";
+        let entry = LogEntry {
+            ts: 1_700_000_000,
+            agent: "claude".into(),
+            pane: 1,
+            request: format!("bash: curl -H 'Authorization: token {secret}' https://api.github.com"),
+            decision: "deny".into(),
+            rule: "user:no-net".into(),
+            reason: format!("blocked {secret}"),
+        };
+        append_log(&log_file, &entry).unwrap();
+
+        let dir_mode = std::fs::metadata(&cfg_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "config dir must be 0700, got {dir_mode:o}");
+        for f in [&policy_file, &trust_file, &log_file] {
+            let mode = std::fs::metadata(f).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{} must be 0600, got {mode:o}", f.display());
+        }
+
+        let logged = std::fs::read_to_string(&log_file).unwrap();
+        assert!(!logged.contains(secret), "policy.log must redact secrets: {logged}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

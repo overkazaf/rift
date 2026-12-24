@@ -442,6 +442,7 @@ impl Review {
     pub fn forget_pane(&mut self, pane: usize) {
         self.logs.remove(&pane);
         self.chips.remove(&pane);
+        self.chip_rects.retain(|(p, _)| *p != pane);
         if self.ui.visible && self.ui.pane == pane {
             self.ui.visible = false;
         }
@@ -685,14 +686,22 @@ impl Review {
                     self.refresh_if_open(pane);
                 }
                 Some(Pending::TurnEnd { pane, turn }) => {
-                    let Ok((root, tree)) = result else { return };
-                    let base = {
-                        let Some(t) = self.logs.get_mut(&pane).and_then(|l| l.turn_mut(turn)) else { return };
-                        t.end_tree = Some(tree.clone());
-                        t.start.as_ref().map(|c| c.tree.clone())
-                    };
-                    if let Some(base) = base {
-                        self.submit(|req| Job::Diff { req, repo: root, base, target: Some(tree), view_gen: None }, Pending::TurnSummary { pane, turn });
+                    match result {
+                        Ok((root, tree)) => {
+                            let base = {
+                                let Some(t) = self.logs.get_mut(&pane).and_then(|l| l.turn_mut(turn)) else { return };
+                                t.end_tree = Some(tree.clone());
+                                t.start.as_ref().map(|c| c.tree.clone())
+                            };
+                            if let Some(base) = base {
+                                self.submit(|req| Job::Diff { req, repo: root, base, target: Some(tree), view_gen: None }, Pending::TurnSummary { pane, turn });
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(t) = self.logs.get_mut(&pane).and_then(|l| l.turn_mut(turn)) {
+                                t.error = Some(e);
+                            }
+                        }
                     }
                     self.refresh_if_open(pane);
                 }
@@ -774,9 +783,17 @@ impl Review {
         }
     }
 
-    /// Mouse: click on a pane's chip.
-    pub fn chip_at(&self, x: usize, y: usize) -> Option<usize> {
-        self.chip_rects.iter().find(|(_, r)| r.contains(x, y)).map(|(p, _)| *p)
+    /// Drop cached chip hit-rects belonging to `win_id`.
+    pub fn clear_window_chips(&mut self, win_id: crate::app::windows::WinId) {
+        self.chip_rects.retain(|(p, _)| crate::app::windows::pane_window(*p) != win_id);
+    }
+
+    /// Mouse: click on a pane's chip inside `win_id` (ignoring overlapping rects from other windows).
+    pub fn chip_at_in_window(&self, win_id: crate::app::windows::WinId, x: usize, y: usize) -> Option<usize> {
+        self.chip_rects
+            .iter()
+            .find(|(p, r)| crate::app::windows::pane_window(*p) == win_id && r.contains(x, y))
+            .map(|(p, _)| *p)
     }
 }
 
@@ -816,7 +833,7 @@ pub fn on_turn_event(app: &mut App, ev: TurnEvent) {
             app.review.chips.remove(&pane);
         }
     }
-    app.request_redraw();
+    app.request_redraw_all();
 }
 
 // ── Agent registry integration ──────────────────────────────────────────────
@@ -854,13 +871,13 @@ pub fn open_changes(app: &mut App) {
 
 pub fn open_pane(app: &mut App, pane: usize) {
     app.review.open(pane);
-    app.request_redraw();
+    app.request_redraw_all();
 }
 
 /// Per-frame work from `about_to_wait`.
 pub fn poll(app: &mut App) {
     if app.review.poll() {
-        app.request_redraw();
+        app.request_redraw_all();
     }
     let due = app.review.last_prune.is_none_or(|t| t.elapsed() > Duration::from_secs(5));
     if due && !(app.review.logs.is_empty() && app.review.chips.is_empty()) {
@@ -873,7 +890,7 @@ pub fn poll(app: &mut App) {
 /// Left click: chip on a pane opens its review. True when consumed.
 pub fn on_click(app: &mut App, x: usize, y: usize) -> bool {
     // Chips of other windows' panes live at the same pixel coordinates.
-    match app.review.chip_at(x, y).filter(|p| crate::app::windows::pane_window(*p) == app.win.id) {
+    match app.review.chip_at_in_window(app.win.id, x, y) {
         Some(pane) => {
             open_pane(app, pane);
             true
@@ -1305,5 +1322,50 @@ mod tests {
             Msg::Diff { req: 7, result: Err(e) } => assert_eq!(e, "superseded"),
             _ => panic!("expected superseded error"),
         }
+    }
+
+    #[test]
+    fn turn_end_snapshot_failure_records_error_immediately() {
+        let r = TempRepo::new("turn-end-err");
+        r.write("a.txt", "v1\n");
+        r.commit_all("init");
+        let mut rv = Review::default();
+
+        rv.turn_started(21, r.dir.clone());
+        idle(&mut rv);
+        assert!(rv.logs[&21].turns[0].start.is_some());
+        assert!(rv.last_turn_error(21).is_none());
+
+        // Break the repository before the turn finishes so the end-of-turn snapshot fails.
+        std::fs::remove_dir_all(r.dir.join(".git")).unwrap();
+        rv.turn_finished(21, r.dir.clone());
+        idle(&mut rv);
+
+        assert!(rv.last_turn_range(21).is_none());
+        assert!(rv.last_turn_error(21).is_some(), "TurnEnd failure must populate last_turn_error");
+        assert!(rv.turn_digests(21)[0].failed);
+    }
+
+    #[test]
+    fn multi_window_chips_do_not_shadow_or_leak_across_windows() {
+        use crate::app::windows::{pane_id, WinId};
+        let mut rv = Review::default();
+        let win1: WinId = 1;
+        let win2: WinId = 2;
+        let p1 = pane_id(win1, 3);
+        let p2 = pane_id(win2, 3);
+        let rect = Rect::new(100, 40, 80, 24);
+        rv.chip_rects.push((p1, rect));
+        rv.chip_rects.push((p2, rect));
+
+        // Window 1's earlier rect at the exact same coordinates must never shadow Window 2's chip.
+        assert_eq!(rv.chip_at_in_window(win1, 110, 50), Some(p1));
+        assert_eq!(rv.chip_at_in_window(win2, 110, 50), Some(p2));
+        assert_eq!(rv.chip_at_in_window(3, 110, 50), None);
+
+        // Clearing Window 1's chips preserves Window 2's chips.
+        rv.clear_window_chips(win1);
+        assert_eq!(rv.chip_at_in_window(win1, 110, 50), None);
+        assert_eq!(rv.chip_at_in_window(win2, 110, 50), Some(p2));
     }
 }

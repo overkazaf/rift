@@ -99,7 +99,7 @@ fn peer_uid(s: &UnixStream) -> io::Result<u32> {
             &mut len,
         )
     };
-    if rc == 0 { Ok(cred.uid as u32) } else { Err(io::Error::last_os_error()) }
+    if rc == 0 { Ok(cred.uid) } else { Err(io::Error::last_os_error()) }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly", target_os = "linux", target_os = "android")))]
@@ -108,7 +108,7 @@ fn peer_uid(_s: &UnixStream) -> io::Result<u32> {
 }
 
 /// Same-user check. Fails closed.
-fn peer_is_us(s: &UnixStream) -> bool {
+pub(crate) fn peer_is_us(s: &UnixStream) -> bool {
     // SAFETY: geteuid has no preconditions.
     matches!(peer_uid(s), Ok(uid) if uid == unsafe { libc::geteuid() } as u32)
 }
@@ -125,12 +125,26 @@ fn dir_is_private_to_us(dir: &Path) -> bool {
 }
 
 /// Decide what to do with an existing socket file based on a probe `connect` result:
-/// - `Ok(())` => another live server is listening (`AddrInUse`),
+/// - `Ok(sock)` with `peer_is_us(&sock)` => another live Rift server of ours is listening (`AddrInUse`),
+/// - `Ok(sock)` with `!peer_is_us(&sock)` => foreign user's process owns the socket (`PermissionDenied`),
 /// - `Err(ConnectionRefused)` => stale socket left by a dead process (`Ok(true)` -> unlink),
 /// - any other error (e.g. `PermissionDenied`, transient error) => propagate without unlinking.
-fn classify_existing_socket(connect: io::Result<()>) -> io::Result<bool> {
+fn classify_existing_socket(connect: io::Result<UnixStream>) -> io::Result<bool> {
+    classify_existing_socket_with(connect, peer_is_us)
+}
+
+fn classify_existing_socket_with(
+    connect: io::Result<UnixStream>,
+    check_peer: impl FnOnce(&UnixStream) -> bool,
+) -> io::Result<bool> {
     match connect {
-        Ok(()) => Err(io::Error::new(io::ErrorKind::AddrInUse, "another Rift instance is already serving MCP")),
+        Ok(sock) => {
+            if check_peer(&sock) {
+                Err(io::Error::new(io::ErrorKind::AddrInUse, "another Rift instance is already serving MCP"))
+            } else {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "existing MCP socket belongs to another user"))
+            }
+        }
         Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => Ok(true),
         Err(e) => Err(e),
     }
@@ -147,7 +161,15 @@ pub fn bind_private(path: &Path) -> io::Result<UnixListener> {
     }
     match std::fs::symlink_metadata(path) {
         Ok(md) if md.file_type().is_socket() => {
-            if classify_existing_socket(UnixStream::connect(path).map(|_| ()))? {
+            // SAFETY: geteuid has no preconditions.
+            let euid = unsafe { libc::geteuid() } as u32;
+            if classify_existing_socket(UnixStream::connect(path))? {
+                if md.uid() != euid {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "stale MCP socket file belongs to another user",
+                    ));
+                }
                 std::fs::remove_file(path)?; // stale socket from a crashed run
             }
         }
@@ -568,7 +590,14 @@ mod tests {
 
     #[test]
     fn bind_private_only_unlinks_on_connection_refused() {
-        assert_eq!(classify_existing_socket(Ok(())).unwrap_err().kind(), io::ErrorKind::AddrInUse);
+        let (a, _b) = UnixStream::pair().unwrap();
+        assert_eq!(classify_existing_socket(Ok(a)).unwrap_err().kind(), io::ErrorKind::AddrInUse);
+        let (c, _d) = UnixStream::pair().unwrap();
+        assert_eq!(
+            classify_existing_socket_with(Ok(c), |_| false).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied,
+            "foreign-owned live socket must be rejected with PermissionDenied without unlinking"
+        );
         assert!(classify_existing_socket(Err(io::Error::new(io::ErrorKind::ConnectionRefused, "refused"))).unwrap());
         assert_eq!(
             classify_existing_socket(Err(io::Error::new(io::ErrorKind::PermissionDenied, "eperm"))).unwrap_err().kind(),

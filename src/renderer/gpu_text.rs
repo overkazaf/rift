@@ -83,6 +83,7 @@ impl Inst {
     }
 }
 
+#[allow(unused_imports)]
 pub use super::cells::HlRect;
 
 /// Instances of one terminal row plus upload state.
@@ -262,9 +263,11 @@ impl GpuText {
 
     fn set_slot(&mut self, slot: usize, mut inst: Vec<Inst>) {
         if inst.len() > self.cap {
+            if self.cap_per_col < 16 {
+                self.grow_cap = true;
+            }
             inst.truncate(self.cap);
             self.overflowed += 1;
-            self.grow_cap = true;
         }
         let s = &mut self.slots[slot];
         s.inst = inst;
@@ -342,7 +345,14 @@ impl GpuText {
     }
 
     fn entry(&mut self, font: &mut FontManager, key: GlyphKey) -> Option<AtlasEntry> {
-        let e = self.atlas.get_or_insert_with(key, || Self::make_bitmap(font, key));
+        if let Some(e) = self.atlas.get(&key) {
+            return Some(e);
+        }
+        let bmp = Self::make_bitmap(font, key);
+        if !self.atlas.fits_page(&bmp) {
+            return None;
+        }
+        let e = self.atlas.insert(key, bmp);
         if e.is_none() {
             self.starved = true;
         }
@@ -352,20 +362,24 @@ impl GpuText {
     /// Whether this frame lost glyphs or evicted atlas pages, i.e. cached
     /// rows may be wrong and everything must be rebuilt. Clears the flags.
     pub fn take_stale(&mut self) -> bool {
-        let evicted = self.atlas.take_evicted();
-        self.color_atlas.take_evicted();
-        if std::mem::take(&mut self.grow_cap) {
+        let evicted = self.atlas.take_evicted() | self.color_atlas.take_evicted();
+        let grew = if std::mem::take(&mut self.grow_cap) {
             // A row needed more instances than its slot holds (dense colors +
-            // decorations): reserve more per column and rebuild.
-            self.cap_per_col = (self.cap_per_col + 2).min(16);
-            return true;
-        }
-        if self.starved {
-            self.starved = false;
+            // decorations): reserve more per column and rebuild if capacity can grow.
+            let next = (self.cap_per_col + 2).min(16);
+            let changed = next > self.cap_per_col;
+            self.cap_per_col = next;
+            changed
+        } else {
+            false
+        };
+        let starved = if std::mem::take(&mut self.starved) {
             self.reset_atlas = true;
-            return true;
-        }
-        evicted
+            true
+        } else {
+            false
+        };
+        grew || starved || evicted
     }
 
     /// Called at the start of a full rebuild: drop the atlas if the last
@@ -414,29 +428,6 @@ impl Renderer {
     #[inline]
     pub(super) fn gpu_text_on(&self) -> bool {
         self.gpu_text_active() && self.cur_pane != NO_CACHE
-    }
-
-    /// Replace the highlight set (search matches) of `pane`.
-    /// Rows are repainted only if their highlights changed.
-    pub fn set_highlights(&mut self, pane: usize, rects: Vec<HlRect>) {
-        self.hl_pane = pane;
-        self.hl_rows.clear();
-        self.hl_hash.clear();
-        for r in rects {
-            let h = self.hl_hash.entry(r.row).or_insert(0x4c1);
-            *h = mix(*h, (r.c0 as u64) << 32 | r.c1 as u64);
-            *h = mix(*h, u32::from_le_bytes(r.rgba) as u64);
-            self.hl_rows.entry(r.row).or_default().push(r);
-        }
-    }
-
-    /// Hash of the highlights on `row` of the pane being rendered (0 = none).
-    #[inline]
-    pub(super) fn hl_row_hash(&self, row: usize) -> u64 {
-        if !self.gpu_text_active() || self.cur_pane != self.hl_pane {
-            return 0;
-        }
-        self.hl_hash.get(&row).copied().unwrap_or(0)
     }
 
     /// Per-frame quads that follow the rows: sub-cell bottom margin strips of
@@ -488,7 +479,6 @@ impl Renderer {
         let pane = self.cur_pane;
         let has_images = images_visible && terminal.image_store.has_placements();
         let had_images_prev = g.pane_had_images.get(&pane).copied().unwrap_or(false);
-        let need_key_band = has_images || had_images_prev;
         let key_px = KEY | pack_rgb(self.def_bg());
         let x1 = rect.right().min(buf_width);
         let key_band = |buffer: &mut [u32], y0: usize| {
@@ -502,6 +492,13 @@ impl Renderer {
         };
 
         let nrows = visible.len();
+        if had_images_prev && !has_images {
+            if let Some(buf) = buffer.as_deref_mut() {
+                for row in 0..nrows.max(old_rows) {
+                    key_band(buf, rect.y + row * ch);
+                }
+            }
+        }
         for (row, &is_dirty) in dirty.iter().enumerate().take(nrows) {
             if !is_dirty {
                 continue;
@@ -509,9 +506,8 @@ impl Renderer {
             let cells = visible.row(row);
             let Some(slot) = g.slot_index(pane, row) else { continue };
             let y0 = rect.y + row * ch;
-            // Only clear Kitty image pixels in the UI layer when images are
-            // active or were present on the previous frame.
-            if need_key_band {
+            // Clear Kitty image pixels in the UI layer when images are active.
+            if has_images {
                 if let Some(buf) = buffer.as_deref_mut() {
                     key_band(buf, y0);
                 }
@@ -799,3 +795,70 @@ impl Renderer {
         self.scratch.cursor_quads = cursor_quads;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slot_overflow_stops_requesting_rebuilds_at_max_cap_per_col() {
+        let mut g = GpuText::with_atlas(128, 2);
+        let panes = [(0, PaneRect { x: 0, y: 0, width: 100, height: 40 })];
+        g.layout(&panes, 10, 20);
+        let mut steps = 0usize;
+        while g.cap_per_col < 16 {
+            let over = vec![Inst::default(); g.cap + 4];
+            g.set_slot(0, over);
+            assert!(g.take_stale(), "overflow below cap_per_col=16 must grow capacity");
+            g.layout(&panes, 10, 20);
+            steps += 1;
+            assert!(steps <= 8);
+        }
+        assert_eq!(g.cap_per_col, 16);
+        // Once at cap_per_col == 16, overflowing again truncates without requesting infinite rebuilds.
+        let over = vec![Inst::default(); g.cap + 10];
+        g.set_slot(0, over);
+        assert_eq!(g.slots[0].inst.len(), g.cap);
+        assert!(!g.take_stale(), "cap_per_col == 16 must not trigger an infinite rebuild loop");
+    }
+
+    #[test]
+    fn take_stale_evaluates_all_flags_without_dropping_starved() {
+        let mut g = GpuText::with_atlas(128, 2);
+        let panes = [(0, PaneRect { x: 0, y: 0, width: 100, height: 40 })];
+        g.layout(&panes, 10, 20);
+        // Trigger both grow_cap and starved in the same frame.
+        g.set_slot(0, vec![Inst::default(); g.cap + 1]);
+        g.starved = true;
+        assert!(g.take_stale());
+        assert!(!g.starved, "starved flag must be consumed even when grow_cap fired");
+        assert!(g.reset_atlas, "concurrent starvation must schedule an atlas reset");
+        g.begin_rebuild();
+        assert!(!g.reset_atlas);
+
+        // Even if grow_cap is saturated at 16, concurrent starvation still reports stale.
+        g.cap_per_col = 16;
+        g.grow_cap = true;
+        assert!(!g.take_stale());
+        g.grow_cap = true;
+        g.starved = true;
+        assert!(g.take_stale());
+        assert!(g.reset_atlas);
+    }
+
+    #[test]
+    fn oversized_glyph_bitmap_does_not_mark_atlas_starved() {
+        let font_path = crate::config::find_font_path();
+        if !std::path::Path::new(&font_path).exists() {
+            return;
+        }
+        let mut fm = FontManager::new(&font_path, 16.0);
+        let mut g = GpuText::with_atlas(64, 2);
+        // Cropped dotted underline of width ~199px exceeds a 64x64 atlas page forever.
+        let res = g.entry(&mut fm, GlyphKey::LinkDots { w: 200 });
+        assert!(res.is_none());
+        assert!(!g.starved, "unplaceable oversized bitmap must not trigger full-atlas wipe loop");
+        assert!(!g.take_stale());
+    }
+}
+

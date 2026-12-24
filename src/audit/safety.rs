@@ -179,9 +179,14 @@ fn probe_prompt(label: &'static str, shell: &str, zdotdir: Option<&std::path::Pa
 fn preview_command_extraction_real_prompts() {
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut fails = Vec::new();
-    let min = tmp_zdotdir("safety-min", "PS1='%~ %# '\n");
-    fails.extend(probe_prompt("zsh_min", "/bin/zsh", Some(&min)).fails);
-    fails.extend(probe_prompt("zsh_user_p10k", "/bin/zsh", None).fails);
+    if let Some(zsh) = super::shell_real::find_zsh() {
+        let min = tmp_zdotdir("safety-min", "PS1='%~ %# '\n");
+        fails.extend(probe_prompt("zsh_min", zsh, Some(&min)).fails);
+        let user_zd = (!super::shell_real::user_zshrc_exists()).then(|| tmp_zdotdir("safety-empty", "# empty\n"));
+        fails.extend(probe_prompt("zsh_user_p10k", zsh, user_zd.as_deref()).fails);
+    } else {
+        println!("AUDIT|safety|zsh_prompts|INFO|skipped: zsh not installed");
+    }
     fails.extend(probe_prompt("bash", "/bin/bash", None).fails);
     std::env::remove_var("ZDOTDIR");
     assert!(fails.is_empty(), "{} failed:\n{}", fails.len(), fails.join("\n"));

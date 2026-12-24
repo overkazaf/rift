@@ -5,6 +5,7 @@ use std::time::Duration;
 use crate::tools::bg_cmd::{run_spec_cancel, BgTask, CmdSpec};
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(5);
+const GIT_STATUS_ARGS: &[&str] = &["-c", "core.quotepath=false", "status", "--porcelain"];
 
 pub struct GitPanel {
     pub visible: bool,
@@ -256,7 +257,7 @@ impl GitInfo {
                 .unwrap_or_else(|| "HEAD".into());
         }
 
-        let status_raw = run_git(cwd, &["status", "--porcelain"], cancel).unwrap_or_default();
+        let status_raw = run_git(cwd, GIT_STATUS_ARGS, cancel).unwrap_or_default();
         let status = parse_status(&status_raw);
 
         let log_raw = run_git(cwd, &["log", "--oneline", "--graph", "-30"], cancel).unwrap_or_default();
@@ -423,5 +424,21 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!g.is_loading());
+    }
+
+    #[test]
+    fn status_disables_quotepath_and_parses_cjk_filenames_cleanly() {
+        assert_eq!(
+            GIT_STATUS_ARGS,
+            &["-c", "core.quotepath=false", "status", "--porcelain"]
+        );
+        let st = parse_status(" M 文档/说明.md\n?? 测试脚本.sh\n");
+        assert_eq!(
+            st,
+            vec![
+                FileStatus { state: 'M', path: "文档/说明.md".into() },
+                FileStatus { state: '?', path: "测试脚本.sh".into() },
+            ]
+        );
     }
 }

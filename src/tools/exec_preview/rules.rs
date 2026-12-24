@@ -54,10 +54,18 @@ struct Cmd {
     env: bool,
 }
 
+#[derive(Debug, Clone)]
+struct ExtraWrite {
+    target: Word,
+    append: bool,
+}
+
 struct Resolved {
     cmd: Option<Cmd>,
-    /// Scripts that will be evaluated by the command (`sh -c '…'`, `eval …`).
+    /// Scripts that will be evaluated by the command (`sh -c '…'`, `eval …`, `fish -C '…'`, `env -S '…'`).
     inner: Vec<Script>,
+    /// Files written by wrapper flags (e.g. `/usr/bin/time -o FILE`).
+    extra_writes: Vec<ExtraWrite>,
 }
 
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "csh", "tcsh"];
@@ -134,6 +142,162 @@ fn skip_opts(words: &[Word], mut i: usize, with_arg: &str, long_with_arg: &[&str
     i
 }
 
+fn quote_for_split_string(w: &Word) -> String {
+    if w.dynamic || w.glob {
+        w.text.clone()
+    } else {
+        format!("'{}'", w.text.replace('\'', "'\\''"))
+    }
+}
+
+/// Parse `env` options/assignments starting at `start`. If `-S` / `--split-string`
+/// is present, returns `Err(script)` containing the synthetic command line to parse.
+fn parse_env_opts(words: &[Word], start: usize, sudo: bool) -> Result<usize, Script> {
+    let mut k = start;
+    while k < words.len() {
+        let t = words[k].text.as_str();
+        if t == "--" {
+            return Ok(k + 1);
+        }
+        if !t.starts_with('-') && is_assignment(t) {
+            k += 1;
+            continue;
+        }
+        if let Some(payload) = t.strip_prefix("--split-string=") {
+            return Err(build_env_split_script(payload, &words[k + 1..], sudo));
+        }
+        if t == "--split-string" {
+            let payload = words.get(k + 1).map(|w| w.text.as_str()).unwrap_or("");
+            let tail = if k + 2 <= words.len() { &words[k + 2..] } else { &[] };
+            return Err(build_env_split_script(payload, tail, sudo));
+        }
+        if let Some(long) = t.strip_prefix("--") {
+            k += 1;
+            if !long.contains('=') && matches!(long, "unset" | "chdir" | "argv0" | "block-signal" | "default-signal" | "ignore-signal") {
+                k += 1;
+            }
+            continue;
+        }
+        if t.len() > 1 && t.starts_with('-') {
+            let mut adv = 1usize;
+            for (byte_idx, ch) in t[1..].char_indices() {
+                let rest = &t[1 + byte_idx + ch.len_utf8()..];
+                if ch == 'S' {
+                    if !rest.is_empty() {
+                        return Err(build_env_split_script(rest, &words[k + 1..], sudo));
+                    }
+                    let payload = words.get(k + 1).map(|w| w.text.as_str()).unwrap_or("");
+                    let tail = if k + 2 <= words.len() { &words[k + 2..] } else { &[] };
+                    return Err(build_env_split_script(payload, tail, sudo));
+                }
+                if matches!(ch, 'u' | 'C' | 'P' | 'a') {
+                    if rest.is_empty() {
+                        adv = 2;
+                    }
+                    break;
+                }
+            }
+            k += adv;
+            continue;
+        }
+        break;
+    }
+    Ok(k)
+}
+
+fn build_env_split_script(payload: &str, trailing: &[Word], sudo: bool) -> Script {
+    let mut line = String::from(if sudo { "sudo env " } else { "env " });
+    line.push_str(payload);
+    for w in trailing {
+        line.push(' ');
+        line.push_str(&quote_for_split_string(w));
+    }
+    shell_parse::parse(&line)
+}
+
+/// Parse GNU/POSIX `time` options starting at `start`. Returns `None` if an
+/// unrecognized option is seen (caller stops unwrapping `time`).
+fn parse_time_opts(words: &[Word], start: usize) -> Option<(usize, Vec<ExtraWrite>)> {
+    let mut k = start;
+    let mut append = false;
+    let mut targets: Vec<Word> = Vec::new();
+    while k < words.len() {
+        let t = words[k].text.as_str();
+        if t == "--" {
+            k += 1;
+            break;
+        }
+        if let Some(val) = t.strip_prefix("--output=") {
+            let mut w = words[k].clone();
+            w.text = val.to_string();
+            targets.push(w);
+            k += 1;
+            continue;
+        }
+        if t == "--output" {
+            let w = words.get(k + 1)?.clone();
+            targets.push(w);
+            k += 2;
+            continue;
+        }
+        if t.starts_with("--format=") {
+            k += 1;
+            continue;
+        }
+        if t == "--format" {
+            let _ = words.get(k + 1)?;
+            k += 2;
+            continue;
+        }
+        if t == "--append" {
+            append = true;
+            k += 1;
+            continue;
+        }
+        if matches!(t, "--portability" | "--verbose" | "--quiet") {
+            k += 1;
+            continue;
+        }
+        if t.starts_with("--") {
+            return None;
+        }
+        if t.len() > 1 && t.starts_with('-') {
+            let mut adv = 1usize;
+            for (byte_idx, ch) in t[1..].char_indices() {
+                let rest = &t[1 + byte_idx + ch.len_utf8()..];
+                match ch {
+                    'p' | 'v' | 'q' => {}
+                    'a' => append = true,
+                    'o' => {
+                        if !rest.is_empty() {
+                            let mut w = words[k].clone();
+                            w.text = rest.to_string();
+                            targets.push(w);
+                        } else {
+                            targets.push(words.get(k + 1)?.clone());
+                            adv = 2;
+                        }
+                        break;
+                    }
+                    'f' => {
+                        if rest.is_empty() {
+                            let _ = words.get(k + 1)?;
+                            adv = 2;
+                        }
+                        break;
+                    }
+                    _ => return None,
+                }
+            }
+            k += adv;
+            continue;
+        }
+        break;
+    }
+    let writes = targets.into_iter().map(|target| ExtraWrite { target, append }).collect();
+    Some((k, writes))
+}
+
 fn resolve(simple: &Simple) -> Resolved {
     let words = &simple.words;
     let mut sudo = false;
@@ -141,9 +305,10 @@ fn resolve(simple: &Simple) -> Resolved {
     let mut env_wrapped = false;
     let mut i = 0;
     let mut inner = Vec::new();
+    let mut extra_writes = Vec::new();
     for _guard in 0..16 {
         if i >= words.len() {
-            return Resolved { cmd: None, inner };
+            return Resolved { cmd: None, inner, extra_writes };
         }
         let raw = word_name(&words[i]);
         let base = base_name(&raw).to_string();
@@ -165,19 +330,55 @@ fn resolve(simple: &Simple) -> Resolved {
             }
             "env" => {
                 env_wrapped = true;
-                i = skip_opts(words, i + 1, "uSCP", &["unset", "split-string", "chdir"]);
-                while i < words.len() && is_assignment(&words[i].text) {
-                    i += 1;
+                match parse_env_opts(words, i + 1, sudo) {
+                    Ok(next_i) => i = next_i,
+                    Err(split_script) => {
+                        inner.push(split_script);
+                        return Resolved {
+                            cmd: Some(Cmd {
+                                name: "env".into(),
+                                args: words[i + 1..].to_vec(),
+                                sudo,
+                                xargs,
+                                shell_c: false,
+                                raw,
+                                env: true,
+                            }),
+                            inner,
+                            extra_writes,
+                        };
+                    }
                 }
             }
             "command" => {
                 let j = skip_opts(words, i + 1, "", &[]);
                 if words[i + 1..j].iter().any(|w| w.text.starts_with('-') && (w.text.contains('v') || w.text.contains('V'))) {
-                    return Resolved { cmd: None, inner };
+                    return Resolved { cmd: None, inner, extra_writes };
                 }
                 i = j;
             }
-            "builtin" | "nohup" | "setsid" | "time" | "noglob" | "nocorrect" | "unbuffer" | "caffeinate" => {
+            "time" => match parse_time_opts(words, i + 1) {
+                Some((next_i, writes)) => {
+                    extra_writes.extend(writes);
+                    i = next_i;
+                }
+                None => {
+                    return Resolved {
+                        cmd: Some(Cmd {
+                            name: "time".into(),
+                            args: words[i + 1..].to_vec(),
+                            sudo,
+                            xargs,
+                            shell_c: false,
+                            raw,
+                            env: env_wrapped,
+                        }),
+                        inner,
+                        extra_writes,
+                    };
+                }
+            },
+            "builtin" | "nohup" | "setsid" | "noglob" | "nocorrect" | "unbuffer" | "caffeinate" => {
                 i = skip_opts(words, i + 1, if base == "caffeinate" { "tw" } else { "" }, &[]);
             }
             "exec" => i = skip_opts(words, i + 1, "a", &[]),
@@ -190,16 +391,116 @@ fn resolve(simple: &Simple) -> Resolved {
             }
             "xargs" => {
                 xargs = true;
-                i = skip_opts(words, i + 1, "IJLnPsdEaRS", &["replace", "max-args", "max-procs", "max-lines", "max-chars", "delimiter", "arg-file", "eof"]);
+                i = skip_opts(
+                    words,
+                    i + 1,
+                    "IJLnPsdEaRS",
+                    &["replace", "max-args", "max-procs", "max-lines", "max-chars", "delimiter", "arg-file", "eof", "process-slot-var"],
+                );
+            }
+            "fish" => {
+                let mut k = i + 1;
+                let mut has_c = false;
+                while k < words.len() {
+                    let t = words[k].text.as_str();
+                    if t == "--" {
+                        break;
+                    }
+                    if let Some(val) = t.strip_prefix("--command=") {
+                        has_c = true;
+                        inner.push(shell_parse::parse(val));
+                        k += 1;
+                        continue;
+                    }
+                    if let Some(val) = t.strip_prefix("--init-command=") {
+                        inner.push(shell_parse::parse(val));
+                        k += 1;
+                        continue;
+                    }
+                    if t == "--command" {
+                        has_c = true;
+                        if let Some(s) = words.get(k + 1) {
+                            inner.push(shell_parse::parse(&s.text));
+                        }
+                        k += 2;
+                        continue;
+                    }
+                    if t == "--init-command" {
+                        if let Some(s) = words.get(k + 1) {
+                            inner.push(shell_parse::parse(&s.text));
+                        }
+                        k += 2;
+                        continue;
+                    }
+                    if let Some(long) = t.strip_prefix("--") {
+                        k += 1;
+                        if !long.contains('=') && matches!(long, "features" | "debug" | "debug-output" | "profile" | "profile-startup") {
+                            k += 1;
+                        }
+                        continue;
+                    }
+                    if t.starts_with('-') && t.len() > 1 {
+                        let mut adv = 1usize;
+                        for (byte_idx, ch) in t[1..].char_indices() {
+                            let rest = &t[1 + byte_idx + ch.len_utf8()..];
+                            if ch == 'c' || ch == 'C' {
+                                if ch == 'c' {
+                                    has_c = true;
+                                }
+                                if !rest.is_empty() {
+                                    inner.push(shell_parse::parse(rest));
+                                } else {
+                                    if let Some(s) = words.get(k + 1) {
+                                        inner.push(shell_parse::parse(&s.text));
+                                    }
+                                    adv = 2;
+                                }
+                                break;
+                            }
+                            if matches!(ch, 'd' | 'f' | 'o') {
+                                if rest.is_empty() {
+                                    adv = 2;
+                                }
+                                break;
+                            }
+                        }
+                        k += adv;
+                        continue;
+                    }
+                    break;
+                }
+                let args = words[i + 1..].to_vec();
+                return Resolved {
+                    cmd: Some(Cmd {
+                        name: "fish".into(),
+                        args,
+                        sudo,
+                        xargs,
+                        shell_c: has_c,
+                        raw: raw.clone(),
+                        env: env_wrapped,
+                    }),
+                    inner,
+                    extra_writes,
+                };
             }
             n if SHELLS.contains(&n) => {
                 // `sh -c 'script'`, `bash --norc -c 'script'`, `bash -o pipefail -c 'script'`
                 const SHELL_LONG_WITH_ARG: &[&str] = &["rcfile", "init-file"];
                 let mut k = i + 1;
                 let mut script_at = None;
+                let mut inline_script: Option<String> = None;
                 while k < words.len() {
                     let t = words[k].text.as_str();
                     if t == "--" {
+                        break;
+                    }
+                    if let Some(val) = t.strip_prefix("--command=") {
+                        inline_script = Some(val.to_string());
+                        break;
+                    }
+                    if t == "--command" {
+                        script_at = Some(k + 1);
                         break;
                     }
                     if let Some(long) = t.strip_prefix("--") {
@@ -225,22 +526,61 @@ fn resolve(simple: &Simple) -> Resolved {
                     break;
                 }
                 let args = words[i + 1..].to_vec();
-                if let Some(s) = script_at.and_then(|k| words.get(k)) {
+                let has_c = inline_script.is_some() || script_at.is_some();
+                if let Some(s) = inline_script {
+                    inner.push(shell_parse::parse(&s));
+                } else if let Some(s) = script_at.and_then(|k| words.get(k)) {
                     inner.push(shell_parse::parse(&s.text));
                 }
-                return Resolved { cmd: Some(Cmd { name: n.to_string(), args, sudo, xargs, shell_c: script_at.is_some(), raw: raw.clone(), env: env_wrapped }), inner };
+                return Resolved {
+                    cmd: Some(Cmd {
+                        name: n.to_string(),
+                        args,
+                        sudo,
+                        xargs,
+                        shell_c: has_c,
+                        raw: raw.clone(),
+                        env: env_wrapped,
+                    }),
+                    inner,
+                    extra_writes,
+                };
             }
             "eval" => {
                 let joined: Vec<&str> = words[i + 1..].iter().map(|w| w.text.as_str()).collect();
                 inner.push(shell_parse::parse(&joined.join(" ")));
-                return Resolved { cmd: Some(Cmd { name: "eval".into(), args: words[i + 1..].to_vec(), sudo, xargs, shell_c: true, raw: raw.clone(), env: env_wrapped }), inner };
+                return Resolved {
+                    cmd: Some(Cmd {
+                        name: "eval".into(),
+                        args: words[i + 1..].to_vec(),
+                        sudo,
+                        xargs,
+                        shell_c: true,
+                        raw: raw.clone(),
+                        env: env_wrapped,
+                    }),
+                    inner,
+                    extra_writes,
+                };
             }
             _ => {
-                return Resolved { cmd: Some(Cmd { name: base, args: words[i + 1..].to_vec(), sudo, xargs, shell_c: false, raw: raw.clone(), env: env_wrapped }), inner };
+                return Resolved {
+                    cmd: Some(Cmd {
+                        name: base,
+                        args: words[i + 1..].to_vec(),
+                        sudo,
+                        xargs,
+                        shell_c: false,
+                        raw: raw.clone(),
+                        env: env_wrapped,
+                    }),
+                    inner,
+                    extra_writes,
+                };
             }
         }
     }
-    Resolved { cmd: None, inner }
+    Resolved { cmd: None, inner, extra_writes }
 }
 
 /// Does this word (via `$(…)` / `<(…)` / backticks) download something?
@@ -251,7 +591,10 @@ fn word_downloads(w: &Word) -> bool {
 fn script_downloads(s: &Script) -> bool {
     s.pipelines.iter().any(|p| {
         p.cmds.iter().any(|c| {
-            resolve(c).cmd.is_some_and(|c| is_downloader(&c.name)) || c.words.iter().any(word_downloads)
+            resolve(c).cmd.is_some_and(|c| is_downloader(&c.name))
+                || c.words.iter().any(word_downloads)
+                || c.assigns.iter().any(|(_, w)| word_downloads(w))
+                || c.redirs.iter().any(|r| word_downloads(&r.target))
         })
     })
 }
@@ -561,10 +904,11 @@ impl Eng<'_> {
                 self.command(cmd);
             }
             self.redirects(simple);
+            self.extra_writes(&r.extra_writes);
             self.bare_sql(simple);
             stages.push((r.cmd, simple));
         }
-        self.pipeline_rules(&stages, p);
+        self.pipeline_rules(&stages, p, depth);
     }
 
     fn command(&mut self, cmd: &Cmd) {
@@ -636,7 +980,6 @@ impl Eng<'_> {
             n if is_sql_client(n) => v.extend(self.rule_sql_args(cmd)),
             _ => {}
         }
-        // `xargs <cmd>` for commands whose targets are not rm-like: nothing extra.
         v
     }
 
@@ -807,6 +1150,17 @@ impl Eng<'_> {
     fn rule_shred(&mut self, cmd: &Cmd) -> Option<Finding> {
         let f = split_args(&cmd.args);
         let crit = f.pos.iter().any(|w| is_raw_device(&w.text) || is_system_file(&w.text) || classify_path(w, self.env).0.is_critical());
+        if cmd.xargs {
+            return Some(one(
+                if crit { Severity::Critical } else { Severity::Warning },
+                if crit {
+                    "Overwrites a device or protected path with random data"
+                } else {
+                    "Overwrites every path piped into xargs with random data"
+                },
+                "Unlike rm, the data is destroyed, not just unlinked — no undo",
+            ));
+        }
         if f.pos.is_empty() {
             return None;
         }
@@ -836,19 +1190,104 @@ impl Eng<'_> {
 
     fn rule_truncate(&mut self, cmd: &Cmd) -> Option<Finding> {
         let f = split_args(&cmd.args);
-        let bad = f.pos.iter().find(|w| is_raw_device(&w.text) || is_system_file(&w.text))?;
-        Some(one(Severity::Critical, format!("Truncates {}", bad.text), "System file or raw device — contents are lost"))
+        if let Some(bad) = f.pos.iter().find(|w| is_raw_device(&w.text) || is_system_file(&w.text)) {
+            return Some(one(Severity::Critical, format!("Truncates {}", bad.text), "System file or raw device — contents are lost"));
+        }
+        if cmd.xargs {
+            return Some(one(
+                Severity::Warning,
+                "Truncates every path piped into xargs",
+                "Target list is only known at run time — file contents are lost",
+            ));
+        }
+        None
     }
 
     // ── permissions ──
 
     fn rule_chmod(&mut self, cmd: &Cmd) -> Option<Finding> {
-        let f = split_args(&cmd.args);
-        if !(f.has_short("R") || f.has_long("recursive")) {
+        let mut recursive = false;
+        let mut has_reference = false;
+        let mut mode_in_flag: Option<&str> = None;
+        let mut pos: Vec<&Word> = Vec::new();
+        let mut dd = false;
+        let mut i = 0;
+        while i < cmd.args.len() {
+            let w = &cmd.args[i];
+            let t = w.text.as_str();
+            if dd {
+                pos.push(w);
+                i += 1;
+                continue;
+            }
+            if t == "--" {
+                dd = true;
+                i += 1;
+                continue;
+            }
+            if t == "--recursive" {
+                recursive = true;
+                i += 1;
+                continue;
+            }
+            if t.starts_with("--reference=") {
+                has_reference = true;
+                i += 1;
+                continue;
+            }
+            if t == "--reference" {
+                has_reference = true;
+                i += 2; // consume reference file argument
+                continue;
+            }
+            if t.starts_with("--") {
+                i += 1;
+                continue;
+            }
+            if t.len() > 1 && t.starts_with('-') {
+                if cmd.name == "chmod" && !t[1..].chars().all(|c| "cfvRHLPhECNiI".contains(c)) {
+                    // Negative symbolic or octal mode (`-rwx`, `-w`, `-077`, `-u+w`):
+                    // this token IS the mode, not a short-option bundle.
+                    if mode_in_flag.is_none() {
+                        mode_in_flag = Some(t);
+                    } else {
+                        pos.push(w);
+                    }
+                } else if t[1..].contains('R') {
+                    recursive = true;
+                }
+                i += 1;
+                continue;
+            }
+            pos.push(w);
+            i += 1;
+        }
+
+        let has_separate_mode_or_owner = !has_reference && mode_in_flag.is_none();
+        let targets: &[&Word] = if has_separate_mode_or_owner {
+            if pos.is_empty() { &[] } else { &pos[1..] }
+        } else {
+            &pos[..]
+        };
+
+        if cmd.xargs {
+            if targets.iter().any(|w| classify_path(w, self.env).0.is_critical()) {
+                return Some(one(
+                    Severity::Critical,
+                    format!("Recursively changes {} on /, your home directory or a system path", if cmd.name == "chmod" { "permissions" } else { "ownership" }),
+                    "Can break sudo, ssh keys and the OS itself; there is no undo",
+                ));
+            }
+            return Some(one(
+                Severity::Warning,
+                format!("Changes {} on every path piped into xargs", if cmd.name == "chmod" { "permissions" } else { "ownership" }),
+                "The target list is only known at run time — inspect the producer output first",
+            ));
+        }
+
+        if !recursive {
             return None;
         }
-        let skip = if cmd.name == "chgrp" || cmd.name == "chown" || cmd.name == "chmod" { 1 } else { 0 };
-        let targets: Vec<&Word> = f.pos.iter().skip(skip).collect();
         if targets.iter().any(|w| classify_path(w, self.env).0.is_critical()) {
             return Some(one(
                 Severity::Critical,
@@ -856,8 +1295,8 @@ impl Eng<'_> {
                 "Can break sudo, ssh keys and the OS itself; there is no undo",
             ));
         }
-        if cmd.name == "chmod" {
-            let mode = f.pos.first().map(|w| w.text.as_str()).unwrap_or("");
+        if cmd.name == "chmod" && !has_reference {
+            let mode = mode_in_flag.or_else(|| pos.first().map(|w| w.text.as_str())).unwrap_or("");
             if mode.trim_start_matches('0') == "777" || matches!(mode, "a+rwx" | "ugo+rwx" | "o+rwx" | "a=rwx") {
                 return Some(one(
                     Severity::Warning,
@@ -873,10 +1312,41 @@ impl Eng<'_> {
 
     fn rule_git(&mut self, cmd: &Cmd) -> Option<Finding> {
         let a = &cmd.args;
+        let mut cwd = self.env.cwd.clone();
+        let update_cwd = |cwd: &mut Option<PathBuf>, dir: &str, dynamic: bool, glob: bool, home: Option<&str>| {
+            if dynamic || glob || dir.is_empty() {
+                *cwd = None;
+            } else if let Some(exp) = expand_home(dir, home) {
+                *cwd = Some(PathBuf::from(exp));
+            } else {
+                let p = PathBuf::from(dir);
+                if p.is_absolute() {
+                    *cwd = Some(p);
+                } else if let Some(base) = cwd.as_ref() {
+                    *cwd = Some(base.join(p));
+                } else {
+                    *cwd = None;
+                }
+            }
+        };
         let mut i = 0;
         while i < a.len() {
-            let t = a[i].text.as_str();
-            if matches!(t, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" | "--super-prefix" | "--config-env") {
+            let w = &a[i];
+            let t = w.text.as_str();
+            if t == "-C" || t == "--work-tree" {
+                if let Some(dir_w) = a.get(i + 1) {
+                    update_cwd(&mut cwd, &dir_w.text, dir_w.dynamic, dir_w.glob, self.env.home.as_deref());
+                } else {
+                    cwd = None;
+                }
+                i += 2;
+            } else if let Some(dir) = t.strip_prefix("-C").filter(|d| !d.is_empty()) {
+                update_cwd(&mut cwd, dir, w.dynamic, w.glob, self.env.home.as_deref());
+                i += 1;
+            } else if let Some(dir) = t.strip_prefix("--work-tree=") {
+                update_cwd(&mut cwd, dir, w.dynamic, w.glob, self.env.home.as_deref());
+                i += 1;
+            } else if matches!(t, "-c" | "--git-dir" | "--namespace" | "--exec-path" | "--super-prefix" | "--config-env") {
                 i += 2;
             } else if t.starts_with('-') {
                 i += 1;
@@ -887,7 +1357,6 @@ impl Eng<'_> {
         let sub = a.get(i)?.text.as_str();
         let rest = &a[i + 1..];
         let f = split_args(rest);
-        let cwd = self.env.cwd.clone();
         let budget = self.env.budget;
         match sub {
             "push" => {
@@ -948,7 +1417,7 @@ impl Eng<'_> {
                 }
                 Some(finding(sev, impacts))
             }
-            "reset" if f.has_long("hard") => {
+            "reset" if f.longs.iter().any(|l| l.starts_with("ha") && "hard".starts_with(l.as_str())) => {
                 let mut impacts = vec![Impact::new("Discards ALL uncommitted changes permanently", "Working directory and index are reset to match the target commit")];
                 let mut sev = Severity::Warning;
                 if let Some(out) = analysis::git(cwd.as_deref(), &["status", "--porcelain"], &budget) {
@@ -1001,6 +1470,15 @@ impl Eng<'_> {
                     Some(one(Severity::Warning, "Discards all uncommitted changes to tracked files here", "Restores them from the index/commit — local edits are lost"))
                 } else if f.has_short("f") || f.has_long("force") {
                     Some(one(Severity::Warning, "Forced checkout discards local modifications", "Uncommitted changes that conflict are overwritten"))
+                } else if f.has_short("B") {
+                    Some(one(Severity::Warning, "Resets an existing branch to a new start point (-B)", "Overwrites the branch pointer unconditionally if it already exists"))
+                } else {
+                    None
+                }
+            }
+            "switch" => {
+                if f.has_short("f") || f.has_long("force") || f.has_long("discard-changes") {
+                    Some(one(Severity::Warning, "Forced branch switch discards local modifications", "Uncommitted changes in the working tree or index are discarded"))
                 } else {
                     None
                 }
@@ -1059,46 +1537,73 @@ impl Eng<'_> {
 
     // ── redirections ──
 
+    fn check_write_target(&mut self, t: &str, append: bool) {
+        if is_raw_device(t) {
+            self.out.push(finding(
+                Severity::Critical,
+                vec![Impact::new(format!("Overwrites raw device: {t}"), "Destroys the partition table and all data on that disk")],
+            ));
+        } else if is_system_file(t) {
+            if append {
+                self.out.push(one(Severity::Warning, format!("Appends to system file {t}"), "A bad line can break boot, login or networking"));
+            } else {
+                self.out.push(one(Severity::Critical, format!("Truncates/overwrites system file {t}"), "Its previous contents are lost — can break the OS or logins"));
+            }
+        }
+    }
+
     fn redirects(&mut self, simple: &Simple) {
         for r in &simple.redirs {
             let out = r.op.starts_with('>') || r.op.starts_with("&>");
             if !out || r.op == ">&" && (r.target.text.chars().all(|c| c.is_ascii_digit() || c == '-')) {
                 continue;
             }
-            let t = r.target.text.as_str();
-            if is_raw_device(t) {
-                self.out.push(finding(
-                    Severity::Critical,
-                    vec![Impact::new(format!("Overwrites raw device: {t}"), "Destroys the partition table and all data on that disk")],
-                ));
-            } else if is_system_file(t) {
-                if r.op == ">>" {
-                    self.out.push(one(Severity::Warning, format!("Appends to system file {t}"), "A bad line can break boot, login or networking"));
-                } else {
-                    self.out.push(one(Severity::Critical, format!("Truncates/overwrites system file {t}"), "Its previous contents are lost — can break the OS or logins"));
-                }
-            }
+            self.check_write_target(r.target.text.as_str(), r.op == ">>" || r.op == "&>>");
+        }
+    }
+
+    fn extra_writes(&mut self, writes: &[ExtraWrite]) {
+        for ew in writes {
+            self.check_write_target(ew.target.text.as_str(), ew.append);
         }
     }
 
     // ── pipelines ──
 
-    fn pipeline_rules(&mut self, stages: &[(Option<Cmd>, &Simple)], p: &Pipeline) {
-        for (j, (cj, _)) in stages.iter().enumerate() {
+    fn pipeline_rules(&mut self, stages: &[(Option<Cmd>, &Simple)], p: &Pipeline, depth: usize) {
+        for (j, (cj, simple_j)) in stages.iter().enumerate() {
             let Some(cj) = cj else { continue };
-            let reads_script = (SHELLS.contains(&cj.name.as_str()) || INTERPRETERS.contains(&cj.name.as_str())) && !cj.shell_c && {
+            let shell_stdin = shell_reads_stdin(cj);
+            let interp_stdin = INTERPRETERS.contains(&cj.name.as_str()) && !cj.shell_c && {
                 let f = split_args(&cj.args);
-                // `sh script.sh` runs a file; `sh`, `sh -`, `sh -s -- args`, `python -` read stdin.
                 f.pos.is_empty() || f.has_short("s") || f.pos.first().is_some_and(|w| w.text == "-")
             };
-            if reads_script
-                && stages[..j].iter().any(|(c, _)| c.as_ref().is_some_and(|c| is_downloader(&c.name)))
-            {
+            let reads_script = shell_stdin || interp_stdin;
+            let upstream_downloads = stages[..j].iter().any(|(c, _)| c.as_ref().is_some_and(|c| is_downloader(&c.name)))
+                || simple_j.redirs.iter().any(|re| matches!(re.op.as_str(), "<<<" | "<<" | "<<-" | "<") && word_downloads(&re.target));
+            if reads_script && upstream_downloads {
                 let mut f = download_exec();
                 if cj.sudo {
                     f.impacts.insert(0, Impact::new("Running with sudo (root)", "The downloaded script gets full root access"));
                 }
                 self.out.push(f);
+            }
+            if shell_stdin {
+                let (stdin_scripts, non_literal_pipe) = stdin_shell_scripts(stages, j, cj, p);
+                for sub in &stdin_scripts {
+                    self.script(sub, depth + 1);
+                }
+                if non_literal_pipe && !upstream_downloads {
+                    let mut f = one(
+                        if cj.sudo { Severity::Critical } else { Severity::Warning },
+                        "Pipes dynamically generated or encoded output into a shell",
+                        "Commands constructed at run time cannot be fully inspected before execution",
+                    );
+                    if cj.sudo {
+                        f.impacts.insert(0, Impact::new("Running with sudo (root)", "The piped commands execute with full root access"));
+                    }
+                    self.out.push(f);
+                }
             }
             // producers feeding a SQL client (`echo 'DROP TABLE x' | psql`)
             if is_sql_client(&cj.name) {
@@ -1116,6 +1621,300 @@ impl Eng<'_> {
             }
         }
     }
+}
+
+/// Extract `(has_s_flag, positional_args)` for a shell invocation so options that
+/// take a separate value (`--rcfile foo`, `-o pipefail`, `fish -C cmd`) are not
+/// mistaken for a script filename.
+fn shell_positionals<'a>(shell_name: &str, args: &'a [Word]) -> (bool, Vec<&'a Word>) {
+    let mut has_s = false;
+    let mut pos = Vec::new();
+    let mut dd = false;
+    let mut k = 0;
+    while k < args.len() {
+        let w = &args[k];
+        let t = w.text.as_str();
+        if dd {
+            pos.push(w);
+            k += 1;
+            continue;
+        }
+        if t == "--" {
+            dd = true;
+            k += 1;
+            continue;
+        }
+        if let Some(long) = t.strip_prefix("--") {
+            k += 1;
+            if !long.contains('=') {
+                let takes_arg = if shell_name == "fish" {
+                    matches!(long, "init-command" | "command" | "features" | "debug" | "debug-output" | "profile" | "profile-startup")
+                } else {
+                    matches!(long, "rcfile" | "init-file" | "command")
+                };
+                if takes_arg {
+                    k += 1;
+                }
+            }
+            continue;
+        }
+        if (t.starts_with('-') || (shell_name != "fish" && t.starts_with('+'))) && t.len() > 1 {
+            let flags = &t[1..];
+            if t.starts_with('-') && flags.contains('s') {
+                has_s = true;
+            }
+            if shell_name == "fish" {
+                let mut adv = 1usize;
+                for (byte_idx, ch) in flags.char_indices() {
+                    if matches!(ch, 'c' | 'C' | 'd' | 'f' | 'o') {
+                        if flags[byte_idx + ch.len_utf8()..].is_empty() {
+                            adv = 2;
+                        }
+                        break;
+                    }
+                }
+                k += adv;
+            } else {
+                k += 1 + usize::from(flags.ends_with('o') || flags.ends_with('O'));
+            }
+            continue;
+        }
+        pos.push(w);
+        k += 1;
+    }
+    (has_s, pos)
+}
+
+fn shell_reads_stdin(cmd: &Cmd) -> bool {
+    if !SHELLS.contains(&cmd.name.as_str()) || cmd.shell_c {
+        return false;
+    }
+    let (has_s, pos) = shell_positionals(&cmd.name, &cmd.args);
+    pos.is_empty() || has_s || pos.first().is_some_and(|w| w.text == "-")
+}
+
+fn decode_c_escapes(s: &str) -> (String, bool) {
+    let mut out = String::new();
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        i += 1;
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        if i >= chars.len() {
+            out.push('\\');
+            break;
+        }
+        let esc = chars[i];
+        i += 1;
+        match esc {
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            'r' => out.push('\r'),
+            'a' => out.push('\x07'),
+            'b' => out.push('\x08'),
+            'f' => out.push('\x0c'),
+            'v' => out.push('\x0b'),
+            'e' | 'E' => out.push('\x1b'),
+            '\\' => out.push('\\'),
+            'c' => return (out, true),
+            'x' => {
+                let mut v = 0u32;
+                let mut n = 0;
+                while n < 2 && i < chars.len() {
+                    if let Some(d) = chars[i].to_digit(16) {
+                        v = v * 16 + d;
+                        i += 1;
+                        n += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if n > 0 {
+                    out.push(((v & 0xff) as u8) as char);
+                } else {
+                    out.push_str("\\x");
+                }
+            }
+            d @ '0'..='7' => {
+                let mut v = (d as u32) - ('0' as u32);
+                let max_extra = if d == '0' { 3 } else { 2 };
+                let mut n = 0;
+                while n < max_extra && i < chars.len() {
+                    match chars[i] {
+                        od @ '0'..='7' => {
+                            v = v * 8 + ((od as u32) - ('0' as u32));
+                            i += 1;
+                            n += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                out.push(((v & 0xff) as u8) as char);
+            }
+            other => {
+                out.push('\\');
+                out.push(other);
+            }
+        }
+    }
+    (out, false)
+}
+
+fn format_shell_printf(fmt: &str, vals: &[Word]) -> Option<String> {
+    let fmt_chars: Vec<char> = fmt.chars().collect();
+    let mut out = String::new();
+    let mut val_idx = 0usize;
+    for _pass in 0..64 {
+        let start_val_idx = val_idx;
+        let mut i = 0;
+        while i < fmt_chars.len() {
+            let c = fmt_chars[i];
+            if c == '\\' {
+                // Decode escape sequence starting at i - collect remaining non-% prefix or single escape.
+                let tail: String = fmt_chars[i..].iter().take_while(|&&ch| ch != '%').collect();
+                let (decoded, stop) = decode_c_escapes(&tail);
+                out.push_str(&decoded);
+                if stop {
+                    return Some(out);
+                }
+                i += tail.chars().count();
+                continue;
+            }
+            if c != '%' {
+                out.push(c);
+                i += 1;
+                continue;
+            }
+            i += 1;
+            if i >= fmt_chars.len() {
+                return None;
+            }
+            if fmt_chars[i] == '%' {
+                out.push('%');
+                i += 1;
+                continue;
+            }
+            while i < fmt_chars.len() && "-+ #0".contains(fmt_chars[i]) {
+                i += 1;
+            }
+            while i < fmt_chars.len() && fmt_chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i < fmt_chars.len() && fmt_chars[i] == '.' {
+                i += 1;
+                while i < fmt_chars.len() && fmt_chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            let conv = *fmt_chars.get(i)?;
+            i += 1;
+            let val = vals.get(val_idx).map(|w| w.text.as_str()).unwrap_or("");
+            val_idx += 1;
+            match conv {
+                's' => out.push_str(val),
+                'b' => {
+                    let (decoded, stop) = decode_c_escapes(val);
+                    out.push_str(&decoded);
+                    if stop {
+                        return Some(out);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        if val_idx >= vals.len() || val_idx == start_val_idx {
+            break;
+        }
+    }
+    Some(out)
+}
+
+/// If `up` is `echo` or `printf`, extract `(emitted_script, is_purely_literal)`.
+fn extract_echo_or_printf(up: &Cmd, simple: &Simple) -> Option<(String, bool)> {
+    if up.sudo || up.xargs || simple.redirs.iter().any(|r| r.op.starts_with('<')) {
+        return None;
+    }
+    let any_dyn = up.env || up.args.iter().any(|w| w.dynamic || w.glob);
+    match up.name.as_str() {
+        "echo" => {
+            let mut idx = 0usize;
+            let mut interpret_escapes = false;
+            let mut suppress_newline = false;
+            while idx < up.args.len() {
+                let t = up.args[idx].text.as_str();
+                if t.len() > 1 && t.starts_with('-') && t[1..].chars().all(|c| matches!(c, 'n' | 'e' | 'E')) {
+                    for ch in t[1..].chars() {
+                        match ch {
+                            'n' => suppress_newline = true,
+                            'e' => interpret_escapes = true,
+                            'E' => interpret_escapes = false,
+                            _ => {}
+                        }
+                    }
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+            let joined: String = up.args[idx..].iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+            let mut out = if interpret_escapes {
+                let (decoded, stop) = decode_c_escapes(&joined);
+                if stop {
+                    return Some((decoded, !any_dyn));
+                }
+                decoded
+            } else {
+                joined
+            };
+            if !suppress_newline {
+                out.push('\n');
+            }
+            Some((out, !any_dyn))
+        }
+        "printf" => {
+            let mut idx = 0usize;
+            if up.args.get(idx).is_some_and(|w| w.text == "-v" || w.text.starts_with("-v")) {
+                return None;
+            }
+            if up.args.get(idx).is_some_and(|w| w.text == "--") {
+                idx += 1;
+            }
+            let fmt = up.args.get(idx)?;
+            let out = format_shell_printf(&fmt.text, &up.args[idx + 1..])?;
+            Some((out, !any_dyn))
+        }
+        _ => None,
+    }
+}
+
+/// For a shell stage reading stdin, return `(parsed_stdin_scripts, has_non_literal_upstream_pipe)`.
+fn stdin_shell_scripts(stages: &[(Option<Cmd>, &Simple)], j: usize, cmd: &Cmd, p: &Pipeline) -> (Vec<Script>, bool) {
+    if !shell_reads_stdin(cmd) {
+        return (Vec::new(), false);
+    }
+    let mut scripts: Vec<Script> = p.stdin_texts.iter().map(|txt| shell_parse::parse(txt)).collect();
+    let mut non_literal_pipe = false;
+    if j > 0 {
+        if j == 1 {
+            if let Some((Some(up), up_simple)) = stages.first() {
+                if let Some((txt, purely_literal)) = extract_echo_or_printf(up, up_simple) {
+                    scripts.push(shell_parse::parse(&txt));
+                    non_literal_pipe = !purely_literal;
+                } else {
+                    non_literal_pipe = true;
+                }
+            } else {
+                non_literal_pipe = true;
+            }
+        } else {
+            non_literal_pipe = true;
+        }
+    }
+    (scripts, non_literal_pipe)
 }
 
 fn is_sql_client(n: &str) -> bool {
@@ -1310,9 +2109,11 @@ pub struct FlatCmd {
     pub env: bool,
     /// `VAR=value` prefixes (names only).
     pub assigns: Vec<String>,
-    /// Files this command's output redirections write.
+    /// Files this command's output redirections (or wrapper flags like `time -o`) write.
     pub writes: Vec<FlatArg>,
-    /// The program is not a plain literal (expansion, `eval`, unresolved wrapper).
+    /// Files this command's input redirections (`<`, `<>`) read, plus dynamic heredoc/herestring markers.
+    pub reads: Vec<FlatArg>,
+    /// The program is not a plain literal (expansion, `eval`, unresolved wrapper, non-literal `| sh`).
     pub opaque: bool,
 }
 
@@ -1326,6 +2127,23 @@ pub struct Flat {
 
 fn plain_program(raw: &str) -> bool {
     !raw.is_empty() && raw.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-' | '/' | '~'))
+}
+
+fn can_elide_shell_c(c: &Cmd, inner: &[Script], assigns: &[String], writes: &[FlatArg], reads: &[FlatArg]) -> bool {
+    if !c.shell_c || inner.is_empty() || c.sudo || c.xargs || c.env || !assigns.is_empty() || !writes.is_empty() || !reads.is_empty() {
+        return false;
+    }
+    if c.name == "eval" {
+        return !c.args.is_empty() && c.args.iter().all(|a| !a.dynamic && !a.glob);
+    }
+    // Only elide an outer shell when args are strictly `["-c", <non-dynamic-script>]`:
+    // never elide when `-C`, `--init-command`, `--rcfile`, `--init-file`, `-i`, or `$0`/`$1` args are present.
+    c.args.len() == 2
+        && c.args[0].text == "-c"
+        && !c.args[0].dynamic
+        && !c.args[0].glob
+        && !c.args[1].dynamic
+        && !c.args[1].glob
 }
 
 pub fn flatten(script: &Script) -> Flat {
@@ -1347,7 +2165,14 @@ fn flatten_script(s: &Script, depth: usize, out: &mut Flat, steps: &mut usize) {
         out.fork_bomb = true;
     }
     for p in &s.pipelines {
+        let mut stages: Vec<(Option<Cmd>, &Simple)> = Vec::with_capacity(p.cmds.len());
+        let mut resolved_stages: Vec<Resolved> = Vec::with_capacity(p.cmds.len());
         for simple in &p.cmds {
+            let r = resolve(simple);
+            stages.push((r.cmd.clone(), simple));
+            resolved_stages.push(r);
+        }
+        for (j, (simple, r)) in p.cmds.iter().zip(resolved_stages).enumerate() {
             *steps += 1;
             if *steps > MAX_STEPS {
                 out.truncated = true;
@@ -1359,25 +2184,52 @@ fn flatten_script(s: &Script, depth: usize, out: &mut Flat, steps: &mut usize) {
                     flatten_script(sub, depth + 1, out, steps);
                 }
             }
-            let r = resolve(simple);
             for inner in &r.inner {
                 flatten_script(inner, depth + 1, out, steps);
             }
-            let writes: Vec<FlatArg> = simple
+            let mut non_literal_pipe = false;
+            if let Some(cmd_ref) = &r.cmd {
+                let (stdin_scripts, non_lit) = stdin_shell_scripts(&stages, j, cmd_ref, p);
+                non_literal_pipe = non_lit;
+                for sub in &stdin_scripts {
+                    flatten_script(sub, depth + 1, out, steps);
+                }
+            }
+            let mut writes: Vec<FlatArg> = simple
                 .redirs
                 .iter()
                 .filter(|re| re.op.contains('>') || re.op == "<>")
                 .filter(|re| !(re.op.ends_with('&') && (re.target.text == "-" || re.target.text.chars().all(|c| c.is_ascii_digit()))))
                 .map(|re| FlatArg { text: re.target.text.clone(), dynamic: re.target.dynamic, glob: re.target.glob })
                 .collect();
+            writes.extend(
+                r.extra_writes
+                    .iter()
+                    .map(|ew| FlatArg { text: ew.target.text.clone(), dynamic: ew.target.dynamic, glob: ew.target.glob }),
+            );
+            let reads: Vec<FlatArg> = simple
+                .redirs
+                .iter()
+                .filter(|re| {
+                    re.op == "<"
+                        || re.op == "<>"
+                        || (re.op == "<&" && !(re.target.text == "-" || re.target.text.chars().all(|c| c.is_ascii_digit())))
+                        || (matches!(re.op.as_str(), "<<<" | "<<" | "<<-") && (re.target.dynamic || re.target.glob))
+                })
+                .map(|re| FlatArg { text: re.target.text.clone(), dynamic: re.target.dynamic, glob: re.target.glob })
+                .collect();
             let assigns: Vec<String> = simple.assigns.iter().map(|(n, _)| n.clone()).collect();
             match r.cmd {
-                // `sh -c '<script>'` / `eval ..`: the script's commands stand for it.
-                Some(c) if c.shell_c && !r.inner.is_empty() && !c.sudo && !c.xargs && !c.env && assigns.is_empty() && writes.is_empty() => {}
+                // `sh -c '<literal-script>'` / literal `eval ..`: the script's commands stand for it.
+                Some(c) if can_elide_shell_c(&c, &r.inner, &assigns, &writes, &reads) => {}
                 Some(c) => {
                     // The command word is the one just before its arguments; an expansion there is no literal program.
                     let name_dynamic = simple.words.len().checked_sub(c.args.len() + 1).and_then(|i| simple.words.get(i)).is_some_and(|w| w.dynamic);
-                    let opaque = name_dynamic || !plain_program(&c.raw) || c.name == "eval" || (c.shell_c && r.inner.is_empty());
+                    let opaque = name_dynamic
+                        || !plain_program(&c.raw)
+                        || c.name == "eval"
+                        || (c.shell_c && (r.inner.is_empty() || c.args.iter().any(|a| a.dynamic)))
+                        || non_literal_pipe;
                     out.cmds.push(FlatCmd {
                         name: if opaque { String::new() } else { c.name.clone() },
                         raw: c.raw.clone(),
@@ -1387,6 +2239,7 @@ fn flatten_script(s: &Script, depth: usize, out: &mut Flat, steps: &mut usize) {
                         env: c.env,
                         assigns,
                         writes,
+                        reads,
                         opaque,
                     });
                 }
@@ -1398,6 +2251,7 @@ fn flatten_script(s: &Script, depth: usize, out: &mut Flat, steps: &mut usize) {
                         args: simple.words.iter().skip(1).map(|w| FlatArg { text: w.text.clone(), dynamic: w.dynamic, glob: w.glob }).collect(),
                         assigns,
                         writes,
+                        reads,
                         opaque: true,
                         ..FlatCmd::default()
                     });

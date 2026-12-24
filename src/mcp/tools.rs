@@ -114,7 +114,8 @@ pub enum CallError {
 
 fn as_usize(j: &Json) -> Option<usize> {
     let n = j.as_f64()?;
-    (n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= 1e12).then_some(n as usize)
+    let max = (usize::MAX as u64).min(9_007_199_254_740_991) as f64;
+    (n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= max).then_some(n as usize)
 }
 
 fn req_usize(args: &Json, key: &str) -> Result<usize, CallError> {
@@ -269,7 +270,9 @@ pub fn strip_ansi(s: &str) -> String {
 }
 
 /// Keep at most `max` bytes of `s`, from the end, starting at a line boundary
-/// when one is available. Returns the text and whether anything was dropped.
+/// when an internal `\n` is available, or at the next ASCII whitespace boundary
+/// so single-line `KEY=SECRET` tokens are never half-sliced. Returns the text
+/// and whether anything was dropped.
 pub fn tail_capped(s: &str, max: usize) -> (&str, bool) {
     if s.len() <= max {
         return (s, false);
@@ -278,10 +281,15 @@ pub fn tail_capped(s: &str, max: usize) -> (&str, bool) {
     while !s.is_char_boundary(start) {
         start += 1;
     }
-    // Snap forward to the next line start so a secret is never cut in half.
-    if let Some(nl) = s[start..].find('\n') {
-        if start + nl + 1 < s.len() {
-            start += nl + 1;
+    // Snap forward to the next line start (or next ASCII whitespace on single-line
+    // output) so a secret straddling the cut is never sliced in half.
+    if let Some(nl) = s[start..].find('\n').filter(|&nl| start + nl + 1 < s.len()) {
+        start += nl + 1;
+    } else if start > 0 && !s.as_bytes()[start - 1].is_ascii_whitespace() {
+        if let Some(ws) = s[start..].find(|c: char| c.is_ascii_whitespace()) {
+            let after = start + ws;
+            let skip = s[after..].bytes().take_while(|b| *b == b' ' || *b == b'\t' || *b == b'\r').count();
+            start = after + skip;
         }
     }
     (&s[start..], true)
@@ -342,13 +350,26 @@ pub struct WinView<'a> {
     /// The window the OS has focused.
     pub focused: bool,
     pub wm: &'a WindowManager,
+    pub agents: Option<&'a crate::agents::AgentRegistry>,
 }
 
 impl<'a> WinView<'a> {
     /// A single-window view (headless / tests).
     #[allow(dead_code)]
     pub fn only(wm: &'a WindowManager) -> Self {
-        Self { id: wm.window_id(), focused: true, wm }
+        Self { id: wm.window_id(), focused: true, wm, agents: None }
+    }
+}
+
+fn agent_state_slug(st: crate::agents::AgentState) -> &'static str {
+    use crate::agents::AgentState;
+    match st {
+        AgentState::Starting => "starting",
+        AgentState::Working => "working",
+        AgentState::WaitingForUser => "waiting_for_user",
+        AgentState::Idle => "idle",
+        AgentState::Done { .. } => "done",
+        AgentState::Error => "error",
     }
 }
 
@@ -391,8 +412,18 @@ fn list_window_panes(win: &WinView, items: &mut Vec<String>) {
             let cwd = t.cwd.as_deref().map(red1);
             let title = p.title().map(red1);
             let running = running_command(t).map(|c| red1(&c));
+            let agent = match win.agents.and_then(|a| a.session(p.id)) {
+                Some(s) => format!(
+                    r#"{{"kind":{},"name":{},"state":{},"needs_attention":{}}}"#,
+                    quote(s.kind.slug()),
+                    quote(s.kind.name()),
+                    quote(agent_state_slug(s.state)),
+                    s.needs_attention,
+                ),
+                None => "null".to_string(),
+            };
             items.push(format!(
-                r#"{{"id":{},"window":{},"tab":{},"tab_title":{},"title":{},"cwd":{},"running_command":{},"cols":{},"rows":{},"focused":{},"alt_screen":{},"exited":{},"agent":null}}"#,
+                r#"{{"id":{},"window":{},"tab":{},"tab_title":{},"title":{},"cwd":{},"running_command":{},"cols":{},"rows":{},"focused":{},"alt_screen":{},"exited":{},"agent":{}}}"#,
                 p.id,
                 win.id,
                 ti,
@@ -405,6 +436,7 @@ fn list_window_panes(win: &WinView, items: &mut Vec<String>) {
                 focused,
                 t.is_alt_screen(),
                 p.exited.map_or("null".into(), |c| c.to_string()),
+                agent,
             ));
         }
     }
@@ -539,26 +571,50 @@ pub fn search_scrollback(wm: &WindowManager, pane_id: usize, query: &str, limit:
     let lines: Vec<&str> = joined.split('\n').collect();
     let exact = lines.len() == rows.len();
     let needle = query.to_lowercase();
+    let budget = MAX_TEXT_BYTES.saturating_sub(1024);
     let mut matches = Vec::new();
+    let mut used_bytes = 0usize;
+    let mut truncated = false;
+    let mut byte_capped = false;
     let mut count = 0usize;
     for i in (0..lines.len()).rev() {
         if !lines[i].to_lowercase().contains(&needle) {
             continue;
         }
         count += 1;
-        if matches.len() >= limit {
+        if matches.len() >= limit || byte_capped {
             continue;
         }
         let before: Vec<String> = lines[i.saturating_sub(context)..i].iter().map(|s| quote(s)).collect();
         let after: Vec<String> =
             lines[(i + 1).min(lines.len())..(i + 1 + context).min(lines.len())].iter().map(|s| quote(s)).collect();
-        matches.push(format!(
+        let entry = format!(
             r#"{{"line":{},"text":{},"before":[{}],"after":[{}]}}"#,
             start + i,
             quote(lines[i]),
             before.join(","),
             after.join(","),
-        ));
+        );
+        let sep = usize::from(!matches.is_empty());
+        if used_bytes + sep + entry.len() > budget {
+            truncated = true;
+            byte_capped = true;
+            if matches.is_empty() {
+                let max_line = budget.saturating_sub(128);
+                let mut cut = max_line.min(lines[i].len());
+                while !lines[i].is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                let clipped = format!(r#"{{"line":{},"text":{},"before":[],"after":[]}}"#, start + i, quote(&lines[i][..cut]));
+                if clipped.len() <= budget {
+                    used_bytes = clipped.len();
+                    matches.push(clipped);
+                }
+            }
+            continue;
+        }
+        used_bytes += sep + entry.len();
+        matches.push(entry);
     }
     let note = if exact {
         "null".to_string()
@@ -566,12 +622,13 @@ pub fn search_scrollback(wm: &WindowManager, pane_id: usize, query: &str, limit:
         quote("A multi-line secret was redacted; line numbers are approximate.")
     };
     Reply::ok(format!(
-        r#"{{"pane_id":{},"query":{},"searched_from_line":{},"total_matches":{},"returned":{},"redactions":{},"note":{},"matches":[{}]}}"#,
+        r#"{{"pane_id":{},"query":{},"searched_from_line":{},"total_matches":{},"returned":{},"truncated":{},"redactions":{},"note":{},"matches":[{}]}}"#,
         pane_id,
         quote(query),
         start,
         count,
         matches.len(),
+        truncated,
         redactions,
         note,
         matches.join(","),
@@ -727,7 +784,10 @@ mod tests {
     fn list_panes_spans_windows_with_unique_ids_and_one_focused_pane() {
         let w0 = wm_in_window(0, b"zero");
         let w1 = wm_in_window(1, b"one");
-        let views = [WinView { id: 0, focused: false, wm: &w0 }, WinView { id: 1, focused: true, wm: &w1 }];
+        let views = [
+            WinView { id: 0, focused: false, wm: &w0, agents: None },
+            WinView { id: 1, focused: true, wm: &w1, agents: None },
+        ];
         let j = json(&list_panes_all(&views));
         let panes = j.get("panes").unwrap();
         let (a, b) = (panes.idx(0).unwrap(), panes.idx(1).unwrap());
@@ -744,7 +804,10 @@ mod tests {
     fn pane_requests_reach_the_window_that_owns_the_pane() {
         let w0 = wm_in_window(0, b"alpha");
         let w1 = wm_in_window(1, b"beta");
-        let views = [WinView { id: 0, focused: true, wm: &w0 }, WinView { id: 1, focused: false, wm: &w1 }];
+        let views = [
+            WinView { id: 0, focused: true, wm: &w0, agents: None },
+            WinView { id: 1, focused: false, wm: &w1, agents: None },
+        ];
         let id1 = w1.tabs[0].active_pane().id;
         let r = answer_read(&views, &AppRequest::ReadPane { pane_id: id1, lines: 5, include_scrollback: false }).unwrap();
         assert_eq!(json(&r).get("text").and_then(Json::as_str), Some("beta"));
@@ -758,7 +821,7 @@ mod tests {
     fn resources_list_every_windows_panes() {
         let w0 = wm_in_window(0, b"a");
         let w1 = wm_in_window(1, b"b");
-        let views = [WinView::only(&w0), WinView { id: 1, focused: false, wm: &w1 }];
+        let views = [WinView::only(&w0), WinView { id: 1, focused: false, wm: &w1, agents: None }];
         let r = list_resources_all(&views);
         let j = json(&r);
         // two panes x (screen + blocks)
@@ -809,6 +872,7 @@ mod tests {
         );
         let j = json(&search_scrollback(&wm, 0, "error", 10, 1));
         assert_eq!(j.get("total_matches").and_then(Json::as_f64), Some(2.0));
+        assert_eq!(j.get("truncated").and_then(Json::as_bool), Some(false));
         let m0 = j.get("matches").and_then(|a| a.idx(0)).unwrap();
         assert_eq!(m0.get("text").and_then(Json::as_str), Some("delta error two"));
         assert_eq!(m0.get("before").and_then(|a| a.idx(0)).and_then(Json::as_str), Some("gamma"));
@@ -826,6 +890,15 @@ mod tests {
             parse_call("read_pane", &args(r#"{"pane_id":2,"lines":99999}"#), ask),
             Ok(AppRequest::ReadPane { pane_id: 2, lines: MAX_READ_LINES, include_scrollback: false })
         );
+        // High-window pane_ids `(win_id << 32) | local` above 1e12 up to 2^53 - 1 must parse cleanly.
+        let high_pane = (500u64 << 32) | 7;
+        assert!(high_pane as f64 > 1e12);
+        assert_eq!(
+            parse_call("read_pane", &args(&format!(r#"{{"pane_id":{high_pane}}}"#)), ask),
+            Ok(AppRequest::ReadPane { pane_id: high_pane as usize, lines: DEFAULT_READ_LINES, include_scrollback: false })
+        );
+        assert_eq!(as_usize(&Json::Num(9_007_199_254_740_991.0)), Some(9_007_199_254_740_991));
+        assert_eq!(as_usize(&Json::Num(9_007_199_254_740_992.0)), None);
         assert!(matches!(parse_call("read_pane", &args("{}"), ask), Err(CallError::Invalid(_))));
         assert!(matches!(parse_call("read_pane", &args(r#"{"pane_id":-1}"#), ask), Err(CallError::Invalid(_))));
         assert!(matches!(parse_call("read_pane", &args(r#"{"pane_id":1.5}"#), ask), Err(CallError::Invalid(_))));
@@ -842,6 +915,94 @@ mod tests {
             parse_call("search_scrollback", &args(r#"{"pane_id":1,"query":""}"#), ask),
             Err(CallError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn single_line_tail_capped_does_not_half_slice_secrets() {
+        let secret = "sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefgh";
+        let raw = format!("prefix_data API_KEY={secret} safe_tail_token\n");
+        // Choose `max` so `max * 2` lands directly inside `secret` on this single line.
+        let (out, redactions, truncated) = sanitize(&raw, 25);
+        assert!(truncated);
+        assert_eq!(redactions, 0, "half-sliced token was skipped cleanly before redaction");
+        assert!(!out.contains("0123456789abcdefgh"), "secret suffix must never leak: {out}");
+        assert!(out.contains("safe_tail_token"), "{out}");
+
+        // Also when the single-line secret is at the very end followed only by `\n`.
+        let raw_end = format!("prefix_data API_KEY={secret}\n");
+        let (out_end, _, truncated_end) = sanitize(&raw_end, 20);
+        assert!(truncated_end);
+        assert!(!out_end.contains("0123456789abcdefgh"), "trailing secret suffix must never leak: {out_end}");
+    }
+
+    #[test]
+    fn search_scrollback_caps_output_bytes_to_max_text_bytes() {
+        let mut wm = WindowManager::headless(240, 10);
+        wm.tabs[0].pane_mut(0).unwrap().terminal.set_max_scrollback(5_000);
+        let mut data = Vec::new();
+        for i in 0..800 {
+            data.extend_from_slice(
+                format!("MATCH_MARKER {i:04} {}\r\n", "x".repeat(200)).as_bytes(),
+            );
+        }
+        wm.tabs[0].pane_mut(0).unwrap().feed(&data);
+        let r = search_scrollback(&wm, 0, "MATCH_MARKER", MAX_MATCHES, MAX_CONTEXT);
+        assert!(r.text.len() <= MAX_TEXT_BYTES, "len {} exceeded MAX_TEXT_BYTES {}", r.text.len(), MAX_TEXT_BYTES);
+        let j = json(&r);
+        assert_eq!(j.get("truncated").and_then(Json::as_bool), Some(true));
+        let returned = j.get("returned").and_then(Json::as_f64).unwrap() as usize;
+        assert!(returned > 0 && returned < MAX_MATCHES);
+    }
+
+    #[test]
+    fn list_panes_reports_detected_agent_kind_and_state() {
+        use std::time::Instant;
+        use crate::agents::inbox::HookEvent;
+        use crate::agents::registry::PaneObs;
+        use crate::agents::state::HookKind;
+        use crate::agents::{AgentKind, AgentRegistry};
+
+        let wm = wm_in_window(2, b"claude session");
+        let pane_id = wm.tabs[0].active_pane().id;
+        let mut reg = AgentRegistry::new();
+        let ev = HookEvent {
+            pane_id: Some(pane_id),
+            agent: Some(AgentKind::ClaudeCode),
+            state: HookKind::Working,
+            message: Some("editing files".into()),
+            cwd: Some("/tmp/repo".into()),
+        };
+        reg.observe_hook(
+            &ev,
+            &|id| id == pane_id,
+            &|id| {
+                Some(PaneObs {
+                    uid: id,
+                    tab_index: 0,
+                    running_cmd: None,
+                    block_running: true,
+                    osc_seen: false,
+                    title: None,
+                    cwd: Some("/tmp/repo".into()),
+                    shell_exited: false,
+                    last_exit: None,
+                    bytes: 14,
+                    last_output: Some(Instant::now()),
+                    last_input: None,
+                    last_submit: None,
+                })
+            },
+            Instant::now(),
+        );
+
+        let views = [WinView { id: 2, focused: true, wm: &wm, agents: Some(&reg) }];
+        let j = json(&list_panes_all(&views));
+        let p = j.get("panes").and_then(|a| a.idx(0)).unwrap();
+        let ag = p.get("agent").expect("agent field present");
+        assert_eq!(ag.get("kind").and_then(Json::as_str), Some("claude"));
+        assert_eq!(ag.get("name").and_then(Json::as_str), Some("Claude Code"));
+        assert_eq!(ag.get("state").and_then(Json::as_str), Some("working"));
+        assert_eq!(ag.get("needs_attention").and_then(Json::as_bool), Some(false));
     }
 
     #[test]

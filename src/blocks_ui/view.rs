@@ -583,10 +583,8 @@ pub fn step_scroll_offset(total: usize, current_offset: usize, delta_visual: isi
 pub const EDGE_MARGIN: usize = 24;
 
 /// Toolbar for a block whose first visible row starts at pixel `row_y`,
-/// right-aligned inside `pane_x..pane_x + pane_w`. Finished blocks get all five
-/// buttons; running ones only the copy/AI actions. Labels switch to a compact
-/// form when the pane is narrow, and trailing buttons are dropped if even
-/// compact labels exceed `pane_w` (never overflows `pane_x + pane_w`).
+/// right-aligned inside `pane_x..pane_x + pane_w` at 1x scale.
+#[allow(dead_code)]
 pub fn toolbar_layout(
     pane_x: usize,
     pane_w: usize,
@@ -595,6 +593,23 @@ pub fn toolbar_layout(
     ch: usize,
     running: bool,
     collapsed: bool,
+) -> Toolbar {
+    toolbar_layout_scaled(pane_x, pane_w, row_y, cw, ch, running, collapsed, 1.0)
+}
+
+/// HiDPI-scaled variant of [`toolbar_layout`]: reserves at least
+/// `scrollbar::hit_rect_width_scaled(cw, scale)` at the right edge so toolbar
+/// buttons never collide with the scrollbar hit zone on Retina displays.
+#[allow(clippy::too_many_arguments)]
+pub fn toolbar_layout_scaled(
+    pane_x: usize,
+    pane_w: usize,
+    row_y: usize,
+    cw: usize,
+    ch: usize,
+    running: bool,
+    collapsed: bool,
+    scale: f32,
 ) -> Toolbar {
     let build = |labels: &[(Button, &'static str)]| -> (Vec<ToolbarButton>, usize) {
         let mut x = 0;
@@ -620,7 +635,7 @@ pub fn toolbar_layout(
         short.push((Button::Rerun, "run"));
         short.push((Button::Collapse, fold_short));
     }
-    let margin = EDGE_MARGIN.max(crate::ui::scrollbar::hit_rect_width(cw));
+    let margin = EDGE_MARGIN.max(crate::ui::scrollbar::hit_rect_width_scaled(cw, scale));
     let avail = pane_w.saturating_sub(margin);
     let (mut buttons, mut total) = build(&full);
     if total > avail {
@@ -698,4 +713,20 @@ mod toolbar_tests {
         assert_eq!(visual_to_raw_offset(100, 21, &folds), 70);
         assert_eq!(raw_to_visual_offset(100, 70, &folds), 21);
     }
+
+    #[test]
+    fn toolbar_layout_scaled_clears_hidpi_scrollbar_hit_zone() {
+        let pane = crate::window::PaneRect { x: 40, y: 0, width: 1200, height: 600 };
+        for (scale, cw, ch) in [(1.0f32, 9usize, 18usize), (2.0, 18, 36), (3.0, 27, 54)] {
+            let tb = toolbar_layout_scaled(pane.x, pane.width, 80, cw, ch, false, false, scale);
+            let sb = crate::ui::scrollbar::hit_rect_scaled(pane, cw, scale);
+            assert!(
+                tb.x + tb.w <= sb.x,
+                "toolbar right {} collided with scrollbar hit zone {} at scale {scale}",
+                tb.x + tb.w,
+                sb.x
+            );
+        }
+    }
 }
+

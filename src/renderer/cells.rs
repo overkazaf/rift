@@ -11,7 +11,7 @@ use crate::terminal::CursorStyle;
 
 /// One highlighted run of cells in a view row (search match; the selection
 /// is a cell background, see `Renderer::set_selection`).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HlRect {
     pub row: usize,
     /// Columns `c0..c1`.
@@ -340,4 +340,38 @@ mod tests {
         assert_eq!(off[..w * ch], on[..w * ch], "differently colored cells never form a ligature");
         assert_ne!(off[w * ch..2 * w * ch], on[w * ch..2 * w * ch], "same-colored -> does");
     }
+
+    #[test]
+    fn cpu_search_highlights_split_ligatures_via_damage_tracking() {
+        let Some(font) = ligature_font() else { return };
+        let mut r = Renderer::new(&font, 15.0, crate::config::Config::default().theme);
+        r.set_ligatures(true);
+        let (cw, ch) = (r.cell_width(), r.cell_height());
+        let (w, h) = (20 * cw, 3 * ch);
+        let area = PaneRect { x: 0, y: 0, width: w, height: h };
+        let blocks = crate::tools::blocks::BlockManager::new();
+        let mut wm = WindowManager::headless(20, 3);
+        wm.active_pane_mut().feed(b"x -> y\r\n\x1b[3;1H");
+
+        let mut plain = vec![0u32; w * h];
+        r.render_tabbed(&wm, area, &mut plain, w as u32, h as u32, &blocks);
+
+        // Highlight only '-' (col 2) WITHOUT calling invalidate(): hl_row_hash must
+        // dirty row 0 on the CPU path and break the "->" ligature at col 3 ('>').
+        r.set_highlights(0, vec![HlRect { row: 0, c0: 2, c1: 3, rgba: [80, 120, 200, 105] }]);
+        let mut split = vec![0u32; w * h];
+        r.render_tabbed(&wm, area, &mut split, w as u32, h as u32, &blocks);
+
+        let col3 = |buf: &[u32]| -> Vec<u32> {
+            (0..ch).flat_map(|y| (3 * cw..4 * cw).map(move |x| buf[y * w + x])).collect()
+        };
+        assert_ne!(col3(&plain), col3(&split), "search highlight edge must break CPU ligature");
+
+        // Clearing highlights repaints row 0 back to the unbroken ligature.
+        r.set_highlights(0, vec![]);
+        let mut restored = vec![0u32; w * h];
+        r.render_tabbed(&wm, area, &mut restored, w as u32, h as u32, &blocks);
+        assert_eq!(restored, plain);
+    }
 }
+

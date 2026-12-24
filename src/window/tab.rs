@@ -537,6 +537,16 @@ impl<T> PaneNode<T> {
         }
     }
 
+    /// Maximum same-axis chain length anywhere in this tree (including inside
+    /// child subtrees oriented perpendicularly to an ancestor split).
+    fn max_row_weight(&self) -> usize {
+        let here = self.row_weight(SplitDir::Horizontal).max(self.row_weight(SplitDir::Vertical));
+        match self {
+            PaneNode::Split { first, second, .. } => here.max(first.max_row_weight()).max(second.max_row_weight()),
+            PaneNode::Leaf(_) | PaneNode::Empty => here,
+        }
+    }
+
     /// Balance every split; same-direction chains get equal shares.
     fn equalize(&mut self) {
         if let PaneNode::Split { dir, ratio, first, second } = self {
@@ -546,6 +556,26 @@ impl<T> PaneNode<T> {
             }
             first.equalize();
             second.equalize();
+        }
+    }
+
+    /// Balance every split by subtree `row_weight`, clamping each divider
+    /// against `min_extent_with_inset` top-down inside `outer`.
+    fn equalize_clamped(&mut self, area: PaneRect, outer: PaneRect, min: MinSize, pane_inset: usize) {
+        if let PaneNode::Split { dir, ratio, first, second } = self {
+            let (wa, wb) = (first.row_weight(*dir), second.row_weight(*dir));
+            let r = if wa + wb > 0 { wa as f32 / (wa + wb) as f32 } else { 0.5 };
+            let total = extent(area, *dir);
+            let (before, after) = match dir {
+                SplitDir::Horizontal => (area.x > outer.x, area.right() < outer.right()),
+                SplitDir::Vertical => (area.y > outer.y, area.bottom() < outer.bottom()),
+            };
+            let m1 = first.min_extent_with_inset(*dir, min, before, true, pane_inset);
+            let m2 = second.min_extent_with_inset(*dir, min, true, after, pane_inset);
+            *ratio = clamp_ratio(r, total, m1, m2);
+            let (ra, rb) = split_rects(area, *dir, *ratio);
+            first.equalize_clamped(ra, outer, min, pane_inset);
+            second.equalize_clamped(rb, outer, min, pane_inset);
         }
     }
 
@@ -813,8 +843,7 @@ pub struct Tab {
     /// postponed while another tab was visible (flushed on tab switch).
     pub pending_area: Option<PaneRect>,
     /// Last `(area, cell_width, cell_height, pane_inset)` passed to `resize_to`,
-    /// used to immediately re-sync pane sizes on unzoom (e.g. `focus_pane`) and
-    /// clamp single-border equalization.
+    /// used to immediately re-sync pane sizes on unzoom and clamp equalization.
     last_layout: Option<(PaneRect, usize, usize, usize)>,
 }
 
@@ -828,6 +857,14 @@ impl Tab {
             zoomed: false,
             pending_area: None,
             last_layout: None,
+        }
+    }
+
+    /// Re-apply `self.last_layout` after clearing zoom so terminal and PTY
+    /// dimensions immediately return to their split-tree sizes.
+    fn resync_after_unzoom(&mut self) {
+        if let Some((area, cw, ch, inset)) = self.last_layout {
+            self.resize_to(cw, ch, area, inset);
         }
     }
 
@@ -921,15 +958,21 @@ impl Tab {
     }
 
     pub fn unzoom(&mut self) -> bool {
-        std::mem::replace(&mut self.zoomed, false)
+        let was_zoomed = std::mem::replace(&mut self.zoomed, false);
+        if was_zoomed {
+            self.resync_after_unzoom();
+        }
+        was_zoomed
     }
 
     /// Toggle zoom of the active pane. Returns the new state.
     pub fn toggle_zoom(&mut self) -> bool {
         if self.zoomed {
             self.zoomed = false;
+            self.resync_after_unzoom();
         } else if self.pane_count() > 1 {
             self.zoomed = true;
+            self.resync_after_unzoom();
         }
         self.zoomed
     }
@@ -992,7 +1035,7 @@ impl Tab {
 
     /// Split the active pane; the new pane takes focus. Unzooms first.
     pub fn split(&mut self, dir: SplitDir, new_pane: Pane) {
-        self.zoomed = false;
+        let was_zoomed = std::mem::replace(&mut self.zoomed, false);
         let target = self.active;
         let mut slot = Some(new_pane);
         if self.root.split_leaf(target, &mut 0, dir, &mut slot) {
@@ -1000,11 +1043,13 @@ impl Tab {
             self.active = target + 1;
             // Unguarded callers can nest splits arbitrarily deep; halving per level
             // would drive panes to zero width. Past a handful of panes in one row
-            // or column, fall back to equal shares so every pane keeps real size.
-            let crowd = self.root.row_weight(SplitDir::Horizontal).max(self.root.row_weight(SplitDir::Vertical));
-            if crowd > MAX_HALVED_ROW {
-                self.root.equalize();
+            // or column anywhere in the tree, fall back to equal shares.
+            if self.root.max_row_weight() > MAX_HALVED_ROW {
+                self.equalize();
             }
+        }
+        if was_zoomed {
+            self.resync_after_unzoom();
         }
     }
 
@@ -1014,9 +1059,12 @@ impl Tab {
         if self.pane_count() <= 1 {
             return true;
         }
-        self.zoomed = false;
+        let was_zoomed = std::mem::replace(&mut self.zoomed, false);
         let removed = self.active;
         self.active = self.root.close_with_focus(area, removed);
+        if was_zoomed {
+            self.resync_after_unzoom();
+        }
         false
     }
 
@@ -1032,9 +1080,7 @@ impl Tab {
             }
             self.active = idx;
             if was_zoomed {
-                if let Some((area, cw, ch, inset)) = self.last_layout {
-                    self.resize_to(cw, ch, area, inset);
-                }
+                self.resync_after_unzoom();
             }
         }
     }
@@ -1042,16 +1088,22 @@ impl Tab {
     pub fn focus_next(&mut self) {
         let n = self.pane_count();
         if n > 0 {
-            self.zoomed = false;
+            let was_zoomed = std::mem::replace(&mut self.zoomed, false);
             self.active = (self.active + 1) % n;
+            if was_zoomed {
+                self.resync_after_unzoom();
+            }
         }
     }
 
     pub fn focus_prev(&mut self) {
         let n = self.pane_count();
         if n > 0 {
-            self.zoomed = false;
+            let was_zoomed = std::mem::replace(&mut self.zoomed, false);
             self.active = self.active.checked_sub(1).unwrap_or(n - 1);
+            if was_zoomed {
+                self.resync_after_unzoom();
+            }
         }
     }
 
@@ -1064,8 +1116,11 @@ impl Tab {
     pub fn focus_dir(&mut self, area: PaneRect, dir: Direction) -> bool {
         match self.neighbor(area, dir) {
             Some(n) => {
-                self.zoomed = false;
+                let was_zoomed = std::mem::replace(&mut self.zoomed, false);
                 self.active = n;
+                if was_zoomed {
+                    self.resync_after_unzoom();
+                }
                 true
             }
             None => false,
@@ -1075,10 +1130,13 @@ impl Tab {
     /// Swap the active pane with its neighbour in `dir`; focus follows the pane.
     pub fn swap_dir(&mut self, area: PaneRect, dir: Direction) -> bool {
         let Some(n) = self.neighbor(area, dir) else { return false };
-        self.zoomed = false;
+        let was_zoomed = std::mem::replace(&mut self.zoomed, false);
         let a = self.active;
         self.root.swap_leaves(a, n);
         self.active = n;
+        if was_zoomed {
+            self.resync_after_unzoom();
+        }
         true
     }
 
@@ -1098,7 +1156,9 @@ impl Tab {
         };
         let active = self.active;
         if self.root.nudge_ancestor_with_inset(area, area, active, 0, dir.axis(), delta, min, pane_inset) {
-            self.zoomed = false;
+            if std::mem::replace(&mut self.zoomed, false) {
+                self.resync_after_unzoom();
+            }
             true
         } else {
             false
@@ -1106,7 +1166,11 @@ impl Tab {
     }
 
     pub fn equalize(&mut self) {
-        self.root.equalize();
+        if let Some((area, cw, ch, inset)) = self.last_layout {
+            self.root.equalize_clamped(area, area, MinSize::from_cells(cw, ch), inset);
+        } else {
+            self.root.equalize();
+        }
     }
 
     /// Equalize one divider (pre-order index) weighted by subtree `row_weight`,
@@ -1473,5 +1537,103 @@ mod tests {
         assert_eq!(border_hit(&b, 45, 25, 12), Some((1, SplitDir::Vertical)));
         // Point (49, 20) is dist 1 from x=50 and dist 5 from y=25 -> root horizontal wins.
         assert_eq!(border_hit(&b, 49, 20, 12), Some((0, SplitDir::Horizontal)));
+    }
+
+    #[test]
+    fn equalize_clamps_against_min_extent_and_split_checks_recursive_row_weight() {
+        // Recursive `max_row_weight`: vertical root whose second child has a
+        // 7-pane horizontal chain (`root.row_weight(Horizontal) == 1`, but
+        // `root.max_row_weight() == 7 > MAX_HALVED_ROW`).
+        let mut tab = Tab::new(Pane::scripted(0, 80, 24));
+        tab.split(SplitDir::Vertical, Pane::scripted(1, 80, 12));
+        for id in 2..=7 {
+            tab.active = tab.pane_count() - 1;
+            tab.split(SplitDir::Horizontal, Pane::scripted(id, 10, 12));
+        }
+        assert_eq!(tab.root.row_weight(SplitDir::Horizontal), 1);
+        assert_eq!(tab.root.max_row_weight(), 7);
+        let wide = area(1400, 400);
+        let bottom_widths: Vec<usize> = tab
+            .tree_layouts(wide)
+            .into_iter()
+            .skip(1)
+            .map(|(_, r)| r.width)
+            .collect();
+        let mn = *bottom_widths.iter().min().unwrap();
+        let mx = *bottom_widths.iter().max().unwrap();
+        assert!(mx - mn <= 8, "nested chain should have been equalized, got {bottom_widths:?}");
+
+        // Clamped `Tab::equalize()` when `last_layout` is set with divider inset:
+        // 1 pane on left | (1 pane | 1 pane) on right in a tight 631px area
+        // (cw=10, ch=20 -> MIN_COLS*10=200px per leaf, inset=5 -> right subtree
+        // needs 205 + 1 + 205 = 411px + 5px at root divider = 416px; left needs 205px).
+        let mut t2 = Tab::new(Pane::scripted(10, 60, 20));
+        t2.split(SplitDir::Horizontal, Pane::scripted(11, 30, 20));
+        t2.active = 1;
+        t2.split(SplitDir::Horizontal, Pane::scripted(12, 15, 20));
+        // Distort root ratio first, record tight `last_layout`, then equalize().
+        t2.root.set_ratio_at(0, &mut 0, 0.8);
+        let tight = area(622, 400);
+        t2.resize_to(10, 20, tight, 5);
+        t2.equalize();
+        t2.resize_to(10, 20, tight, 5);
+        for p in t2.panes() {
+            assert!(p.terminal.cols >= MIN_COLS, "clamped equalize left pane at {} cols", p.terminal.cols);
+        }
+    }
+
+    #[test]
+    fn all_unzoom_paths_resync_pane_dimensions() {
+        let a = area(600, 400); // 60x20 cells at 10x20 px
+        let make_zoomed_pair = || {
+            let mut tab = Tab::new(Pane::scripted(0, 60, 20));
+            tab.split(SplitDir::Horizontal, Pane::scripted(1, 30, 20));
+            tab.resize_to(10, 20, a, 0);
+            tab.active = 0;
+            assert!(tab.toggle_zoom());
+            assert_eq!(tab.pane(0).unwrap().terminal.cols, 60);
+            tab
+        };
+
+        // 1. unzoom()
+        let mut t = make_zoomed_pair();
+        assert!(t.unzoom());
+        assert!(t.pane(0).unwrap().terminal.cols <= 30);
+
+        // 2. toggle_zoom() off
+        let mut t = make_zoomed_pair();
+        assert!(!t.toggle_zoom());
+        assert!(t.pane(0).unwrap().terminal.cols <= 30);
+
+        // 3. focus_next()
+        let mut t = make_zoomed_pair();
+        t.focus_next();
+        assert!(!t.is_zoomed() && t.pane(0).unwrap().terminal.cols <= 30);
+
+        // 4. focus_prev()
+        let mut t = make_zoomed_pair();
+        t.focus_prev();
+        assert!(!t.is_zoomed() && t.pane(0).unwrap().terminal.cols <= 30);
+
+        // 5. focus_dir()
+        let mut t = make_zoomed_pair();
+        assert!(t.focus_dir(a, Direction::Right));
+        assert!(!t.is_zoomed() && t.pane(0).unwrap().terminal.cols <= 30);
+
+        // 6. swap_dir()
+        let mut t = make_zoomed_pair();
+        assert!(t.swap_dir(a, Direction::Right));
+        assert!(!t.is_zoomed() && t.active_pane().terminal.cols <= 30);
+
+        // 7. close_pane() on a 3-pane zoomed tab resyncs remaining 2 panes
+        let mut t3 = Tab::new(Pane::scripted(0, 60, 20));
+        t3.split(SplitDir::Horizontal, Pane::scripted(1, 30, 20));
+        t3.split(SplitDir::Vertical, Pane::scripted(2, 30, 10));
+        t3.resize_to(10, 20, a, 0);
+        assert!(t3.toggle_zoom());
+        assert_eq!(t3.active_pane().terminal.cols, 60);
+        assert!(!t3.close_pane(a));
+        assert!(!t3.is_zoomed());
+        assert!(t3.panes().iter().all(|p| p.terminal.cols <= 30));
     }
 }

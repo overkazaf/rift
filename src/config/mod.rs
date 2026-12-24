@@ -31,7 +31,12 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     let mode = {
         use std::os::unix::fs::PermissionsExt;
-        if path.file_name().and_then(|n| n.to_str()) == Some("config.toml") {
+        let is_cfg = path.file_name().and_then(|n| n.to_str()) == Some("config.toml")
+            || resolve_write_target(path)
+                .ok()
+                .and_then(|t| t.file_name().and_then(|n| n.to_str()).map(|s| s == "config.toml"))
+                .unwrap_or(false);
+        if is_cfg {
             Some(0o600)
         } else {
             std::fs::metadata(path).ok().map(|m| m.permissions().mode() & 0o777)
@@ -48,17 +53,48 @@ pub fn write_atomic_mode(path: &Path, bytes: &[u8], mode: u32) -> std::io::Resul
     write_atomic_inner(path, bytes, Some(mode))
 }
 
+/// Resolve `path` through symlinks so dotfile managers (GNU Stow, chezmoi,
+/// Nix Home Manager) keep their symlink intact when Rift saves config/state.
+fn resolve_write_target(path: &Path) -> std::io::Result<PathBuf> {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Ok(path.to_path_buf());
+    };
+    if !meta.file_type().is_symlink() {
+        return Ok(path.to_path_buf());
+    }
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return Ok(real);
+    }
+    // Dangling symlink (target not yet created): follow up to 16 link hops.
+    let mut cur = path.to_path_buf();
+    for _ in 0..16 {
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => {
+                let link = std::fs::read_link(&cur)?;
+                cur = if link.is_absolute() {
+                    link
+                } else {
+                    cur.parent().unwrap_or_else(|| Path::new(".")).join(link)
+                };
+            }
+            _ => return Ok(cur),
+        }
+    }
+    std::fs::canonicalize(path)
+}
+
 fn write_atomic_inner(path: &Path, bytes: &[u8], mode: Option<u32>) -> std::io::Result<()> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    if let Some(parent) = path.parent() {
+    let target = resolve_write_target(path)?;
+    if let Some(parent) = target.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
     }
     let pid = std::process::id();
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("rift");
-    let tmp = path.with_file_name(format!(".{fname}.{pid}.{seq}.tmp"));
+    let fname = target.file_name().and_then(|n| n.to_str()).unwrap_or("rift");
+    let tmp = target.with_file_name(format!(".{fname}.{pid}.{seq}.tmp"));
 
     let write_res: std::io::Result<()> = (|| {
         use std::io::Write;
@@ -78,9 +114,9 @@ fn write_atomic_inner(path: &Path, bytes: &[u8], mode: Option<u32>) -> std::io::
         #[cfg(not(unix))]
         let _ = mode;
         f.write_all(bytes)?;
-        f.flush()?;
+        f.sync_all()?;
         drop(f);
-        std::fs::rename(&tmp, path)
+        std::fs::rename(&tmp, &target)
     })();
     if write_res.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -883,6 +919,57 @@ mod tests {
             let other_mode = std::fs::metadata(&other).unwrap().permissions().mode() & 0o777;
             assert_eq!(other_mode, 0o640, "existing permissions must be preserved");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_preserves_symlinks_and_permissions() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("rift-atomic-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dotfiles = dir.join("dotfiles");
+        let cfg_dir = dir.join("cfg");
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+
+        // 1. Existing symlinked config.toml stays a symlink and target enforces 0600.
+        let real_cfg = dotfiles.join("rift-config.toml");
+        std::fs::write(&real_cfg, b"font_size = 14\n").unwrap();
+        std::fs::set_permissions(&real_cfg, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let link_cfg = cfg_dir.join("config.toml");
+        symlink(&real_cfg, &link_cfg).unwrap();
+
+        write_atomic(&link_cfg, b"font_size = 16\n").unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link_cfg).unwrap().file_type().is_symlink(),
+            "config.toml symlink must not be clobbered"
+        );
+        assert_eq!(std::fs::read(&real_cfg).unwrap(), b"font_size = 16\n");
+        let cfg_mode = std::fs::metadata(&real_cfg).unwrap().permissions().mode() & 0o777;
+        assert_eq!(cfg_mode, 0o600, "symlinked config.toml target must enforce 0600");
+
+        // 2. Non-config symlink preserves target's 0640 permissions.
+        let real_state = dotfiles.join("bookmarks.json");
+        std::fs::write(&real_state, b"[]").unwrap();
+        std::fs::set_permissions(&real_state, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let link_state = cfg_dir.join("bookmarks.json");
+        symlink(&real_state, &link_state).unwrap();
+
+        write_atomic(&link_state, b"[1]").unwrap();
+        assert!(std::fs::symlink_metadata(&link_state).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&real_state).unwrap(), b"[1]");
+        let state_mode = std::fs::metadata(&real_state).unwrap().permissions().mode() & 0o777;
+        assert_eq!(state_mode, 0o640);
+
+        // 3. Dangling symlink creates target file without breaking the symlink.
+        let dangling_target = dotfiles.join("sub").join("session.json");
+        let dangling_link = cfg_dir.join("session.json");
+        symlink(&dangling_target, &dangling_link).unwrap();
+        write_atomic_mode(&dangling_link, b"{}", 0o600).unwrap();
+        assert!(std::fs::symlink_metadata(&dangling_link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&dangling_target).unwrap(), b"{}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -21,7 +21,7 @@ done
 # e.g. a lipo'd universal binary)
 if [ -z "${SKIP_BUILD:-}" ]; then
     echo "Building release..."
-    cargo build --release --features gpu,webview 2>/dev/null || cargo build --release
+    cargo build --release --features gpu,webview
 fi
 
 # Create bundle structure

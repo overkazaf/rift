@@ -277,7 +277,7 @@ pub fn compose(
     match prop {
         Some(p) => {
             let size = th as f32 * 0.42;
-            let tw = p.width(title, size, false);
+            let tw = p.width(title, size, true);
             let x = (win_w as f32 - tw) / 2.0;
             let y = (th as f32 - size) / 2.0 - size * 0.06;
             p.draw(&mut win, win_w, x, y, title, size, true, fg, win_w);

@@ -32,18 +32,37 @@ impl Object {
     }
 }
 
+const MAX_DEPTH: usize = 64;
+const MAX_PARSE_INPUT: usize = 128 * 1024;
+
+fn cap_input(text: &str) -> &str {
+    if text.len() <= MAX_PARSE_INPUT {
+        return text;
+    }
+    let mut end = MAX_PARSE_INPUT;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 /// First well-formed JSON object found anywhere in `text`.
 pub fn parse_first_object(text: &str) -> Option<Object> {
+    let text = cap_input(text);
     let chars: Vec<char> = text.chars().collect();
-    let mut start = 0;
-    while start < chars.len() {
-        if chars[start] == '{' {
-            let mut p = Parser { c: &chars, i: start };
-            if let Some(obj) = p.object() {
+    let mut failed = vec![false; chars.len()];
+    for start in 0..chars.len() {
+        if chars[start] == '{' && !failed[start] {
+            let mut p = Parser {
+                c: &chars,
+                i: start,
+                max_depth_hit: false,
+                failed: &mut failed,
+            };
+            if let Some(obj) = p.object(0) {
                 return Some(obj);
             }
         }
-        start += 1;
     }
     None
 }
@@ -59,6 +78,7 @@ const COMMAND_KEYS: &[&str] = &["command", "cmd", "fix", "suggestion"];
 /// Only call this when [`parse_first_object`] found nothing: a well-formed
 /// `{"command": null}` is an answer ("no fix"), not garbage to dig in.
 pub fn lenient_reply(raw: &str) -> Option<(String, String)> {
+    let raw = cap_input(raw);
     let command = COMMAND_KEYS.iter().find_map(|k| quoted_value(raw, k).or_else(|| line_value(raw, k)))?;
     let explanation = quoted_value(raw, "explanation").or_else(|| line_value(raw, "explanation")).unwrap_or_default();
     Some((command, explanation))
@@ -142,6 +162,8 @@ fn line_value(raw: &str, key: &str) -> Option<String> {
 struct Parser<'a> {
     c: &'a [char],
     i: usize,
+    max_depth_hit: bool,
+    failed: &'a mut [bool],
 }
 
 impl Parser<'_> {
@@ -161,7 +183,24 @@ impl Parser<'_> {
         }
     }
 
-    fn object(&mut self) -> Option<Object> {
+    fn object(&mut self, depth: usize) -> Option<Object> {
+        if depth > MAX_DEPTH {
+            self.max_depth_hit = true;
+            return None;
+        }
+        self.ws();
+        let obj_start = self.i;
+        if self.c.get(obj_start) != Some(&'{') || self.failed[obj_start] {
+            return None;
+        }
+        let parsed = self.object_inner(depth);
+        if parsed.is_none() && !self.max_depth_hit {
+            self.failed[obj_start] = true;
+        }
+        parsed
+    }
+
+    fn object_inner(&mut self, depth: usize) -> Option<Object> {
         if !self.eat('{') {
             return None;
         }
@@ -175,7 +214,7 @@ impl Parser<'_> {
             if !self.eat(':') {
                 return None;
             }
-            let val = self.value()?;
+            let val = self.value(depth + 1)?;
             out.push((key, val));
             if self.eat(',') {
                 continue;
@@ -187,26 +226,34 @@ impl Parser<'_> {
         }
     }
 
-    fn value(&mut self) -> Option<Val> {
+    fn value(&mut self, depth: usize) -> Option<Val> {
+        if depth > MAX_DEPTH {
+            self.max_depth_hit = true;
+            return None;
+        }
         self.ws();
         match *self.c.get(self.i)? {
             '"' => self.string().map(Val::Str),
             '{' => {
-                self.object()?;
+                self.object(depth)?;
                 Some(Val::Other)
             }
-            '[' => self.skip_array().map(|_| Val::Other),
+            '[' => self.skip_array(depth).map(|_| Val::Other),
             _ => self.literal(),
         }
     }
 
-    fn skip_array(&mut self) -> Option<()> {
+    fn skip_array(&mut self, depth: usize) -> Option<()> {
+        if depth > MAX_DEPTH {
+            self.max_depth_hit = true;
+            return None;
+        }
         self.i += 1; // '['
         if self.eat(']') {
             return Some(());
         }
         loop {
-            self.value()?;
+            self.value(depth + 1)?;
             if self.eat(',') {
                 continue;
             }
@@ -386,5 +433,28 @@ mod tests {
         assert_eq!(lenient_reply("command: `echo \"hi\"`"), Some(("echo \"hi\"".into(), "".into())));
         assert_eq!(lenient_reply("command: \"a\" \"b\""), Some(("\"a\" \"b\"".into(), "".into())));
         assert_eq!(lenient_reply("command: \"cargo build\""), Some(("cargo build".into(), "".into())));
+    }
+
+    #[test]
+    fn recursion_guard_and_linear_scan_survive_deep_and_malformed_inputs() {
+        // 1) Deeply nested arrays/objects (> MAX_DEPTH) must not overflow the stack.
+        let deep_arr = format!("{{\"a\": {}0{}, \"command\": \"ls\"}}", "[".repeat(5_000), "]".repeat(5_000));
+        assert!(parse_first_object(&deep_arr).is_none());
+
+        let deep_obj = format!("{}{}", "{\"a\":".repeat(5_000), "}".repeat(5_000));
+        assert!(parse_first_object(&deep_obj).is_none());
+
+        // 2) Pathological unclosed multi-KB inputs complete in milliseconds, not O(N^2).
+        let t0 = std::time::Instant::now();
+        let unclosed = format!("{}{}", "{\"a\":".repeat(40), "[1,".repeat(30_000));
+        assert!(parse_first_object(&unclosed).is_none());
+        let braces = "{".repeat(100_000);
+        assert!(parse_first_object(&braces).is_none());
+        assert!(t0.elapsed().as_secs() < 2);
+
+        // 3) Oversized input with multi-byte chars at 128 KB boundary stays UTF-8 safe.
+        let mut huge = "{\"command\": \"pwd\"} ".to_string();
+        huge.push_str(&"中".repeat(60_000));
+        assert_eq!(parse_first_object(&huge).unwrap().get_str("command"), Some("pwd"));
     }
 }

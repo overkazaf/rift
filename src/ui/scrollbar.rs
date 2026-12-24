@@ -109,23 +109,27 @@ pub fn hit_track_scaled(
 }
 
 /// Pixel width of the scrollbar hit zone for `cell_w`.
+#[allow(dead_code)]
 pub fn hit_rect_width(cell_w: usize) -> usize {
-    (cell_w + 4).clamp(10, 24)
+    hit_rect_width_scaled(cell_w, 1.0)
+}
+
+/// HiDPI-scaled pixel width of the scrollbar hit zone for `cw`.
+pub fn hit_rect_width_scaled(cw: usize, scale: f32) -> usize {
+    let s = scale.clamp(1.0, 4.0);
+    (cw + (4.0 * s).round() as usize)
+        .clamp((10.0 * s).round() as usize, (24.0 * s).round() as usize)
 }
 
 /// Pixel rect of the hit zone (wider than the drawn bar) for a pane.
 #[allow(dead_code)]
 pub fn hit_rect(pane: PaneRect, cell_w: usize) -> PaneRect {
-    let w = hit_rect_width(cell_w).min(pane.width);
-    PaneRect { x: pane.x + pane.width - w, y: pane.y, width: w, height: pane.height }
+    hit_rect_scaled(pane, cell_w, 1.0)
 }
 
 /// HiDPI-scaled variant of [`hit_rect`].
 pub fn hit_rect_scaled(pane: PaneRect, cell_w: usize, scale: f32) -> PaneRect {
-    let s = scale.clamp(1.0, 4.0);
-    let w = (cell_w + (4.0 * s).round() as usize)
-        .clamp((10.0 * s).round() as usize, (24.0 * s).round() as usize)
-        .min(pane.width);
+    let w = hit_rect_width_scaled(cell_w, scale).min(pane.width);
     PaneRect { x: pane.x + pane.width - w, y: pane.y, width: w, height: pane.height }
 }
 
@@ -535,4 +539,19 @@ mod tests {
         let r2 = hit_rect_scaled(pane, 20, 2.0);
         assert!(r2.width > r1.width);
     }
+
+    #[test]
+    fn hit_rect_width_scaled_matches_hit_rect_across_scales() {
+        let pane = PaneRect { x: 20, y: 10, width: 1000, height: 400 };
+        for cw in [4usize, 9, 14, 28] {
+            assert_eq!(hit_rect_width(cw), hit_rect_width_scaled(cw, 1.0));
+            for scale in [0.5f32, 1.0, 1.5, 2.0, 3.0, 5.0] {
+                assert_eq!(
+                    hit_rect_width_scaled(cw, scale),
+                    hit_rect_scaled(pane, cw, scale).width
+                );
+            }
+        }
+    }
 }
+

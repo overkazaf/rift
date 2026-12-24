@@ -85,12 +85,42 @@ pub enum StartupDemo {
 
 static STARTUP: Mutex<Option<StartupDemo>> = Mutex::new(None);
 
+pub(crate) fn read_cast_file_with_limit(
+    path: &std::path::Path,
+    max_bytes: u64,
+) -> Result<String, String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Ok(meta) = file.metadata() {
+        if meta.len() > max_bytes {
+            return Err(format!(
+                "{}: recording exceeds maximum size ({} bytes > {} bytes)",
+                path.display(),
+                meta.len(),
+                max_bytes
+            ));
+        }
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!(
+            "{}: recording exceeds maximum size ({} bytes)",
+            path.display(),
+            max_bytes
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// Validate `rift --demo <arg>` and remember it for the first window.
 pub fn set_startup(arg: &str) -> Result<(), String> {
     let sd = if let Some(d) = find(arg) {
         StartupDemo::Bundled(d.id)
     } else if arg.ends_with(".cast") && std::path::Path::new(arg).is_file() {
-        let src = std::fs::read_to_string(arg).map_err(|e| format!("{arg}: {e}"))?;
+        let src = read_cast_file_with_limit(std::path::Path::new(arg), cast::MAX_CAST_FILE_BYTES)?;
         Cast::parse(&src).map_err(|e| format!("{arg}: {e}"))?;
         StartupDemo::File(PathBuf::from(arg))
     } else {
@@ -175,7 +205,7 @@ impl TutorialUi {
     }
 
     pub fn play_file(&mut self, path: &std::path::Path, cell: (usize, usize)) -> Result<(), String> {
-        let src = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let src = read_cast_file_with_limit(path, cast::MAX_CAST_FILE_BYTES)?;
         let cast = Cast::parse(&src)?;
         let title = if cast.title.is_empty() {
             format!("Recording: {}", path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default())

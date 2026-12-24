@@ -205,3 +205,62 @@ fn redraw_throttle_paces_starting_and_countdown_paints() {
     assert!(due3);
     assert!(RANGE_WAIT >= crate::review::git::SNAPSHOT_TIMEOUT);
 }
+
+#[test]
+fn managed_panes_cannot_arm_via_toggle_pause_and_are_disarmed_and_pruned() {
+    let mut wf = Workflows::new();
+    wf.runs.push(Run::Review(review_run(88))); // manages panes 10 and 11
+    wf.queue_mut(10).push("queued follow-up");
+    wf.queue_mut(10).paused = true;
+
+    // Unpausing a workflow-managed pane's queue must NOT arm it while the run is active.
+    wf.toggle_queue_pause(10, true);
+    assert!(!wf.queues[&10].paused);
+    assert!(!wf.armed.contains(&10), "managed pane must never arm");
+
+    // If a pane was armed before a workflow claimed it, retain_armed immediately disarms it.
+    wf.armed.insert(10);
+    wf.queue_mut(99).push("unmanaged task");
+    wf.armed.insert(99);
+    wf.retain_armed(|_| true);
+    assert!(!wf.armed.contains(&10), "retain_armed must drop workflow-managed panes");
+    assert!(wf.armed.contains(&99), "unmanaged live pane stays armed");
+
+    // Once the workflow finishes, toggle_queue_pause can arm pane 10 again.
+    if let Some(Run::Review(r)) = wf.run_mut(88) {
+        r.sm.on_event(review_loop::Ev::Stop);
+    }
+    wf.queue_mut(10).paused = true;
+    wf.toggle_queue_pause(10, true);
+    assert!(wf.armed.contains(&10));
+
+    // Closing pane 99 prunes its queue, armed entry, and any active countdown.
+    wf.countdown = Some(Countdown::start(99, "unmanaged task", Instant::now()));
+    wf.prune_queues(|uid| uid == 10);
+    assert!(wf.queues.contains_key(&10));
+    assert!(!wf.queues.contains_key(&99), "closed pane queue must be pruned");
+    assert!(!wf.armed.contains(&99));
+    assert!(wf.countdown.is_none());
+}
+
+#[test]
+fn closed_origin_prep_extracts_worktrees_for_rollback() {
+    let plan = crate::agents::launch::WorktreePlan {
+        repo_root: PathBuf::from("/tmp/repo"),
+        path: PathBuf::from("/tmp/repo-bestof-task-1"),
+        branch: "agent/bestof-task-1".into(),
+        n: 1,
+    };
+    let prep = Prep {
+        root: Some(PathBuf::from("/tmp/repo")),
+        base_branch: Some("main".into()),
+        base_commit: "deadbeef".into(),
+        slug: "task".into(),
+        plans: vec![plan.clone()],
+        deliveries: HashMap::new(),
+    };
+    let orphans = start::take_orphaned_worktrees(prep);
+    assert_eq!(orphans.len(), 1);
+    assert_eq!(orphans[0].path, plan.path);
+    assert_eq!(orphans[0].branch, plan.branch);
+}

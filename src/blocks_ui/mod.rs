@@ -157,10 +157,20 @@ fn hit_test(app: &App) -> Option<Hit> {
     let geom = pane_geom(t)?;
     let cw = app.win.renderer.cell_width().max(1);
     let ch = app.win.renderer.cell_height().max(1);
+    let scale = app.win.renderer.effective_scale();
     let (row, span) = view::span_at_y(&geom.spans, py, rect.y, ch, geom.view.len())?;
     let block = t.blocks.get(span.block)?;
     let collapsed = block.collapsed;
-    let tb = view::toolbar_layout(rect.x, rect.width, rect.y + span.first * ch, cw, ch, block.running, collapsed);
+    let tb = view::toolbar_layout_scaled(
+        rect.x,
+        rect.width,
+        rect.y + span.first * ch,
+        cw,
+        ch,
+        block.running,
+        collapsed,
+        scale,
+    );
     let button = tb.button_at(px, py);
     let gutter_w = (cw / 2).max(8);
     Some(Hit {

@@ -54,6 +54,13 @@ pub fn str_cells(s: &str) -> usize {
 // ── Block parser ──
 
 pub fn parse_blocks(src: &str) -> Vec<Block> {
+    let normalized;
+    let src = if src.contains('\r') {
+        normalized = src.replace("\r\n", "\n").replace('\r', "\n");
+        normalized.as_str()
+    } else {
+        src
+    };
     let mut out: Vec<Block> = Vec::new();
     let mut para: Vec<&str> = Vec::new();
     let mut fence: Option<(char, usize, String, Vec<&str>)> = None; // (ch, len, lang, lines)
@@ -66,7 +73,6 @@ pub fn parse_blocks(src: &str) -> Vec<Block> {
     }
 
     for line in src.split('\n') {
-        let line = line.strip_suffix('\r').unwrap_or(line);
         if let Some((ch, len, lang, lines)) = fence.as_mut() {
             let t = line.trim();
             let closes = t.len() >= *len && t.chars().all(|c| c == *ch);
@@ -477,5 +483,30 @@ mod tests {
         let narrow = wrap_spans(&[Span::new("hi \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", Style::Normal)], 6);
         let lines = text(&narrow);
         assert_eq!(lines, vec!["hi", "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"]);
+    }
+
+    #[test]
+    fn code_blocks_normalize_crlf_and_bare_cr_to_lf() {
+        let crlf_and_cr = "```sh\r\necho safe\rrm -rf /\r\n```";
+        let blocks = parse_blocks(crlf_and_cr);
+        assert_eq!(
+            blocks,
+            vec![Block::Code {
+                lang: "sh".into(),
+                code: "echo safe\nrm -rf /".into(),
+                closed: true,
+            }]
+        );
+
+        let fence_cr = "```bash\r$ ls -la\r$ pwd\r```";
+        let blocks = parse_blocks(fence_cr);
+        assert_eq!(
+            blocks,
+            vec![Block::Code {
+                lang: "bash".into(),
+                code: "$ ls -la\n$ pwd".into(),
+                closed: true,
+            }]
+        );
     }
 }

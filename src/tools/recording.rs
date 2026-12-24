@@ -201,21 +201,75 @@ pub struct RecordingMeta {
     pub height: usize,
 }
 
+/// Maximum `.cast` file size read by [`Player::load`] (100 MiB).
+pub const MAX_RECORDING_READ_BYTES: u64 = 100 * 1024 * 1024;
+/// Maximum parsed events retained in memory by [`Player::load`].
+pub const MAX_RECORDING_EVENTS: usize = 500_000;
+
 impl Player {
-    pub fn load(path: &PathBuf) -> std::io::Result<(RecordingMeta, Self)> {
+    pub fn load(path: &Path) -> std::io::Result<(RecordingMeta, Self)> {
+        Self::load_with_limits(path, MAX_RECORDING_READ_BYTES, MAX_RECORDING_EVENTS)
+    }
+
+    pub fn load_with_limits(
+        path: &Path,
+        max_bytes: u64,
+        max_events: usize,
+    ) -> std::io::Result<(RecordingMeta, Self)> {
+        use std::io::Read;
         let file = File::open(path)?;
-        let reader = BufReader::new(file);
-        let mut lines = reader.lines();
+        if let Ok(meta) = file.metadata() {
+            if meta.len() > max_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("recording exceeds maximum size ({max_bytes} bytes)"),
+                ));
+            }
+        }
+        let mut reader = BufReader::new(file.take(max_bytes.saturating_add(1)));
+        let mut total_bytes: u64 = 0;
+        let mut line = String::new();
 
-        let header = lines.next().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "empty recording")
-        })??;
+        let header_n = reader.read_line(&mut line)?;
+        if header_n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "empty recording",
+            ));
+        }
+        total_bytes = total_bytes.saturating_add(header_n as u64);
+        if total_bytes > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("recording exceeds maximum size ({max_bytes} bytes)"),
+            ));
+        }
 
-        let meta = parse_header(&header)?;
+        let meta = parse_header(line.trim_end_matches(['\r', '\n']))?;
         let mut events = Vec::new();
+        let max_scanned_lines = max_events.saturating_mul(4).max(1);
+        let mut scanned = 0usize;
 
-        for line in lines {
-            let line = line?;
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line)?;
+            if n == 0 {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(n as u64);
+            if total_bytes > max_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("recording exceeds maximum size ({max_bytes} bytes)"),
+                ));
+            }
+            if events.len() >= max_events || scanned >= max_scanned_lines {
+                log::warn!(
+                    "Recording playback reached event cap ({max_events} events); truncating remaining events"
+                );
+                break;
+            }
+            scanned += 1;
             if let Some(evt) = parse_event(&line) {
                 events.push(evt);
             }
@@ -469,5 +523,27 @@ mod utf8_tests {
         }
         assert!(std::fs::metadata(&capped_path).unwrap().len() <= 1024);
         let _ = std::fs::remove_file(&capped_path);
+    }
+
+    #[test]
+    fn player_load_enforces_byte_and_event_caps() {
+        assert_eq!(MAX_RECORDING_READ_BYTES, 100 * 1024 * 1024);
+        assert_eq!(MAX_RECORDING_EVENTS, 500_000);
+
+        let path = std::env::temp_dir().join(format!("rift-rec-load-cap-{}.cast", std::process::id()));
+        let mut raw = String::from("{\"version\":2,\"width\":80,\"height\":24}\n");
+        for i in 0..20 {
+            raw.push_str(&format!("[{i}.000000, \"o\", \"line-{i}\"]\n"));
+        }
+        std::fs::write(&path, &raw).unwrap();
+
+        // Event cap stops after `max_events`.
+        let (_, player) = Player::load_with_limits(&path, 1024 * 1024, 7).unwrap();
+        assert_eq!(player.event_count(), 7);
+
+        // Byte cap rejects oversized `.cast` files before OOM.
+        assert!(Player::load_with_limits(&path, 64, 100).is_err());
+
+        let _ = std::fs::remove_file(&path);
     }
 }

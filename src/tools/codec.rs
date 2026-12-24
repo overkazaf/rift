@@ -29,8 +29,20 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
     if !input.len().is_multiple_of(4) {
         return Err("invalid base64: length not multiple of 4".into());
     }
-    let mut out = Vec::with_capacity(input.len() / 4 * 3);
-    for chunk in input.chunks(4) {
+    let num_chunks = input.len() / 4;
+    let mut out = Vec::with_capacity(num_chunks * 3);
+    for (chunk_idx, chunk) in input.chunks(4).enumerate() {
+        let is_last = chunk_idx + 1 == num_chunks;
+        if chunk[0] == b'=' || chunk[1] == b'=' {
+            return Err("invalid base64: unexpected '=' padding".into());
+        }
+        if !is_last && (chunk[2] == b'=' || chunk[3] == b'=') {
+            return Err("invalid base64: mid-stream '=' padding".into());
+        }
+        if chunk[2] == b'=' && chunk[3] != b'=' {
+            return Err("invalid base64: non-trailing '=' padding".into());
+        }
+
         let mut vals = [0u32; 4];
         let mut pad = 0;
         for (i, &b) in chunk.iter().enumerate() {
@@ -130,5 +142,62 @@ fn hex_val(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_round_trips_valid_inputs_and_ignores_ascii_whitespace() {
+        for sample in [
+            &b""[..],
+            b"f",
+            b"fo",
+            b"foo",
+            b"foob",
+            b"fooba",
+            b"foobar",
+            "中文 🦀 rift".as_bytes(),
+        ] {
+            let enc = base64_encode(sample);
+            assert_eq!(base64_decode(&enc).unwrap(), sample);
+        }
+        assert_eq!(base64_decode("  QU JD\nRA==\t").unwrap(), b"ABCD");
+    }
+
+    #[test]
+    fn base64_decode_rejects_malformed_padding() {
+        for invalid in [
+            "====",
+            "A===",
+            "=AAA",
+            "A=AA",
+            "==AA",
+            "AA=A",
+            "AA==BBBB",
+            "AAA=BBBB",
+            "QUJD=",
+            "QUJ",
+        ] {
+            assert!(
+                base64_decode(invalid).is_err(),
+                "malformed base64 {invalid:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn url_and_hex_codecs_round_trip() {
+        let s = "hello world & 终端=100%";
+        let u = url_encode(s);
+        assert_eq!(url_decode(&u).unwrap(), s);
+        assert!(url_decode("%2").is_err());
+
+        let h = hex_encode(b"\x00\xab\xff");
+        assert_eq!(h, "00abff");
+        assert_eq!(hex_decode("00 AB ff").unwrap(), vec![0x00, 0xab, 0xff]);
+        assert!(hex_decode("abc").is_err());
     }
 }

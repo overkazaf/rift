@@ -315,7 +315,14 @@ fn handle_job(app: &mut App, job: Job) {
         .windows
         .ids()
         .iter()
-        .filter_map(|id| app.window_state(*id).map(|ws| tools::WinView { id: *id, focused: focused == Some(*id), wm: &ws.wm }))
+        .filter_map(|id| {
+            app.window_state(*id).map(|ws| tools::WinView {
+                id: *id,
+                focused: focused == Some(*id),
+                wm: &ws.wm,
+                agents: Some(&app.agents),
+            })
+        })
         .collect();
     let r = tools::answer_read(&views, &req).unwrap_or_else(|| Reply::err("unsupported request"));
     let _ = reply.send(r);
@@ -355,7 +362,7 @@ impl PendingRun {
 
 impl Drop for PendingRun {
     fn drop(&mut self) {
-        let _ = self.counter.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| Some(n.saturating_sub(1)));
+        let _ = super::atomic_update(&self.counter, |n| Some(n.saturating_sub(1)));
     }
 }
 

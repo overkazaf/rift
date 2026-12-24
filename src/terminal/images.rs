@@ -83,8 +83,10 @@ pub struct ImageStore {
     images: HashMap<u32, TermImage>,
     next_id: u32,
     pending: Option<PendingTransmission>,
-    /// A chunked transmission exceeded its cap: swallow the remaining chunks.
+    /// A chunked transmission exceeded its cap or used an unsupported medium:
+    /// swallow the remaining chunks.
     discarding: bool,
+    discarding_id: Option<u32>,
     /// Sum of `data.len()` over `images`.
     total_bytes: usize,
     /// LRU clock + per-image last-use stamp (interior mutability: `get_image` is `&self`).
@@ -106,6 +108,7 @@ impl ImageStore {
             next_id: 1,
             pending: None,
             discarding: false,
+            discarding_id: None,
             total_bytes: 0,
             tick: Cell::new(0),
             used: HashMap::new(),
@@ -283,13 +286,19 @@ impl ImageStore {
         }
     }
 
+    /// Abort any in-flight chunked transmission without evicting stored images.
+    pub fn reset_pending(&mut self) {
+        self.pending = None;
+        self.discarding = false;
+        self.discarding_id = None;
+    }
+
     /// Drop every stored image and any in-flight chunked transmission.
     pub fn clear(&mut self) {
         self.images.clear();
         self.used.clear();
         self.total_bytes = 0;
-        self.pending = None;
-        self.discarding = false;
+        self.reset_pending();
         self.row_mask.clear();
         self.placed_ids.clear();
         self.gen = self.gen.wrapping_add(1);
@@ -297,8 +306,8 @@ impl ImageStore {
 
     /// Entry point for a decoded Kitty graphics APC command — everything
     /// after the leading `G` of `ESC _ G ... ESC \`. `cursor_row`/`cursor_col`
-    /// are used as the placement position when the command doesn't give an
-    /// explicit one.
+    /// give the placement origin; `c=` and `r=` specify the cell span
+    /// `(cell_cols, cell_rows)` per the Kitty graphics protocol.
     pub fn handle_kitty_command(&mut self, cursor_row: usize, cursor_col: usize, buf: &[u8]) {
         let (keys, payload) = parse_command(buf);
         let action = get(&keys, b'a').unwrap_or("t");
@@ -307,9 +316,9 @@ impl ImageStore {
             "t" | "T" => self.accumulate_and_maybe_decode(&keys, payload, cursor_row, cursor_col),
             "p" => {
                 if let Some(id) = get_u32(&keys, b'i') {
-                    let row = get_usize(&keys, b'r').unwrap_or(cursor_row).min(MAX_ROWS.saturating_sub(1));
-                    let col = get_usize(&keys, b'c').unwrap_or(cursor_col).min(MAX_COLS.saturating_sub(1));
-                    self.place_existing(id, row, col);
+                    let row = cursor_row.min(MAX_ROWS.saturating_sub(1));
+                    let col = cursor_col.min(MAX_COLS.saturating_sub(1));
+                    self.place_existing(id, row, col, &keys);
                 }
             }
             "d" => match get_u32(&keys, b'i') {
@@ -320,11 +329,33 @@ impl ImageStore {
         }
     }
 
-    fn place_existing(&mut self, id: u32, row: usize, col: usize) {
+    fn place_existing(&mut self, id: u32, row: usize, col: usize, keys: &[(u8, String)]) {
         if let Some(img) = self.images.get(&id) {
-            let (cell_rows, cell_cols) = default_span(img.width, img.height);
+            let (cell_rows, cell_cols) = span_from_keys(keys, img.width, img.height);
             self.place_image(id, row, col, cell_rows, cell_cols);
         }
+    }
+
+    fn starts_fresh_transmission(&self, keys: &[(u8, String)]) -> bool {
+        if get(keys, b'f').is_some()
+            || get(keys, b't').is_some()
+            || get(keys, b's').is_some()
+            || get(keys, b'v').is_some()
+            || get(keys, b'h').is_some()
+        {
+            return true;
+        }
+        if let Some(new_id) = get_u32(keys, b'i') {
+            let prev_id = if let Some(p) = &self.pending {
+                get_u32(&p.meta, b'i')
+            } else {
+                self.discarding_id
+            };
+            if prev_id != Some(new_id) {
+                return true;
+            }
+        }
+        false
     }
 
     fn accumulate_and_maybe_decode(
@@ -336,17 +367,39 @@ impl ImageStore {
     ) {
         let more = get_u32(keys, b'm').unwrap_or(0) == 1;
 
+        if (self.pending.is_some() || self.discarding) && self.starts_fresh_transmission(keys) {
+            self.pending = None;
+            self.discarding = false;
+            self.discarding_id = None;
+        }
+
         if self.discarding {
             if !more {
                 self.discarding = false;
+                self.discarding_id = None;
             }
             return;
         }
+
+        if self.pending.is_none() && get(keys, b't').unwrap_or("d") != "d" {
+            if more {
+                self.discarding = true;
+                self.discarding_id = get_u32(keys, b'i');
+            }
+            return;
+        }
+
         let have = self.pending.as_ref().map_or(0, |p| p.data.len());
         if have.saturating_add(payload_b64.len()) > MAX_PENDING_B64 {
             // Oversized transmission: drop what we have and ignore the rest of it.
+            let in_flight_id = self
+                .pending
+                .as_ref()
+                .and_then(|p| get_u32(&p.meta, b'i'))
+                .or_else(|| get_u32(keys, b'i'));
             self.pending = None;
             self.discarding = more;
+            self.discarding_id = if more { in_flight_id } else { None };
             return;
         }
 
@@ -365,6 +418,10 @@ impl ImageStore {
             None => return,
         };
 
+        if get(&meta, b't').unwrap_or("d") != "d" {
+            return;
+        }
+
         let action = get(&meta, b'a').unwrap_or("t");
         let display = action == "T";
         let format = get_u32(&meta, b'f').unwrap_or(32);
@@ -373,8 +430,12 @@ impl ImageStore {
         let Some(raw) = base64_decode(&data) else { return };
 
         let decoded = match format {
-            32 => raw_dims(&meta).filter(|&(w, h)| dims_ok(w, h)).map(|(w, h)| (w, h, rgba_from_raw(&raw, w, h, 4))),
-            24 => raw_dims(&meta).filter(|&(w, h)| dims_ok(w, h)).map(|(w, h)| (w, h, rgba_from_raw(&raw, w, h, 3))),
+            32 => raw_dims(&meta)
+                .filter(|&(w, h)| dims_ok(w, h))
+                .and_then(|(w, h)| rgba_from_raw(&raw, w, h, 4).map(|d| (w, h, d))),
+            24 => raw_dims(&meta)
+                .filter(|&(w, h)| dims_ok(w, h))
+                .and_then(|(w, h)| rgba_from_raw(&raw, w, h, 3).map(|d| (w, h, d))),
             100 => decode_png(&raw),
             _ => None,
         };
@@ -386,9 +447,9 @@ impl ImageStore {
 
         let actual_id = self.add_image(id, w, h, rgba);
         if display {
-            let row = get_usize(&meta, b'r').unwrap_or(cursor_row).min(MAX_ROWS.saturating_sub(1));
-            let col = get_usize(&meta, b'c').unwrap_or(cursor_col).min(MAX_COLS.saturating_sub(1));
-            let (cell_rows, cell_cols) = default_span(w, h);
+            let row = cursor_row.min(MAX_ROWS.saturating_sub(1));
+            let col = cursor_col.min(MAX_COLS.saturating_sub(1));
+            let (cell_rows, cell_cols) = span_from_keys(&meta, w, h);
             self.place_image(actual_id, row, col, cell_rows, cell_cols);
         }
     }
@@ -402,26 +463,55 @@ fn raw_dims(keys: &[(u8, String)]) -> Option<(u32, u32)> {
     Some((w, h))
 }
 
+const CELL_W_PX: u32 = 9;
+const CELL_H_PX: u32 = 18;
+
 /// Guess how many terminal cells an image should span when no explicit size
 /// was requested, from a rough assumed cell pixel size. The renderer stretches
 /// the image to exactly fill however many cells are ultimately chosen, so
 /// this only needs to be "reasonable", not pixel-accurate.
 fn default_span(width: u32, height: u32) -> (usize, usize) {
-    const CELL_W_PX: u32 = 9;
-    const CELL_H_PX: u32 = 18;
     let cols = (width.div_ceil(CELL_W_PX) as usize).clamp(1, MAX_COLS);
     let rows = (height.div_ceil(CELL_H_PX) as usize).clamp(1, MAX_ROWS);
     (rows, cols)
 }
 
-fn rgba_from_raw(raw: &[u8], width: u32, height: u32, channels: usize) -> Vec<u8> {
+/// Resolve Kitty `c=` (columns) and `r=` (rows) cell-span parameters, scaling
+/// the omitted axis proportionally from `(width, height)` when only one axis
+/// is given, or falling back to [`default_span`] when neither is given.
+fn span_from_keys(keys: &[(u8, String)], width: u32, height: u32) -> (usize, usize) {
+    let c = get_usize(keys, b'c').filter(|&v| v > 0);
+    let r = get_usize(keys, b'r').filter(|&v| v > 0);
+    let w = width.max(1) as u128;
+    let h = height.max(1) as u128;
+    match (c, r) {
+        (Some(cols), Some(rows)) => (rows.clamp(1, MAX_ROWS), cols.clamp(1, MAX_COLS)),
+        (Some(cols), None) => {
+            let cols = cols.clamp(1, MAX_COLS);
+            let num = (cols as u128) * (CELL_W_PX as u128) * h;
+            let den = w * (CELL_H_PX as u128);
+            let rows = (num.div_ceil(den) as usize).clamp(1, MAX_ROWS);
+            (rows, cols)
+        }
+        (None, Some(rows)) => {
+            let rows = rows.clamp(1, MAX_ROWS);
+            let num = (rows as u128) * (CELL_H_PX as u128) * w;
+            let den = h * (CELL_W_PX as u128);
+            let cols = (num.div_ceil(den) as usize).clamp(1, MAX_COLS);
+            (rows, cols)
+        }
+        (None, None) => default_span(width, height),
+    }
+}
+
+fn rgba_from_raw(raw: &[u8], width: u32, height: u32, channels: usize) -> Option<Vec<u8>> {
     let pixels = (width as usize).saturating_mul(height as usize);
+    if raw.len() < pixels.saturating_mul(channels) {
+        return None;
+    }
     let mut out = vec![0u8; pixels * 4];
     for i in 0..pixels {
         let si = i * channels;
-        if si + channels > raw.len() {
-            break;
-        }
         let di = i * 4;
         match channels {
             4 => out[di..di + 4].copy_from_slice(&raw[si..si + 4]),
@@ -431,10 +521,10 @@ fn rgba_from_raw(raw: &[u8], width: u32, height: u32, channels: usize) -> Vec<u8
                 out[di + 2] = raw[si + 2];
                 out[di + 3] = 255;
             }
-            _ => {}
+            _ => return None,
         }
     }
-    out
+    Some(out)
 }
 
 // ── Kitty control-data parsing ──
@@ -513,9 +603,8 @@ fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
 struct PngHeader {
     width: u32,
     height: u32,
-    bit_depth: u8,
     color_type: u8,
-    interlace: u8,
+    channels: usize,
 }
 
 /// Parses IHDR/PLTE/tRNS/IDAT chunks, inflates the concatenated IDAT stream,
@@ -542,29 +631,50 @@ fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
             Some(e) => e,
             None => break,
         };
-        if data_end + 4 > bytes.len() {
+        if data_end.checked_add(4).is_none_or(|e| e > bytes.len()) {
             break;
         }
         let data = &bytes[data_start..data_end];
 
         match typ {
             b"IHDR" => {
-                if data.len() < 13 {
+                // Validate IHDR immediately when parsed so invalid/oversized
+                // headers return `None` before any IDAT chunks are buffered.
+                if header.is_some() || data.len() < 13 {
                     return None;
                 }
-                header = Some(PngHeader {
-                    width: u32::from_be_bytes(data[0..4].try_into().unwrap()),
-                    height: u32::from_be_bytes(data[4..8].try_into().unwrap()),
-                    bit_depth: data[8],
-                    color_type: data[9],
-                    interlace: data[12],
-                });
+                let width = u32::from_be_bytes(data[0..4].try_into().unwrap());
+                let height = u32::from_be_bytes(data[4..8].try_into().unwrap());
+                let bit_depth = data[8];
+                let color_type = data[9];
+                let compression = data[10];
+                let filter_method = data[11];
+                let interlace = data[12];
+                if compression != 0 || filter_method != 0 || interlace != 0 || bit_depth != 8 || !dims_ok(width, height) {
+                    return None;
+                }
+                let channels: usize = match color_type {
+                    0 => 1, // grayscale
+                    2 => 3, // RGB
+                    3 => 1, // palette index
+                    4 => 2, // grayscale + alpha
+                    6 => 4, // RGBA
+                    _ => return None,
+                };
+                header = Some(PngHeader { width, height, color_type, channels });
             }
             b"PLTE" => {
+                header.as_ref()?;
                 palette = data.as_chunks::<3>().0.iter().map(|c| [c[0], c[1], c[2]]).collect();
             }
-            b"tRNS" => trns = data.to_vec(),
-            b"IDAT" => idat.extend_from_slice(data),
+            b"tRNS" => {
+                header.as_ref()?;
+                trns = data.to_vec();
+            }
+            b"IDAT" => {
+                header.as_ref()?;
+                idat.extend_from_slice(data);
+            }
             b"IEND" => break,
             _ => {}
         }
@@ -572,27 +682,9 @@ fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     }
 
     let hdr = header?;
-    if hdr.interlace != 0 || hdr.bit_depth != 8 {
-        return None; // Adam7 / sub-byte depths unsupported — keep it simple.
-    }
-    if hdr.width == 0 || hdr.height == 0 {
-        return None;
-    }
-
     let width = hdr.width as usize;
     let height = hdr.height as usize;
-    if !dims_ok(hdr.width, hdr.height) {
-        return None; // Per-image limits, checked before any pixel buffer is allocated.
-    }
-
-    let channels: usize = match hdr.color_type {
-        0 => 1, // grayscale
-        2 => 3, // RGB
-        3 => 1, // palette index
-        4 => 2, // grayscale + alpha
-        6 => 4, // RGBA
-        _ => return None,
-    };
+    let channels = hdr.channels;
 
     let stride = width * channels;
     // A valid stream inflates to exactly `height * (1 + stride)` bytes; never let
@@ -985,7 +1077,7 @@ mod tests {
         // Exact 40-byte OOM reproducer: r=usize::MAX, c=usize::MAX
         feed_apc_command(
             &mut term,
-            &format!("Ga=T,f=32,s=1,v=1,i=7,r={},c={};AAAA", usize::MAX, usize::MAX),
+            &format!("Ga=T,f=32,s=1,v=1,i=7,r={},c={};AAAAAA==", usize::MAX, usize::MAX),
         );
         assert!(term.image_store.get_image(7).is_some());
         assert!(term.image_store.has_placements());
@@ -999,5 +1091,103 @@ mod tests {
         term.image_store.place_image(7, usize::MAX, usize::MAX, usize::MAX, usize::MAX);
         assert!(term.image_store.row_mask.len() <= (MAX_ROWS - 1) / 64 + 1);
         assert!(term.image_store.get_cell(MAX_ROWS - 1, MAX_COLS - 1).is_some());
+    }
+
+    #[test]
+    fn short_raw_payload_rejected_before_allocation() {
+        let mut term = Terminal::new(80, 24);
+        // Dimensions (1000x1000 = 4 MB) pass `dims_ok`, but 3-byte payload `AAAA`
+        // is far shorter than 4,000,000 bytes and must be rejected immediately.
+        feed_apc_command(&mut term, "Ga=T,f=32,s=1000,v=1000,i=21;AAAA");
+        assert!(term.image_store.get_image(21).is_none());
+        assert_eq!(term.image_store.total_bytes(), 0);
+
+        feed_apc_command(&mut term, "Ga=T,f=24,s=2,v=2,i=22;AAAA");
+        assert!(term.image_store.get_image(22).is_none());
+        assert_eq!(rgba_from_raw(&[1, 2, 3], 1, 1, 4), None);
+    }
+
+    #[test]
+    fn png_validates_ihdr_before_idat_and_handles_chunk_len_overflow() {
+        // Valid signature + IHDR with unsupported 16-bit depth followed by garbage IDAT.
+        let mut bad_depth = Vec::from(&RGBA_PNG[..33]);
+        bad_depth[24] = 16; // bit_depth = 16
+        bad_depth.extend_from_slice(&RGBA_PNG[33..]);
+        assert!(decode_png(&bad_depth).is_none());
+
+        // Oversized width in IHDR (> MAX_DIM) rejected before touching IDAT.
+        let mut huge_w = Vec::from(&RGBA_PNG[..33]);
+        huge_w[16..20].copy_from_slice(&(MAX_DIM + 1).to_be_bytes());
+        huge_w.extend_from_slice(&RGBA_PNG[33..]);
+        assert!(decode_png(&huge_w).is_none());
+
+        // IDAT appearing before any IHDR must be rejected immediately.
+        let mut idat_first = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+        idat_first.extend_from_slice(&4u32.to_be_bytes());
+        idat_first.extend_from_slice(b"IDAT12340000");
+        assert!(decode_png(&idat_first).is_none());
+
+        // Chunk length near u32::MAX must not overflow `data_end + 4`.
+        let mut huge_chunk = Vec::from(&RGBA_PNG[..33]);
+        huge_chunk.extend_from_slice(&u32::MAX.to_be_bytes());
+        huge_chunk.extend_from_slice(b"IDAT");
+        assert!(decode_png(&huge_chunk).is_none());
+    }
+
+    #[test]
+    fn kitty_c_and_r_place_span_at_cursor_and_scale_omitted_axis() {
+        let mut term = Terminal::new(80, 24);
+        term.cursor_row = 3;
+        term.cursor_col = 5;
+        // 18x36 RGBA image (default 2 cols x 2 rows at 9x18 px/cell).
+        let raw = vec![255u8; 18 * 36 * 4];
+        let b64 = base64_encode_for_test(&raw);
+
+        // Explicit `c=6,r=4` places at cursor (3, 5) with span 4 rows x 6 cols.
+        feed_apc_command(&mut term, &format!("Ga=T,f=32,s=18,v=36,i=30,c=6,r=4;{b64}"));
+        let p = term.image_store.get_image(30).unwrap().placement.unwrap();
+        assert_eq!((p.row, p.col, p.cell_rows, p.cell_cols), (3, 5, 4, 6));
+
+        // Only `c=4` specified: proportional height for 18x36 at 9x18 cell is 4 rows.
+        term.cursor_row = 1;
+        term.cursor_col = 2;
+        feed_apc_command(&mut term, "Ga=p,i=30,c=4;");
+        let p = term.image_store.get_image(30).unwrap().placement.unwrap();
+        assert_eq!((p.row, p.col, p.cell_rows, p.cell_cols), (1, 2, 4, 4));
+
+        // Only `r=6` specified: proportional width for 18x36 at 9x18 cell is 6 cols.
+        feed_apc_command(&mut term, "Ga=p,i=30,r=6;");
+        let p = term.image_store.get_image(30).unwrap().placement.unwrap();
+        assert_eq!((p.row, p.col, p.cell_rows, p.cell_cols), (1, 2, 6, 6));
+    }
+
+    #[test]
+    fn non_direct_medium_rejected_and_stale_pending_resets_on_new_keys_or_reset() {
+        let mut term = Terminal::new(80, 24);
+        let b64 = base64_encode_for_test(&[255, 0, 0, 255]);
+
+        // File (`t=f`) and shared-memory (`t=s`) media must be rejected.
+        feed_apc_command(&mut term, &format!("Ga=T,t=f,f=32,s=1,v=1,i=40;{b64}"));
+        feed_apc_command(&mut term, &format!("Ga=T,t=s,f=32,s=1,v=1,i=41;{b64}"));
+        assert!(term.image_store.get_image(40).is_none());
+        assert!(term.image_store.get_image(41).is_none());
+
+        // Interrupted `m=1` transmission followed by a fresh transmission with initial keys.
+        feed_apc_command(&mut term, "Ga=T,f=100,i=42,m=1;iVBORw0K");
+        assert!(term.image_store.pending.is_some());
+        feed_apc_command(&mut term, &format!("Ga=T,f=32,s=1,v=1,i=43;{b64}"));
+        assert!(term.image_store.get_image(42).is_none());
+        assert!(term.image_store.get_image(43).is_some());
+
+        // `soft_reset` and `OSC 133;A` also clear stale pending transmissions.
+        feed_apc_command(&mut term, "Ga=T,f=100,i=44,m=1;iVBORw0K");
+        assert!(term.image_store.pending.is_some());
+        term.soft_reset();
+        assert!(term.image_store.pending.is_none());
+
+        feed_apc_command(&mut term, "Ga=T,f=100,i=45,m=1;iVBORw0K");
+        assert!(term.image_store.pending.is_some());
+        term.handle_osc133(&[b"A"]);
+        assert!(term.image_store.pending.is_none());
     }
 }

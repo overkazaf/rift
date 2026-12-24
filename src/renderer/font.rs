@@ -450,6 +450,11 @@ fn try_load_primary(path: &Path, font_size: f32) -> Option<(&'static [u8], GFont
 
 impl FontManager {
     pub fn new(font_path: &str, font_size: f32) -> Self {
+        let font_size = if font_size.is_finite() {
+            font_size.clamp(4.0, 256.0)
+        } else {
+            14.0
+        };
         let requested = Path::new(font_path);
         let (resolved_path, font_data, font, metrics) = if let Some((data, f, m)) = try_load_primary(requested, font_size) {
             (requested.to_path_buf(), data, f, m)
@@ -474,7 +479,7 @@ impl FontManager {
 
         let (m_metrics, _) = font.font.rasterize('M', font_size);
         let cell_width = m_metrics.advance_width.ceil().max(1.0) as usize;
-        let deco = deco_metrics(font_data, font_size, baseline, cell_height, cell_width);
+        let deco = deco_metrics(font_data, font.index, font_size, baseline, cell_height, cell_width);
 
         let fallbacks = cached_system_fallbacks()
             .iter()
@@ -783,8 +788,17 @@ impl FontManager {
         let empty = GidBitmap { data: Vec::new(), w: 0, h: 0, x: 0, y: 0 };
         let font = if slot == 0 { Some(&self.primary) } else { self.styled[slot].as_ref().and_then(|f| f.as_ref()) };
         let Some(font) = font else { return empty };
+        if gid >= font.font.glyph_count() {
+            return empty;
+        }
         let (m, bitmap) = font.font.rasterize_indexed(gid, size);
-        if bitmap.is_empty() || m.width == 0 || m.height == 0 {
+        if bitmap.is_empty()
+            || m.width == 0
+            || m.height == 0
+            || m.width > 2048
+            || m.height > 2048
+            || bitmap.len() < m.width * m.height
+        {
             return empty;
         }
         let bold_px = ((size / 16.0).round() as usize).clamp(1, 3);
@@ -975,37 +989,49 @@ pub struct DecoMetrics {
 
 /// Derive decoration geometry from the font's `post` / `OS/2` metrics
 /// (scaled to `size`), with sane fallbacks, clamped to fit in the cell.
-fn deco_metrics(data: &[u8], size: f32, baseline: usize, ch: usize, cw: usize) -> DecoMetrics {
+fn deco_metrics(data: &[u8], index: u32, size: f32, baseline: usize, ch: usize, cw: usize) -> DecoMetrics {
     let mut ul = None;
     let mut st = None;
     let mut scale = 0.0;
-    if let Ok(face) = ttf_parser::Face::parse(data, 0) {
-        scale = size / face.units_per_em() as f32;
+    if let Ok(face) = ttf_parser::Face::parse(data, index) {
+        let upem = face.units_per_em().max(1) as f32;
+        scale = size / upem;
         ul = face.underline_metrics();
         st = face.strikeout_metrics();
     }
-    let default_thick = (size / 14.0).round().max(1.0);
+    let ch_max = ch.max(1);
+    let max_thick = (ch_max / 3).max(1) as f32;
+    let default_thick = (size / 14.0).round().clamp(1.0, max_thick);
     let thick_of = |m: Option<ttf_parser::LineMetrics>| {
-        m.map(|m| (m.thickness as f32 * scale).round()).filter(|t| *t >= 1.0).unwrap_or(default_thick)
+        m.map(|m| (m.thickness as f32 * scale).round())
+            .filter(|t| t.is_finite() && *t >= 1.0)
+            .map(|t| t.min(max_thick))
+            .unwrap_or(default_thick)
     };
     let ul_thick = thick_of(ul);
     let st_thick = thick_of(st);
-    let ul_pos = ul.map(|m| m.position as f32 * scale).unwrap_or(-size * 0.12);
-    let st_pos = st.map(|m| m.position as f32 * scale).unwrap_or(size * 0.3);
+    let ul_pos = ul
+        .map(|m| m.position as f32 * scale)
+        .filter(|p| p.is_finite())
+        .unwrap_or(-size * 0.12);
+    let st_pos = st
+        .map(|m| m.position as f32 * scale)
+        .filter(|p| p.is_finite())
+        .unwrap_or(size * 0.3);
     let b = baseline as f32;
     // Keep underline just below the baseline, strike clear of the baseline.
     let mut ul_top = (b - ul_pos).round().max(b + 1.0);
-    let max_top = (ch as f32 - ul_thick).max(0.0);
+    let max_top = (ch_max as f32 - ul_thick).max(0.0);
     if ul_top > max_top {
         ul_top = max_top;
     }
-    let strike_top = (b - st_pos).round().clamp(0.0, (ch as f32 - st_thick).max(0.0));
+    let strike_top = (b - st_pos).round().clamp(0.0, (ch_max as f32 - st_thick).max(0.0));
     DecoMetrics {
         cell_w: cw.max(1),
         ul_top: ul_top as usize,
-        ul_thick: ul_thick as usize,
+        ul_thick: (ul_thick as usize).clamp(1, ch_max),
         strike_top: strike_top as usize,
-        strike_thick: st_thick as usize,
+        strike_thick: (st_thick as usize).clamp(1, ch_max),
     }
 }
 
@@ -1912,4 +1938,37 @@ mod tests {
         assert!(fallback_rank("malgun.ttf").is_some());
         assert!(fallback_rank("seguisym.ttf").is_some());
     }
+
+    #[test]
+    fn font_size_clamps_extreme_and_non_finite_inputs() {
+        let Some(path) = test_font() else { return };
+        assert!((FontManager::new(path, f32::NAN).font_size() - 14.0).abs() < 1e-5);
+        assert!((FontManager::new(path, f32::INFINITY).font_size() - 14.0).abs() < 1e-5);
+        assert!((FontManager::new(path, -10.0).font_size() - 4.0).abs() < 1e-5);
+        assert!((FontManager::new(path, 9999.0).font_size() - 256.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn deco_metrics_handles_corrupt_bytes_and_clamps_thickness() {
+        let dm = deco_metrics(&[], 0, 28.0, 20, 24, 12);
+        assert!((1..=8).contains(&dm.ul_thick));
+        assert!((1..=8).contains(&dm.strike_thick));
+        assert!(dm.ul_top + dm.ul_thick <= 24);
+        assert!(dm.strike_top + dm.strike_thick <= 24);
+
+        let tiny = deco_metrics(&[0, 1, 2, 3], 3, 200.0, 1, 2, 1);
+        assert!(tiny.ul_thick >= 1 && tiny.ul_thick <= 2);
+        assert!(tiny.strike_thick >= 1 && tiny.strike_thick <= 2);
+    }
+
+    #[test]
+    fn rasterize_gid_handles_invalid_slot_and_unmapped_gid() {
+        let Some(path) = test_font() else { return };
+        let mut fm = FontManager::new(path, 16.0);
+        let uninit_slot = fm.rasterize_gid(3, 1, false, false);
+        assert_eq!((uninit_slot.w, uninit_slot.h), (0, 0));
+        let unmapped = fm.rasterize_gid(0, u16::MAX, false, false);
+        assert!(unmapped.w <= 2080 && unmapped.h <= fm.cell_height);
+    }
 }
+

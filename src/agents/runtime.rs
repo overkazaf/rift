@@ -281,6 +281,13 @@ pub fn route_notifications(reg: &mut AgentRegistry, notify_on: bool, uid: usize,
     notify_on
 }
 
+/// Combined output-bytes + render-generation token so fast TUI redraws inside
+/// `ECHO_WINDOW` (where `bytes` stays unchanged) still wake `poll` and trigger
+/// `wants_scan`.
+pub(crate) fn pane_scan_seq(act: &crate::window::pane::PaneActivity) -> u64 {
+    act.bytes ^ act.render_gen.rotate_left(32)
+}
+
 /// One supervision pass; call from `about_to_wait`. Lowers `wake_at` to the
 /// next moment something time-based may happen.
 pub fn poll(app: &mut App, wake_at: &mut Instant) {
@@ -305,7 +312,7 @@ pub fn poll(app: &mut App, wake_at: &mut Instant) {
         .chain(app.parked.values())
         .flat_map(|ws| ws.wm.tabs.iter())
         .flat_map(|tab| tab.panes())
-        .any(|pane| app.agents_rt.last_pane_bytes.get(&pane.id).copied() != Some(pane.act.bytes));
+        .any(|pane| app.agents_rt.last_pane_bytes.get(&pane.id).copied() != Some(pane_scan_seq(&pane.act)));
 
     if app.agents_rt.next_poll.is_some_and(|t| now < t) && hooks.is_empty() && !pty_active {
         if let Some(t) = app.agents_rt.next_poll {
@@ -324,7 +331,8 @@ pub fn poll(app: &mut App, wake_at: &mut Instant) {
         for (ti, tab) in ws.wm.tabs.iter().enumerate() {
             for pane in tab.panes() {
                 alive.push(pane.id);
-                app.agents_rt.last_pane_bytes.insert(pane.id, pane.act.bytes);
+                let scan_seq = pane_scan_seq(&pane.act);
+                app.agents_rt.last_pane_bytes.insert(pane.id, scan_seq);
                 let obs = pane_obs(ti, pane);
                 let proc_cache = &mut app.agents_rt.proc_cache;
                 app.agents.observe_pane(&obs, &mut || probe_pane(pane, proc_cache, now), now);
@@ -332,10 +340,10 @@ pub fn poll(app: &mut App, wake_at: &mut Instant) {
                 if let Some((_, seg)) = obs.running_cmd.as_deref().and_then(detect::agent_command_segment) {
                     app.agents_rt.console.note_launch(pane.id, &seg);
                 }
-                if app.agents.wants_scan(pane.id, pane.act.bytes, now) {
+                if app.agents.wants_scan(pane.id, scan_seq, now) {
                     let lines = screen_lines(&pane.terminal);
-                    app.agents.observe_screen(pane.id, &lines, pane.act.bytes, now);
-                } else if app.agents.scan_pending(pane.id, pane.act.bytes) {
+                    app.agents.observe_screen(pane.id, &lines, scan_seq, now);
+                } else if app.agents.scan_pending(pane.id, scan_seq) {
                     scan_soon = true;
                 }
             }
@@ -402,14 +410,17 @@ pub fn poll(app: &mut App, wake_at: &mut Instant) {
         prev_sessions,
         app.agents.sessions().len(),
     ) {
-        app.request_redraw();
+        app.request_redraw_all();
     }
 }
 
 /// Does the agent UI need frames (pulsing pills, badges)?
 pub fn animating(app: &App) -> bool {
+    let any_dock_visible = app.win.agents_ui.visible || app.parked.values().any(|w| w.agents_ui.visible);
     app.agents.enabled()
-        && ((app.win.agents_ui.visible && app.agents.animating()) || app.agents.attention_count() > 0 || (app.win.agents_ui.visible && app.win.agents_ui.auto.any_pending()))
+        && ((any_dock_visible && app.agents.animating())
+            || app.agents.attention_count() > 0
+            || (any_dock_visible && app.win.agents_ui.auto.any_pending()))
 }
 
 fn notify_events(app: &mut App, now: Instant) {
@@ -469,7 +480,20 @@ pub fn draw(
     }
     let t = renderer.start_time.elapsed().as_secs_f32();
     let tbh = (renderer.cell_height() + 16).min(content_area.y);
-    ui::draw_tab_badges(buf, w, h, &mut renderer.font, &renderer.theme, tbh, reg, wm.window_id(), wm.tab_count(), t);
+    ui::draw_tab_badges(
+        buf,
+        w,
+        h,
+        &mut renderer.font,
+        &renderer.theme,
+        tbh,
+        reg,
+        wm.window_id(),
+        wm.tab_count(),
+        renderer.chrome.mcp_clients,
+        renderer.tab_scroll,
+        t,
+    );
     if let Some(d) = dock {
         dock::draw_dock(buf, w, h, &mut renderer.font, &renderer.theme, d, reg, ui_state, now, t, preedit);
     }
@@ -494,16 +518,19 @@ pub fn current_dock_rect(app: &App) -> Option<Rect> {
 
 /// Show / hide the dock and re-flow the terminal.
 pub fn toggle_dock(app: &mut App) {
+    let was_composing = app.win.agents_ui.composing();
     app.win.agents_ui.toggle();
     if app.win.agents_ui.visible {
         app.win.agents_ui.selected = app.win.agents_ui.selected.or_else(|| app.agents.sessions().first().map(|s| s.pane_uid));
     }
+    console::clear_ime_if_left_compose(app, was_composing);
     crate::app::shortcuts::resize_from_window(app);
     app.request_redraw();
 }
 
 /// Focus the pane of agent `uid` (switching tabs).
 pub fn jump(app: &mut App, uid: usize) {
+    let was_composing = app.win.agents_ui.composing();
     // The pane may live in another window: that window is raised and focused.
     if app.reveal_pane(uid) {
         // The keyboard goes back to the terminal in the window we jumped from
@@ -517,6 +544,7 @@ pub fn jump(app: &mut App, uid: usize) {
     } else {
         app.win.blocks_ui.show_toast("That agent's pane is gone");
     }
+    console::clear_ime_if_left_compose(app, was_composing);
     app.request_redraw();
 }
 

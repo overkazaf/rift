@@ -296,6 +296,12 @@ fn run_extended_action(app: &mut App, action: ExtendedAction, event: &KeyEvent) 
 // ── Keyboard ──
 
 pub fn handle_key(app: &mut App, event: &KeyEvent, event_loop: &ActiveEventLoop) {
+    let ime_before = overlays::ime_ui_targets(app);
+    handle_key_inner(app, event, event_loop);
+    overlays::clear_ime_if_target_lost(app, ime_before);
+}
+
+fn handle_key_inner(app: &mut App, event: &KeyEvent, event_loop: &ActiveEventLoop) {
     // While an IME composition is in progress, text, editing, and navigation
     // keys belong to the IME; never leak Enter/Backspace/Esc/Tab/Delete/Arrows
     // to the PTY or overlays mid-composition.
@@ -449,8 +455,7 @@ pub fn handle_key(app: &mut App, event: &KeyEvent, event_loop: &ActiveEventLoop)
                     let pane_id = app.win.wm.active_pane().id;
                     app.audit.log_pane_command(pane_id, &cmd);
                 }
-                if crate::ai::consent::allowed(app) {
-                    let config = app.llm.config.clone();
+                if let Some(config) = crate::ai::local::routed(app, crate::ai::local::Feature::Teaching) {
                     app.win.teaching.on_submit(&cmd, &config);
                 }
             }
@@ -496,6 +501,12 @@ pub fn handle_click(app: &mut App, event_loop: &ActiveEventLoop) {
 // ── Menu bar ──
 
 pub fn handle_menu_action(app: &mut App, action: MenuAction, event_loop: &ActiveEventLoop) {
+    let ime_before = overlays::ime_ui_targets(app);
+    handle_menu_action_inner(app, action, event_loop);
+    overlays::clear_ime_if_target_lost(app, ime_before);
+}
+
+fn handle_menu_action_inner(app: &mut App, action: MenuAction, event_loop: &ActiveEventLoop) {
     // Gate all menu bar actions while a blocking modal is waiting for user decision.
     if app.win.confirm.visible() || app.win.exec_preview.visible {
         log::debug!("{action:?} ignored while blocking modal is visible");
@@ -595,6 +606,7 @@ pub fn handle_menu_action(app: &mut App, action: MenuAction, event_loop: &Active
             overlays::close_active_modals(app);
             if !was {
                 crate::ui::kit::gallery::set_visible(true);
+                app.request_redraw_all();
             }
         }
         MenuAction::WebView => crate::network::browser::toggle(app),
@@ -714,11 +726,13 @@ pub fn handle_menu_action(app: &mut App, action: MenuAction, event_loop: &Active
                 None
             };
             match typed.filter(|t| !t.trim().is_empty()) {
-                Some(cmd) if crate::ai::consent::allowed(app) => {
-                    let config = app.llm.config.clone();
-                    app.win.teaching.explain_now(&cmd, &config);
+                Some(cmd) => {
+                    if let Some(config) = crate::ai::local::routed(app, crate::ai::local::Feature::Teaching) {
+                        app.win.teaching.explain_now(&cmd, &config);
+                    } else {
+                        app.win.teaching.toggle();
+                    }
                 }
-                Some(_) => {}
                 None => app.win.teaching.toggle(),
             }
         }
@@ -836,12 +850,14 @@ pub fn open_webview(app: &mut App, url: &str) {
 // ── Private helpers ──
 
 pub(super) fn sync_webview_for_tab(app: &mut App) {
+    let mut lost_editing = false;
     if let Some(wv) = &mut app.win.webview {
         let should_show = app.win.webview_tab == Some(app.win.wm.active_tab);
         if wv.visible != should_show {
             wv.set_visible(should_show);
             if !should_show {
                 wv.focus_parent();
+                lost_editing = app.win.browser.editing;
                 app.win.browser.editing = false;
                 app.win.browser.focused = false;
             }
@@ -854,21 +870,15 @@ pub(super) fn sync_webview_for_tab(app: &mut App) {
             }
         }
     }
+    if lost_editing {
+        overlays::clear_ime(app);
+    }
 }
 
 fn trigger_autocomplete(app: &mut App) {
     let cwd = app.win.wm.active_local_cwd();
-    let terminal = &app.win.wm.active_pane().terminal;
-    if terminal.grid.is_empty() {
-        return;
-    }
-    let row = terminal.cursor_row.min(terminal.grid.len() - 1);
-    let row_cells = &terminal.grid[row];
-    let col = terminal.cursor_col.min(row_cells.len());
-    let line = crate::terminal::grid::cells_text(&row_cells[..col])
-        .trim_start()
-        .to_string();
-    if !line.is_empty() {
+    let line = overlays::autocomplete_line_before_cursor(&app.win.wm.active_pane().terminal);
+    if !line.trim().is_empty() {
         app.win.autocomplete.update_in(&line, cwd.as_deref().map(std::path::Path::new));
         app.request_redraw();
     }

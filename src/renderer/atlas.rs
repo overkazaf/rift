@@ -251,9 +251,17 @@ impl Atlas {
         Some(e)
     }
 
+    /// Whether `bmp` can ever fit on a single page of this atlas.
+    #[inline]
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    pub fn fits_page(&self, bmp: &Bitmap) -> bool {
+        bmp.w as u32 <= self.page_w && bmp.h as u32 <= self.page_h
+    }
+
     /// Entry for `key`, rasterizing it with `make` on a miss. `None` only if
     /// the bitmap cannot be placed (larger than a page, or every page was in
     /// use this frame).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn get_or_insert_with(&mut self, key: GlyphKey, make: impl FnOnce() -> Bitmap) -> Option<AtlasEntry> {
         if let Some(e) = self.get(&key) {
             return Some(e);
@@ -454,4 +462,14 @@ mod tests {
         assert!(a.insert(GlyphKey::Color { c: '😀', wide: true }, good).is_some());
         assert!(a.insert(key(1), bmp(4, 4, 1)).is_none(), "8-bit data in an RGBA atlas");
     }
+
+    #[test]
+    fn fits_page_distinguishes_evictable_from_oversized_bitmaps() {
+        let a = Atlas::new(64, 32, 2, 1);
+        assert!(a.fits_page(&Bitmap::empty()));
+        assert!(a.fits_page(&bmp(64, 32, 1)));
+        assert!(!a.fits_page(&bmp(65, 16, 1)));
+        assert!(!a.fits_page(&bmp(16, 33, 1)));
+    }
 }
+

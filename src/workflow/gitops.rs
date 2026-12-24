@@ -281,12 +281,22 @@ pub struct Preflight {
     pub stat: DiffStat,
 }
 
-/// The main worktree must be clean and on the run's branch.
+/// The main worktree must be clean and on the run's branch (or still detached
+/// when the run started from a detached `HEAD`).
 fn check_main(plan: &MergePlan) -> Result<String, String> {
     let current = git_quick(&plan.repo, &["rev-parse", "--abbrev-ref", "HEAD"])?;
-    if let Some(want) = &plan.base_branch {
-        if &current != want {
-            return Err(format!("The main worktree is on '{current}', but this run started from '{want}'. Check out '{want}' first. Nothing was merged."));
+    match &plan.base_branch {
+        Some(want) => {
+            if &current != want {
+                return Err(format!("The main worktree is on '{current}', but this run started from '{want}'. Check out '{want}' first. Nothing was merged."));
+            }
+        }
+        None => {
+            if current != "HEAD" {
+                return Err(format!(
+                    "The main worktree is on '{current}', but this run started from a detached HEAD. Detach HEAD back to the base commit first. Nothing was merged."
+                ));
+            }
         }
     }
     let dirty = dirty_tracked(&plan.repo)?;
@@ -759,5 +769,30 @@ mod tests {
         }
         let r = TempRepo::new("nocommit");
         assert!(head_info(&r.dir).unwrap_err().contains("no commits"));
+    }
+
+    #[test]
+    fn detached_head_run_refuses_merge_if_branch_was_checked_out() {
+        if !git_ok() {
+            return;
+        }
+        let f = fixture(1);
+        std::fs::write(f.wts[0].path.join("detached_fix.txt"), "ok\n").unwrap();
+        let mut p = f.plan(0);
+        p.base_branch = None; // Run started from detached HEAD
+
+        // Main worktree is currently on `main` (not detached HEAD) -> must refuse!
+        let err = execute_merge(&p).unwrap_err();
+        assert!(err.contains("detached HEAD") && err.contains("'main'") && err.contains("Nothing was merged"), "{err}");
+        assert!(!f.main.exists("detached_fix.txt"));
+
+        // Detach HEAD back to the base commit -> preflight and merge succeed!
+        f.main.git(&["checkout", "--detach", &f.base]);
+        let pre = preflight(&p, &f.base).unwrap();
+        assert_eq!(pre.target, "HEAD");
+        let done = execute_merge(&p).unwrap();
+        assert!(done.committed);
+        assert_eq!(f.main.read("detached_fix.txt"), "ok\n");
+        f.cleanup();
     }
 }

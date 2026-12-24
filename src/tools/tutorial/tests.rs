@@ -557,3 +557,26 @@ fn cast_caps_huge_dimensions_and_tiny_window_never_panics() {
         view::draw_player(&mut p, &mut buf, 80, 40, &mut r, &km);
     }
 }
+
+#[test]
+fn cast_file_read_and_event_count_caps_prevent_oom() {
+    assert_eq!(cast::MAX_CAST_FILE_BYTES, 100 * 1024 * 1024);
+    assert_eq!(cast::MAX_CAST_EVENTS, 500_000);
+
+    // Event count cap truncates parsed events cleanly at max_events.
+    let mut src = String::from("{\"version\":2,\"width\":80,\"height\":24}\n");
+    for i in 0..25 {
+        src.push_str(&format!("[{i}.0, \"o\", \"x\"]\n"));
+    }
+    let capped = Cast::parse_with_limits(&src, 1024 * 1024, 10).unwrap();
+    assert_eq!(capped.events.len(), 10);
+
+    // Byte cap rejects oversized cast strings and files before full parse.
+    assert!(Cast::parse_with_limits(&src, 64, 100).is_err());
+
+    let tmp = std::env::temp_dir().join(format!("rift-tut-cap-{}.cast", std::process::id()));
+    std::fs::write(&tmp, &src).unwrap();
+    assert!(read_cast_file_with_limit(&tmp, 64).is_err());
+    assert!(read_cast_file_with_limit(&tmp, 4096).is_ok());
+    let _ = std::fs::remove_file(&tmp);
+}

@@ -341,11 +341,31 @@ fn exercise_in(label: &'static str, shell: Option<&str>, no_si: bool, zdotdir: O
     (s, fp_line)
 }
 
+pub fn find_zsh() -> Option<&'static str> {
+    ["/bin/zsh", "/usr/bin/zsh", "/usr/local/bin/zsh", "/opt/homebrew/bin/zsh"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists())
+}
+
+pub fn user_zshrc_exists() -> bool {
+    std::env::var("HOME")
+        .ok()
+        .is_some_and(|h| std::path::Path::new(&format!("{h}/.zshrc")).exists())
+}
+
 #[test]
 fn zsh_real_rc_integrated() {
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (s, fp_i) = exercise("zsh", Some("/bin/zsh"), false);
-    let (s2, fp_b) = exercise("zsh_baseline", Some("/bin/zsh"), true);
+    let Some(zsh) = find_zsh() else {
+        println!("AUDIT|shell|zsh|INFO|skipped: zsh not installed");
+        return;
+    };
+    // On Debian/Ubuntu without ~/.zshrc, interactive zsh launches zsh-newuser-install
+    // and blocks waiting for input; fall back to an empty ZDOTDIR when ~/.zshrc is absent.
+    let fallback_zd = (!user_zshrc_exists()).then(|| tmp_zdotdir("empty-rc", "# empty\n"));
+    let (s, fp_i) = exercise_in("zsh", Some(zsh), false, fallback_zd.as_deref());
+    let (s2, fp_b) = exercise_in("zsh_baseline", Some(zsh), true, fallback_zd.as_deref());
+    std::env::remove_var("ZDOTDIR");
     println!("AUDIT|shell|zsh.fp_compare|INFO|integrated={fp_i:?} baseline={fp_b:?}");
     // alias count / ZDOTDIR / ZSH must match baseline apart from the RSI/TP markers
     let norm = |f: &Option<String>| f.as_ref().map(|f| f.split(":RSI=").next().unwrap().to_string());
@@ -368,9 +388,13 @@ pub fn tmp_zdotdir(name: &str, zshrc: &str) -> std::path::PathBuf {
 #[test]
 fn zsh_minimal_rc() {
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(zsh) = find_zsh() else {
+        println!("AUDIT|shell|zsh_min|INFO|skipped: zsh not installed");
+        return;
+    };
     let zd = tmp_zdotdir("min", "PS1='%~ %# '\nalias ll='ls -l'\nexport MYVAR=hello\n");
-    let (s, fp_i) = exercise_in("zsh_min", Some("/bin/zsh"), false, Some(&zd));
-    let (s2, fp_b) = exercise_in("zsh_min_baseline", Some("/bin/zsh"), true, Some(&zd));
+    let (s, fp_i) = exercise_in("zsh_min", Some(zsh), false, Some(&zd));
+    let (s2, fp_b) = exercise_in("zsh_min_baseline", Some(zsh), true, Some(&zd));
     println!("AUDIT|shell|zsh_min.fp_compare|INFO|integrated={fp_i:?} baseline={fp_b:?}");
     let norm = |f: &Option<String>| f.as_ref().map(|f| f.split(":RSI=").next().unwrap().to_string());
     let mut s3 = Soft::new("shell");
@@ -384,6 +408,10 @@ fn zsh_minimal_rc() {
 #[test]
 fn zsh_user_rc_without_iterm2_line() {
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(zsh) = find_zsh() else {
+        println!("AUDIT|shell|zsh_noiterm|INFO|skipped: zsh not installed");
+        return;
+    };
     let home = std::env::var("HOME").unwrap();
     // Needs the user's real ~/.zshrc; skip under a sandboxed HOME.
     let Ok(rc) = std::fs::read_to_string(format!("{home}/.zshrc")) else {
@@ -392,7 +420,7 @@ fn zsh_user_rc_without_iterm2_line() {
     };
     let filtered: String = rc.lines().filter(|l| !l.contains("iterm2_shell_integration")).collect::<Vec<_>>().join("\n");
     let zd = tmp_zdotdir("noiterm", &filtered);
-    let (s, _) = exercise_in("zsh_noiterm", Some("/bin/zsh"), false, Some(&zd));
+    let (s, _) = exercise_in("zsh_noiterm", Some(zsh), false, Some(&zd));
     std::env::remove_var("ZDOTDIR");
     s.finish();
 }
@@ -432,7 +460,16 @@ fn esc(b: &[u8]) -> String {
 #[test]
 fn zsh_real_rc_raw_marks_for_one_command() {
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut sh = Sh::spawn(Some("/bin/zsh"), false, "/tmp", 100, 30);
+    let Some(zsh) = find_zsh() else {
+        println!("AUDIT|shell|zsh.raw_marks|INFO|skipped: zsh not installed");
+        return;
+    };
+    let fallback_zd = (!user_zshrc_exists()).then(|| tmp_zdotdir("raw-marks", "# empty\n"));
+    match fallback_zd.as_deref() {
+        Some(z) => std::env::set_var("ZDOTDIR", z),
+        None => std::env::remove_var("ZDOTDIR"),
+    }
+    let mut sh = Sh::spawn(Some(zsh), false, "/tmp", 100, 30);
     assert!(sh.prompt_ready(30));
     sh.pump(500);
     let start = sh.raw.len();
@@ -452,6 +489,7 @@ fn zsh_real_rc_raw_marks_for_one_command() {
     println!("AUDIT|shell|zsh.raw_marks|INFO|{}", marks.join(" , "));
     println!("AUDIT|shell|zsh.raw_stream|INFO|{}", txt);
     sh.kill();
+    std::env::remove_var("ZDOTDIR");
 }
 
 #[test]

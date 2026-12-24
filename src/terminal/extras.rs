@@ -488,6 +488,9 @@ impl Terminal {
         *self.active_saved_cursor_mut() = super::SavedCursor::default();
         self.cur_link = 0;
         self.wrap_next = false;
+        self.image_store.reset_pending();
+        self.clear_apc_buffer();
+        self.apc_scan = super::ApcScan::Idle;
     }
 
     // ── REP (CSI b) ──

@@ -245,7 +245,7 @@ impl Review {
     ) {
         // Rects of this window's panes only: other windows keep theirs.
         let win = wm.window_id();
-        self.chip_rects.retain(|(p, _)| crate::app::windows::pane_window(*p) != win);
+        self.clear_window_chips(win);
         // The toast is process-wide: only the focused window shows it.
         let show_toast = global_ui && self.toast.is_some() && !self.ui.visible;
         if self.chips.is_empty() && !show_toast {

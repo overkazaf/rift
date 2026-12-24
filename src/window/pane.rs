@@ -148,11 +148,20 @@ fn feed_into(terminal: &mut Terminal, parser: &mut vte::Parser, data: &[u8]) {
         // (`ESC _ ... ST`), which `vte`'s Perform trait has no
         // callback for. Scan for it in parallel — see
         // AnsiHandler::feed_apc_byte for details.
-        if byte == 0x1b || h.inner.terminal.apc_active() {
-            h.inner.feed_apc_byte(byte);
-        }
+        let bel_terminated = if byte == 0x1b || h.inner.terminal.apc_active() {
+            h.inner.feed_apc_byte(byte)
+        } else {
+            false
+        };
         parser.advance(&mut h, byte);
-        ground = h.ground;
+        if bel_terminated {
+            // `vte` 0.13 ignores `0x07` inside `SosPmApcString`; advance a
+            // synthetic `ESC \` so `vte` exits cleanly to `Ground` instead of
+            // blackholing subsequent output.
+            parser.advance(&mut h, 0x1b);
+            parser.advance(&mut h, b'\\');
+        }
+        ground = h.ground && !h.inner.terminal.apc_active();
     }
 }
 
@@ -255,6 +264,10 @@ pub struct Pane {
 pub struct PaneActivity {
     /// Output bytes parsed so far, not counting local echo of typed keys.
     pub bytes: u64,
+    /// Monotonic counter bumped by 1 every time non-empty bytes are fed into
+    /// `terminal`, regardless of [`ECHO_WINDOW`], so agent screen scanners
+    /// observe fast TUI redraws within the 150ms echo window.
+    pub render_gen: u64,
     /// When non-echo output last arrived.
     pub last_output: Option<Instant>,
     /// Last write to the PTY (keys, paste).
@@ -353,6 +366,10 @@ impl Pane {
 
     /// Run `data` through the VT parser exactly as PTY output would be.
     pub fn feed(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        self.act.render_gen = self.act.render_gen.wrapping_add(1);
         feed_into(&mut self.terminal, &mut self.vt_parser, data);
     }
 
@@ -415,6 +432,7 @@ impl Pane {
         self.backlog = more;
         let mut changed = bytes > 0;
         if bytes > 0 {
+            self.act.render_gen = self.act.render_gen.wrapping_add(1);
             let now = Instant::now();
             let echo = bytes <= ECHO_MAX_BYTES
                 && self.act.last_input.is_some_and(|t| now.duration_since(t) <= ECHO_WINDOW);
@@ -504,8 +522,12 @@ mod tests {
     fn feed_reference(p: &mut Pane, data: &[u8]) {
         let mut h = AnsiHandler::new(&mut p.terminal);
         for &b in data {
-            h.feed_apc_byte(b);
+            let bel_terminated = h.feed_apc_byte(b);
             p.vt_parser.advance(&mut h, b);
+            if bel_terminated {
+                p.vt_parser.advance(&mut h, 0x1b);
+                p.vt_parser.advance(&mut h, b'\\');
+            }
         }
     }
 
@@ -716,5 +738,53 @@ mod tests {
         // Same (cols, rows) after DPI/font zoom still updates pixel dimensions.
         pane.resize_with_pixels(80, 24, 1600, 960);
         assert_eq!(pane.last_pixel_size(), (1600, 960));
+    }
+
+    #[test]
+    fn bel_terminated_apc_syncs_vte_parser_without_blackholing_output() {
+        let mut pane = Pane::scripted(0, 40, 4);
+        // BEL-terminated Kitty APC followed directly by visible text and SGR.
+        pane.feed(b"\x1b_Ga=T,f=32,s=1,v=1,i=88;AAAAAA==\x07\x1b[32mVISIBLE_AFTER_BEL\x1b[0m");
+        assert!(pane.terminal.image_store.get_image(88).is_some());
+        let row0 = grid_text(&pane)[0].clone();
+        assert!(
+            row0.starts_with("VISIBLE_AFTER_BEL"),
+            "vte remained stuck in SosPmApcString after BEL APC; row0={row0:?}"
+        );
+
+        // C0 byte between ESC and `_` plus C1 ST (0x9c) also stay in lockstep.
+        let mut pane2 = Pane::scripted(1, 40, 4);
+        pane2.feed(b"\x1b\r_Ga=T,f=32,s=1,v=1,i=89;AAAAAA==\x9cAFTER_C1_ST");
+        assert!(pane2.terminal.image_store.get_image(89).is_some());
+        assert!(grid_text(&pane2)[0].starts_with("AFTER_C1_ST"));
+    }
+
+    #[test]
+    fn render_gen_increments_unconditionally_even_inside_echo_window() {
+        let mut pane = Pane::scripted(0, 40, 4);
+        assert_eq!(pane.act.render_gen, 0);
+        pane.feed(b"");
+        assert_eq!(pane.act.render_gen, 0, "empty feed must not bump render_gen");
+        pane.feed(b"frame-1");
+        assert_eq!(pane.act.render_gen, 1);
+
+        // Real PTY output arriving within the 150ms ECHO_WINDOW after a user
+        // keystroke must still increment `render_gen` even when `act.bytes` skips it.
+        let mut cmd = portable_pty::CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg("read line; printf 'tui-redraw'");
+        let pty = Pty::spawn_cmd(40, 4, cmd, Arc::new(|| {})).expect("spawn");
+        let mut live = Pane::scripted(2, 40, 4);
+        live.pty = PtyKind::Local(pty);
+        live.write(b"x\n");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !grid_text(&live).join("\n").contains("tui-redraw") && Instant::now() < deadline {
+            live.act.last_input = Some(Instant::now());
+            live.process_output();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(grid_text(&live).join("\n").contains("tui-redraw"));
+        assert!(live.act.render_gen >= 1, "render_gen must advance inside ECHO_WINDOW");
+        assert_eq!(live.act.bytes, 0, "echo-suppressed output keeps act.bytes == 0");
     }
 }

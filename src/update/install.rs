@@ -95,9 +95,17 @@ pub enum Progress<'a> {
     Bytes(u64, u64),
 }
 
-/// Maximum size of a GNU tar `L` (LongLink) filename payload (64 KiB) so a
-/// corrupt or malicious archive header cannot trigger an OOM allocation.
+/// Maximum size of a GNU tar `L` (LongLink) or PAX extended header payload (64 KiB)
+/// so a corrupt or malicious archive header cannot trigger an OOM allocation.
 const MAX_TAR_LONG_NAME: u64 = 64 * 1024;
+
+/// Maximum total decompressed bytes read from a release `.tar.gz` (256 MiB)
+/// so a gzip decompression bomb cannot exhaust disk or block indefinitely.
+const MAX_TAR_DECOMPRESSED_BYTES: u64 = 256 << 20;
+
+/// Maximum HTTPS-verified redirect hops followed when downloading assets
+/// (GitHub Release `browser_download_url` redirects 302 -> `https://objects.githubusercontent.com/...`).
+const MAX_HTTPS_REDIRECTS: usize = 5;
 
 /// Fresh private working directory under the system temp dir (created `0700`
 /// atomically on Unix so there is no permissive window).
@@ -128,6 +136,28 @@ pub(crate) fn validate_https_url(url: &str) -> Result<(), String> {
     }
 }
 
+/// Resolve and validate an HTTP `301|302|303|307|308` `Location` target against
+/// `base_url`, refusing any downgrade to plaintext `http://` or non-HTTPS scheme.
+fn resolve_https_redirect(base_url: &str, location: &str) -> Result<String, String> {
+    validate_https_url(base_url)?;
+    if location.is_empty() || location.chars().any(char::is_control) {
+        return Err(format!("refusing invalid redirect Location: {location:?}"));
+    }
+    if location.starts_with('/') && !location.starts_with("//") {
+        let rest = &base_url[8..];
+        let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        if host_end == 0 {
+            return Err(format!("refusing redirect from hostless URL: {base_url}"));
+        }
+        let next = format!("{}{location}", &base_url[..8 + host_end]);
+        validate_https_url(&next)?;
+        Ok(next)
+    } else {
+        validate_https_url(location)?;
+        Ok(location.to_string())
+    }
+}
+
 /// Validate that a release asset name is a single bare filename (`Component::Normal`
 /// only — no path separators, drive prefixes, `.` or `..`, or NUL bytes).
 pub(crate) fn validate_asset_filename(name: &str) -> Result<&str, String> {
@@ -148,21 +178,43 @@ pub(crate) fn validate_asset_filename(name: &str) -> Result<&str, String> {
 
 fn agent_get(url: &str, timeout: Duration) -> Result<ureq::http::Response<ureq::Body>, String> {
     validate_https_url(url)?;
-    let resp = ureq::get(url)
-        .header("User-Agent", &user_agent())
-        .header("Accept", "application/octet-stream")
-        .config()
-        .http_status_as_error(false)
-        .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_global(Some(timeout))
-        .build()
-        .call()
-        .map_err(|e| format!("download failed (offline?): {e}"))?;
-    let status = resp.status().as_u16();
-    if !(200..300).contains(&status) {
-        return Err(format!("download failed: HTTP {status} for {url}"));
+    let mut current = url.to_string();
+    for hop in 0..=MAX_HTTPS_REDIRECTS {
+        validate_https_url(&current)?;
+        let resp = ureq::get(&current)
+            .header("User-Agent", &user_agent())
+            .header("Accept", "application/octet-stream")
+            .config()
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_global(Some(timeout))
+            .build()
+            .call()
+            .map_err(|e| format!("download failed (offline?): {e}"))?;
+        let status = resp.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if hop >= MAX_HTTPS_REDIRECTS {
+                return Err(format!(
+                    "download failed: too many redirects (>{MAX_HTTPS_REDIRECTS}) for {url}"
+                ));
+            }
+            let loc = resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    format!("download failed: HTTP {status} redirect without Location for {current}")
+                })?;
+            current = resolve_https_redirect(&current, loc)?;
+            continue;
+        }
+        if !(200..300).contains(&status) {
+            return Err(format!("download failed: HTTP {status} for {current}"));
+        }
+        return Ok(resp);
     }
-    Ok(resp)
+    Err(format!("download failed: too many redirects for {url}"))
 }
 
 /// Fetch the expected digest from the `.sha256` asset.
@@ -246,14 +298,91 @@ pub fn explain_io(action: &str, path: &Path, e: &std::io::Error) -> String {
 
 // ── tar.gz (Linux) ──────────────────────────────────────────────────────
 
-/// Extract the regular file whose basename is `want` from a `.tar.gz`.
+/// Byte-capped reader that errors immediately once more than `limit` bytes
+/// have been read from the decompressed stream.
+struct LimitedReader<R> {
+    inner: R,
+    remaining: u64,
+    limit: u64,
+}
+
+impl<R: Read> LimitedReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self { inner, remaining: limit, limit }
+    }
+}
+
+impl<R: Read> Read for LimitedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            let mut probe = [0u8; 1];
+            let n = self.inner.read(&mut probe)?;
+            if n == 0 {
+                return Ok(0);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("decompressed archive exceeds {} bytes limit", self.limit),
+            ));
+        }
+        let cap = (buf.len() as u64).min(self.remaining) as usize;
+        let n = self.inner.read(&mut buf[..cap])?;
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
+/// Extract `path=` from a POSIX PAX (`b'x'`) extended header payload.
+fn parse_pax_path(mut data: &[u8]) -> Option<String> {
+    let mut path = None;
+    while !data.is_empty() {
+        let sp = data.iter().position(|&b| b == b' ')?;
+        let len_str = std::str::from_utf8(&data[..sp]).ok()?;
+        let rec_len: usize = len_str.parse().ok()?;
+        if rec_len <= sp + 1 || rec_len > data.len() {
+            break;
+        }
+        let body = data[sp + 1..rec_len]
+            .strip_suffix(b"\n")
+            .unwrap_or(&data[sp + 1..rec_len]);
+        if let Some(val) = body.strip_prefix(b"path=") {
+            path = Some(String::from_utf8_lossy(val).into_owned());
+        }
+        data = &data[rec_len..];
+    }
+    path
+}
+
+/// Extract the executable regular file whose basename is `want` from a `.tar.gz`.
 pub fn extract_from_tar_gz(archive: &Path, want: &str, dest: &Path) -> Result<(), String> {
+    extract_from_tar_gz_with_limit(archive, want, dest, MAX_TAR_DECOMPRESSED_BYTES)
+}
+
+fn extract_from_tar_gz_with_limit(
+    archive: &Path,
+    want: &str,
+    dest: &Path,
+    max_decompressed: u64,
+) -> Result<(), String> {
     let f = std::fs::File::open(archive).map_err(|e| format!("open {}: {e}", archive.display()))?;
-    let mut gz = flate2::read::GzDecoder::new(std::io::BufReader::new(f));
+    let mut gz = LimitedReader::new(
+        flate2::read::GzDecoder::new(std::io::BufReader::new(f)),
+        max_decompressed,
+    );
     let mut header = [0u8; 512];
     let mut long_name: Option<String> = None;
+    let mut rejected_non_exec: Option<u32> = None;
     loop {
         if read_full(&mut gz, &mut header)? == 0 || header.iter().all(|b| *b == 0) {
+            if let Some(mode) = rejected_non_exec {
+                return Err(format!(
+                    "refusing non-executable `{want}` (mode {mode:04o}) in {}",
+                    archive.display()
+                ));
+            }
             return Err(format!("`{want}` not found in {}", archive.display()));
         }
         let field = |a: usize, b: usize| {
@@ -261,8 +390,51 @@ pub fn extract_from_tar_gz(archive: &Path, want: &str, dest: &Path) -> Result<()
             let end = s.iter().position(|c| *c == 0).unwrap_or(s.len());
             String::from_utf8_lossy(&s[..end]).into_owned()
         };
-        let size = u64::from_str_radix(field(124, 136).trim().trim_matches(char::from(0)), 8).map_err(|_| "corrupt tar header".to_string())?;
+        let size = u64::from_str_radix(field(124, 136).trim().trim_matches(char::from(0)), 8)
+            .map_err(|_| "corrupt tar header".to_string())?;
+        let mode_raw = field(100, 108);
+        let mode_trimmed = mode_raw.trim().trim_matches(char::from(0));
+        let mode = if mode_trimmed.is_empty() {
+            0u32
+        } else {
+            u32::from_str_radix(mode_trimmed, 8).unwrap_or(0)
+        };
         let kind = header[156];
+        let padded = size
+            .checked_next_multiple_of(512)
+            .ok_or_else(|| format!("corrupt archive: tar entry size overflow ({size})"))?;
+
+        // Handle metadata headers BEFORE `long_name.take()` so `long_name` set
+        // by GNU `b'L'` survives intervening `b'x'`/`b'g'` PAX headers.
+        match kind {
+            b'L' => {
+                if size > MAX_TAR_LONG_NAME {
+                    return Err(format!("corrupt archive: GNU long name too large ({size} bytes)"));
+                }
+                let mut data = vec![0u8; padded as usize];
+                read_full(&mut gz, &mut data)?;
+                let end = data[..size as usize].iter().position(|c| *c == 0).unwrap_or(size as usize);
+                long_name = Some(String::from_utf8_lossy(&data[..end]).into_owned());
+                continue;
+            }
+            b'x' => {
+                if size > MAX_TAR_LONG_NAME {
+                    return Err(format!("corrupt archive: PAX extended header too large ({size} bytes)"));
+                }
+                let mut data = vec![0u8; padded as usize];
+                read_full(&mut gz, &mut data)?;
+                if let Some(pax_path) = parse_pax_path(&data[..size as usize]) {
+                    long_name = Some(pax_path);
+                }
+                continue;
+            }
+            b'g' | b'K' => {
+                skip(&mut gz, padded)?;
+                continue;
+            }
+            _ => {}
+        }
+
         let mut name = field(0, 100);
         if &header[257..262] == b"ustar" {
             let prefix = field(345, 500);
@@ -273,25 +445,25 @@ pub fn extract_from_tar_gz(archive: &Path, want: &str, dest: &Path) -> Result<()
         if let Some(n) = long_name.take() {
             name = n;
         }
-        let padded = size
-            .checked_next_multiple_of(512)
-            .ok_or_else(|| format!("corrupt archive: tar entry size overflow ({size})"))?;
+
         match kind {
-            b'L' => {
-                // GNU long name: the data block holds the next entry's name.
-                if size > MAX_TAR_LONG_NAME {
-                    return Err(format!("corrupt archive: GNU long name too large ({size} bytes)"));
-                }
-                let mut data = vec![0u8; padded as usize];
-                read_full(&mut gz, &mut data)?;
-                let end = data[..size as usize].iter().position(|c| *c == 0).unwrap_or(size as usize);
-                long_name = Some(String::from_utf8_lossy(&data[..end]).into_owned());
-                continue;
-            }
             b'0' | 0 if Path::new(&name).file_name().is_some_and(|n| n == want) => {
-                let mut out = std::fs::File::create(dest).map_err(|e| explain_io("create", dest, &e))?;
-                let mut left = size;
                 let mut buf = vec![0u8; 64 * 1024];
+                let first_n = (size as usize).min(buf.len());
+                if first_n > 0 {
+                    read_exact(&mut gz, &mut buf[..first_n])?;
+                }
+                let has_elf_magic = first_n >= 4 && &buf[..4] == b"\x7fELF";
+                let is_exec = size > 0 && ((mode & 0o111) != 0 || has_elf_magic);
+                if !is_exec {
+                    rejected_non_exec = Some(mode);
+                    skip(&mut gz, padded - first_n as u64)?;
+                    continue;
+                }
+
+                let mut out = std::fs::File::create(dest).map_err(|e| explain_io("create", dest, &e))?;
+                out.write_all(&buf[..first_n]).map_err(|e| explain_io("write", dest, &e))?;
+                let mut left = size - first_n as u64;
                 while left > 0 {
                     let n = (left as usize).min(buf.len());
                     read_exact(&mut gz, &mut buf[..n])?;
@@ -330,6 +502,25 @@ fn skip(r: &mut impl Read, n: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// Smoke-test `<staged> --version` before swapping it over the live binary so a
+/// corrupt, truncated, or wrong-architecture executable can never brick Rift.
+fn verify_staged_binary(bin: &Path) -> Result<(), String> {
+    let status = Command::new(bin)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| format!("staged binary smoke check failed ({} --version): {e}", bin.display()))?;
+    if !status.success() {
+        return Err(format!(
+            "staged binary smoke check failed ({} --version exited with {status})",
+            bin.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Atomically replace `exe` with `new_bin` (same directory rename).
 /// Uses an `O_CREAT | O_EXCL` unique staging file so symlinks at predictable
 /// paths cannot be followed and concurrent calls cannot collide.
@@ -364,6 +555,10 @@ pub fn replace_executable(new_bin: &Path, exe: &Path) -> Result<(), String> {
     })();
     drop(dst);
     if let Err(e) = copy_res {
+        let _ = std::fs::remove_file(&staged);
+        return Err(e);
+    }
+    if let Err(e) = verify_staged_binary(&staged) {
         let _ = std::fs::remove_file(&staged);
         return Err(e);
     }
@@ -461,6 +656,11 @@ pub fn install_app_bundle(src: &Path, target_app: &Path, progress: &mut dyn FnMu
     }
     // Unsigned app: drop the quarantine flag so Gatekeeper doesn't block it.
     let _ = Command::new("xattr").args(["-dr", "com.apple.quarantine"]).arg(&staging).status();
+    let staged_bin = staging.join("Contents/MacOS/rift");
+    if let Err(e) = verify_staged_binary(&staged_bin) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
+    }
     progress(Progress::Stage("Replacing app bundle"));
     let res = if target_app.exists() {
         match swap_dirs(&staging, target_app) {
@@ -592,18 +792,44 @@ pub fn upgrade_with_cancel(
     res
 }
 
+/// Build the `/bin/sh -c <script> <arg0> [extra_args...]` plan for [`relaunch`].
+/// Positional `$0` / `"$@"` forwarding avoids shell quoting hazards even when
+/// binary or `--config` paths contain spaces or shell metacharacters.
+fn relaunch_plan(
+    path: &Path,
+    cfg_override: Option<&Path>,
+    is_macos: bool,
+) -> (&'static str, Vec<std::ffi::OsString>) {
+    let mut args = vec![path.as_os_str().to_os_string()];
+    if let Some(cfg) = cfg_override {
+        args.push("--config".into());
+        args.push(cfg.as_os_str().to_os_string());
+    }
+    let script = match (is_macos, cfg_override.is_some()) {
+        (true, false) => "sleep 1; exec open -n \"$0\"",
+        (true, true) => "sleep 1; exec open -n \"$0\" --args \"$@\"",
+        (false, _) => "sleep 1; exec \"$0\" \"$@\" </dev/null >/dev/null 2>&1",
+    };
+    (script, args)
+}
+
 /// Start the freshly installed Rift once this process has exited.
 pub fn relaunch(path: &Path) -> std::io::Result<()> {
-    let script = if cfg!(target_os = "macos") { "sleep 1; exec open -n \"$0\"" } else { "sleep 1; exec \"$0\" </dev/null >/dev/null 2>&1" };
-    Command::new("/bin/sh")
-        .arg("-c")
+    let cfg_override = crate::config::toml::config_path_override();
+    let (script, args) = relaunch_plan(path, cfg_override.as_deref(), cfg!(target_os = "macos"));
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
         .arg(script)
-        .arg(path)
+        .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(|_| ())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd.spawn().map(|_| ())
 }
 
 /// Human-readable byte count.
@@ -645,11 +871,12 @@ mod tests {
         assert!(e.contains("mismatch") && e.contains("pkg.dmg") && e.contains("Refusing"), "{e}");
     }
 
-    /// Minimal ustar writer for tests.
-    fn tar_entry(out: &mut Vec<u8>, name: &str, data: &[u8], kind: u8) {
+    /// Minimal ustar writer for tests with explicit octal mode.
+    fn tar_entry_mode(out: &mut Vec<u8>, name: &str, data: &[u8], kind: u8, mode: &[u8; 7]) {
         let mut h = [0u8; 512];
-        h[..name.len()].copy_from_slice(name.as_bytes());
-        h[100..107].copy_from_slice(b"0000755");
+        let nlen = name.len().min(100);
+        h[..nlen].copy_from_slice(&name.as_bytes()[..nlen]);
+        h[100..107].copy_from_slice(mode);
         h[124..135].copy_from_slice(format!("{:011o}", data.len()).as_bytes());
         h[156] = kind;
         h[257..263].copy_from_slice(b"ustar\0");
@@ -660,6 +887,10 @@ mod tests {
         out.extend_from_slice(&h);
         out.extend_from_slice(data);
         out.extend(std::iter::repeat_n(0, (512 - data.len() % 512) % 512));
+    }
+
+    fn tar_entry(out: &mut Vec<u8>, name: &str, data: &[u8], kind: u8) {
+        tar_entry_mode(out, name, data, kind, b"0000755");
     }
 
     fn scratch(tag: &str) -> PathBuf {
@@ -688,35 +919,54 @@ mod tests {
         let e = extract_from_tar_gz(&gz_path, "missing", &dir.join("x")).unwrap_err();
         assert!(e.contains("not found"), "{e}");
 
-        // Atomic replace of a fake "installed" binary in the scratch dir.
+        // Staged `--version` smoke check rejects a non-runnable stub before rename,
+        // leaving the live executable untouched and removing the staged temp file.
         let exe = dir.join("installed-rift");
         std::fs::write(&exe, b"old").unwrap();
-        replace_executable(&out, &exe).unwrap();
-        assert_eq!(std::fs::read(&exe).unwrap(), b"\x7fELF-binary");
+        assert!(replace_executable(&out, &exe).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+
+        // Valid runnable binary passes `<staged> --version` and replaces atomically.
+        let runnable = b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"rift 0.5.0\"; exit 0; fi\nexit 0\n";
+        let valid_new = dir.join("rift.valid");
+        std::fs::write(&valid_new, runnable).unwrap();
+        replace_executable(&valid_new, &exe).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), runnable);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&exe).unwrap().permissions().mode() & 0o777, 0o755);
         }
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".rift.upgrade-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover staging files: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn app_bundle_swap_in_scratch_dir() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = scratch("app");
         let mk = |root: &Path, body: &[u8]| {
             std::fs::create_dir_all(root.join("Contents/MacOS")).unwrap();
-            std::fs::write(root.join("Contents/MacOS/rift"), body).unwrap();
+            let bin = root.join("Contents/MacOS/rift");
+            std::fs::write(&bin, body).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         };
+        let new_script = b"#!/bin/sh\n# new\nexit 0\n";
+        let old_script = b"#!/bin/sh\n# old\nexit 0\n";
         let src_parent = dir.join("mnt");
-        mk(&src_parent.join("Rift.app"), b"new");
+        mk(&src_parent.join("Rift.app"), new_script);
         assert_eq!(find_app_bundle(&src_parent), Some(src_parent.join("Rift.app")));
         let target = dir.join("Apps/Rift.app");
-        mk(&target, b"old");
+        mk(&target, old_script);
         std::fs::write(target.join("Contents/stale"), b"x").unwrap();
         install_app_bundle(&src_parent.join("Rift.app"), &target, &mut |_| {}).unwrap();
-        assert_eq!(std::fs::read(target.join("Contents/MacOS/rift")).unwrap(), b"new");
+        assert_eq!(std::fs::read(target.join("Contents/MacOS/rift")).unwrap(), new_script);
         assert!(!target.join("Contents/stale").exists(), "old bundle fully replaced");
         let leftovers: Vec<_> = std::fs::read_dir(dir.join("Apps")).unwrap().flatten().map(|e| e.file_name()).collect();
         assert_eq!(leftovers.len(), 1, "staging cleaned up: {leftovers:?}");
@@ -783,10 +1033,6 @@ mod tests {
         let dir = scratch("tar-overflow");
         let mut header = [0u8; 512];
         header[..4].copy_from_slice(b"rift");
-        // Octal size = u64::MAX (0o1777777777777777777777) -> wait: 11 octal digits max is 0o77777777777 (8 GiB),
-        // use 12-byte field [124..136] filled with `7`s (still fits in u64 via checked_next_multiple_of? No, test raw
-        // helper / 12-byte max!). Even 12 bytes of octal '7' is 0o777777777777, while 22 bytes isn't in header.
-        // Verify u64::MAX.checked_next_multiple_of(512) is None directly AND test oversized header returns Err.
         assert!(u64::MAX.checked_next_multiple_of(512).is_none());
         assert!((u64::MAX - 510).checked_next_multiple_of(512).is_none());
         header[124..136].copy_from_slice(b"777777777777");
@@ -797,5 +1043,134 @@ mod tests {
         enc.finish().unwrap();
         assert!(extract_from_tar_gz(&gz_path, "rift", &dir.join("out")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn https_redirect_resolver_allows_github_cdn_and_blocks_http_downgrade() {
+        let gh = "https://github.com/overkazaf/rift/releases/download/v0.5.0/rift-0.5.0-linux-x86_64.tar.gz";
+        let cdn = "https://objects.githubusercontent.com/github-production-release-asset-2e65be/12345?X-Amz-Signature=abc";
+        assert_eq!(resolve_https_redirect(gh, cdn).unwrap(), cdn);
+        assert_eq!(
+            resolve_https_redirect(gh, "/login/redirect?x=1").unwrap(),
+            "https://github.com/login/redirect?x=1"
+        );
+        // Downgrade / protocol-relative / file / control-char redirects must fail.
+        assert!(resolve_https_redirect(gh, "http://objects.githubusercontent.com/evil").is_err());
+        assert!(resolve_https_redirect(gh, "//evil.example/rift.tar.gz").is_err());
+        assert!(resolve_https_redirect(gh, "file:///etc/passwd").is_err());
+        assert!(resolve_https_redirect(gh, "https://evil.example/a\r\nb").is_err());
+        assert!(resolve_https_redirect(gh, "").is_err());
+    }
+
+    #[test]
+    fn gzip_decompression_cap_aborts_oversized_tarball() {
+        use std::io::Write as _;
+        assert_eq!(MAX_TAR_DECOMPRESSED_BYTES, 256 << 20);
+        let dir = scratch("gz-cap");
+        let mut tar = Vec::new();
+        tar_entry(&mut tar, "rift-0.5.0/padding.bin", &vec![0u8; 64 * 1024], b'0');
+        tar_entry(&mut tar, "rift-0.5.0/rift", b"\x7fELF-ok", b'0');
+        tar.extend_from_slice(&[0u8; 1024]);
+        let gz_path = dir.join("big.tar.gz");
+        let mut enc = flate2::write::GzEncoder::new(
+            std::fs::File::create(&gz_path).unwrap(),
+            flate2::Compression::fast(),
+        );
+        enc.write_all(&tar).unwrap();
+        enc.finish().unwrap();
+
+        let err = extract_from_tar_gz_with_limit(&gz_path, "rift", &dir.join("out"), 16 * 1024)
+            .unwrap_err();
+        assert!(err.contains("exceeds"), "expected byte cap error, got: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preserves_long_name_across_pax_headers_and_verifies_executable_mode_or_elf() {
+        use std::io::Write as _;
+        let dir = scratch("pax-exec");
+
+        // 1. GNU LongLink (`b'L'`) followed by global (`b'g'`) and per-file (`b'x'`)
+        // PAX headers without `path=` must preserve `long_name` for the file entry.
+        let mut tar = Vec::new();
+        tar_entry(&mut tar, "././@LongLink", b"deep/nested/release/dir/rift\0", b'L');
+        tar_entry(&mut tar, "pax_global_header", b"20 comment=release\n", b'g');
+        tar_entry(&mut tar, "PaxHeader/rift", b"20 mtime=1700000000\n", b'x');
+        tar_entry(&mut tar, "truncated_placeholder", b"#!/bin/sh\nexit 0\n", b'0');
+        tar.extend_from_slice(&[0u8; 1024]);
+        let gz1 = dir.join("pax_long.tar.gz");
+        let mut enc = flate2::write::GzEncoder::new(
+            std::fs::File::create(&gz1).unwrap(),
+            flate2::Compression::fast(),
+        );
+        enc.write_all(&tar).unwrap();
+        enc.finish().unwrap();
+        let out1 = dir.join("out1");
+        extract_from_tar_gz(&gz1, "rift", &out1).unwrap();
+        assert_eq!(std::fs::read(&out1).unwrap(), b"#!/bin/sh\nexit 0\n");
+
+        // 2. PAX `b'x'` with `path=` also resolves the target name, and non-executable
+        // (`0644`) non-ELF `rift` entries are rejected while ELF magic with `0644` passes.
+        let mut tar_bad = Vec::new();
+        let pax_rec = b"27 path=pkg-0.5.0/bin/rift\n";
+        tar_entry(&mut tar_bad, "PaxHeader/x", pax_rec, b'x');
+        tar_entry_mode(&mut tar_bad, "ignored", b"not executable text", b'0', b"0000644");
+        tar_bad.extend_from_slice(&[0u8; 1024]);
+        let gz_bad = dir.join("nonexec.tar.gz");
+        let mut enc = flate2::write::GzEncoder::new(
+            std::fs::File::create(&gz_bad).unwrap(),
+            flate2::Compression::fast(),
+        );
+        enc.write_all(&tar_bad).unwrap();
+        enc.finish().unwrap();
+        let err = extract_from_tar_gz(&gz_bad, "rift", &dir.join("out_bad")).unwrap_err();
+        assert!(err.contains("non-executable"), "{err}");
+        assert!(!dir.join("out_bad").exists());
+
+        let mut tar_elf = Vec::new();
+        tar_entry(&mut tar_elf, "PaxHeader/x", pax_rec, b'x');
+        tar_entry_mode(&mut tar_elf, "ignored", b"\x7fELF-stripped-mode", b'0', b"0000644");
+        tar_elf.extend_from_slice(&[0u8; 1024]);
+        let gz_elf = dir.join("elf644.tar.gz");
+        let mut enc = flate2::write::GzEncoder::new(
+            std::fs::File::create(&gz_elf).unwrap(),
+            flate2::Compression::fast(),
+        );
+        enc.write_all(&tar_elf).unwrap();
+        enc.finish().unwrap();
+        let out_elf = dir.join("out_elf");
+        extract_from_tar_gz(&gz_elf, "rift", &out_elf).unwrap();
+        assert_eq!(std::fs::read(&out_elf).unwrap(), b"\x7fELF-stripped-mode");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relaunch_plan_forwards_custom_config_path_safely() {
+        let exe = Path::new("/opt/rift bin/rift");
+        let cfg = Path::new("/home/user/my config/custom.toml");
+
+        let (s_lin_plain, a_lin_plain) = relaunch_plan(exe, None, false);
+        assert!(s_lin_plain.contains("exec \"$0\" \"$@\""));
+        assert_eq!(a_lin_plain, vec![std::ffi::OsString::from(exe)]);
+
+        let (s_lin_cfg, a_lin_cfg) = relaunch_plan(exe, Some(cfg), false);
+        assert!(s_lin_cfg.contains("exec \"$0\" \"$@\""));
+        assert_eq!(
+            a_lin_cfg,
+            vec![
+                std::ffi::OsString::from(exe),
+                std::ffi::OsString::from("--config"),
+                std::ffi::OsString::from(cfg),
+            ]
+        );
+
+        let (s_mac_plain, a_mac_plain) = relaunch_plan(Path::new("/Applications/Rift.app"), None, true);
+        assert_eq!(s_mac_plain, "sleep 1; exec open -n \"$0\"");
+        assert_eq!(a_mac_plain.len(), 1);
+
+        let (s_mac_cfg, a_mac_cfg) = relaunch_plan(Path::new("/Applications/Rift.app"), Some(cfg), true);
+        assert_eq!(s_mac_cfg, "sleep 1; exec open -n \"$0\" --args \"$@\"");
+        assert_eq!(a_mac_cfg.len(), 3);
     }
 }

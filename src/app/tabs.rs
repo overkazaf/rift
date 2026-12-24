@@ -53,12 +53,19 @@ impl TabUi {
     }
 }
 
+/// Pixel width reserved on the right of the tab bar for the MCP connected-agent pill.
+pub fn mcp_reserve_px(app: &App) -> usize {
+    let clients = app.mcp.clients().min(u16::MAX as usize) as u16;
+    tabbar::mcp_reserve_width(clients, app.win.renderer.cell_width())
+}
+
 pub fn bar_viewport(app: &App) -> Option<TabBarViewport> {
     let w = app.win.window.as_ref()?.inner_size().width as usize;
-    Some(tabbar::layout_scrolled(
+    Some(tabbar::layout_scrolled_with_reserve(
         w,
         app.win.wm.tab_count(),
         app.tab_bar_height(),
+        mcp_reserve_px(app),
         app.win.renderer.cell_width(),
         app.win.mui.tabs.scroll_offset,
     ))
@@ -121,13 +128,17 @@ pub fn scroll_by(app: &mut App, delta: i32) -> bool {
 /// Keep the active tab scrolled into the visible viewport.
 pub fn ensure_active_visible(app: &mut App) {
     let Some(w) = app.win.window.as_ref().map(|w| w.inner_size().width as usize) else { return };
-    app.win.mui.tabs.scroll_offset = tabbar::ensure_tab_visible(
-        app.win.wm.active_tab,
-        app.win.wm.tab_count(),
+    let tab_count = app.win.wm.tab_count();
+    let active = app.win.wm.active_tab;
+    let cw = app.win.renderer.cell_width();
+    let reserve = mcp_reserve_px(app);
+    tabbar::ensure_tab_visible_with_reserve(
         w,
-        app.tab_bar_height(),
-        app.win.renderer.cell_width(),
-        app.win.mui.tabs.scroll_offset,
+        tab_count,
+        active,
+        cw,
+        reserve,
+        &mut app.win.mui.tabs.scroll_offset,
     );
 }
 
@@ -766,5 +777,28 @@ mod tests {
         // Non-overflowing: max scroll offset is 0
         let vp_fit = tabbar::layout_scrolled(1200, 3, 34, 10, 0);
         assert_eq!(max_scroll_offset_for(3, &vp_fit), 0);
+    }
+
+    #[test]
+    fn mcp_reserve_aligns_plus_hit_test_and_scroll_visibility() {
+        let cw = 10;
+        let reserve = tabbar::mcp_reserve_width(2, cw);
+        assert!(reserve > 0);
+        let vp = tabbar::layout_scrolled_with_reserve(800, 8, 36, reserve, cw, 0);
+        assert_eq!(vp.plus.1, 800 - reserve, "+ button must stop to the left of MCP pill");
+        // Clicking inside the reserved MCP pill zone must NOT trigger Plus.
+        assert_eq!(tabbar::hit_test_scrolled(&vp, vp.plus.1 + 4, cw * 2, true), None);
+        assert_eq!(
+            tabbar::hit_test_scrolled(&vp, vp.plus.0 + 2, cw * 2, true),
+            Some(TabBarHit::Plus)
+        );
+
+        let mut scroll_offset = 0;
+        tabbar::ensure_tab_visible_with_reserve(800, 8, 7, cw, reserve, &mut scroll_offset);
+        let vp_after = tabbar::layout_scrolled_with_reserve(800, 8, 36, reserve, cw, scroll_offset);
+        assert!(
+            7 >= vp_after.visible_start && 7 < vp_after.visible_end,
+            "active tab 7 must scroll into view with MCP reserve: {vp_after:?}"
+        );
     }
 }

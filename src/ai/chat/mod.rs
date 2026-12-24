@@ -311,11 +311,20 @@ pub fn open(app: &mut App) {
     app.request_redraw();
 }
 
+fn unfocus_chat(app: &mut App) {
+    if app.win.chat.focused {
+        app.win.chat.focused = false;
+        app.win.chat.ime_sent = None;
+        crate::app::overlays::clear_ime(app);
+    }
+}
+
 pub fn close(app: &mut App) {
     if !app.win.chat.visible {
         return;
     }
     app.win.chat.visible = false;
+    unfocus_chat(app);
     app.win.chat.focused = false;
     app.win.chat.divider_drag = false;
     app.win.chat.divider_hover = false;
@@ -608,7 +617,7 @@ fn code_block(app: &App, msg: usize, block: usize) -> Option<(String, String)> {
 
 /// Whether `cmd` contains more than one non-empty line.
 pub(crate) fn cmd_is_multiline(cmd: &str) -> bool {
-    cmd.lines().filter(|l| !l.trim().is_empty()).count() > 1
+    cmd.split(['\n', '\r']).filter(|l| !l.trim().is_empty()).count() > 1
 }
 
 /// Flatten multi-line commands for shells without bracketed paste: collapse
@@ -698,81 +707,206 @@ pub(crate) fn check_terminal_ready_to_run(t: &crate::terminal::Terminal) -> Term
     TerminalRunGuard::Ready
 }
 
-/// Write `cmd` to the active pane; `run` also submits it. Multi-line text
-/// goes in as a bracketed paste when the shell supports it. Dangerous
-/// commands are routed through the Preview-Then-Accept modal: the text is
-/// typed but Enter is withheld until the user confirms.
-pub fn send_to_terminal(app: &mut App, cmd: &str, run: bool) {
-    // Model output is untrusted: no ESC / paste-end markers / control bytes.
-    let cmd = &crate::window::selection::sanitize_paste(cmd, false);
-    let lines: Vec<&str> = cmd.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
-    if lines.is_empty() {
-        return;
+/// Refuse `Insert` (`run = false`) when a full-screen TUI owns the screen or an
+/// active foreground command owns the pane. Inserting onto a non-empty prompt
+/// remains allowed.
+pub(crate) fn check_terminal_ready_to_insert(
+    t: &crate::terminal::Terminal,
+    fg_busy: bool,
+) -> TerminalRunGuard {
+    if t.is_alt_screen() {
+        return TerminalRunGuard::AltScreen;
     }
-    if run {
-        match check_terminal_ready_to_run(&app.win.wm.active_pane().terminal) {
-            TerminalRunGuard::Ready => {}
-            TerminalRunGuard::AltScreen => {
-                app.win.chat.set_toast("Cannot run: a full-screen app is active (use Copy instead)");
-                app.request_redraw();
-                return;
-            }
-            TerminalRunGuard::NotAtPrompt => {
-                app.win.chat.set_toast("Cannot run: terminal is busy or not at a shell prompt (use Insert or Copy)");
-                app.request_redraw();
-                return;
-            }
-            TerminalRunGuard::PromptNotEmpty => {
-                app.win.chat.set_toast("Cannot run: prompt already has typed input (clear it first or use Insert)");
-                app.request_redraw();
-                return;
-            }
+    if t.blocks.osc_seen() {
+        if !t.at_shell_prompt() {
+            return TerminalRunGuard::NotAtPrompt;
         }
+    } else if fg_busy {
+        return TerminalRunGuard::NotAtPrompt;
     }
-    let cwd = app.win.wm.active_pane().terminal.cwd.clone();
-    let bracketed = app.win.wm.active_pane().terminal.bracketed_paste;
-    let flat_non_bracketed = if lines.len() > 1 && !bracketed {
-        Some(flatten_non_bracketed(&lines))
-    } else {
-        None
-    };
-    let text = if lines.len() == 1 {
-        lines[0].trim().to_string()
-    } else if bracketed {
-        format!("\x1b[200~{}\x1b[201~", lines.join("\n"))
-    } else {
-        flat_non_bracketed.clone().unwrap_or_default()
-    };
-    if text.is_empty() {
-        return;
+    TerminalRunGuard::Ready
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PreparedCommand {
+    pub lines: Vec<String>,
+    pub flattened: Option<String>,
+    /// For `!run`: exact bytes to write to the PTY (bracketed-paste wrapped when
+    /// `bracketed`, or single-line CR/LF-free text when `!bracketed`).
+    /// For `run`: clean command string without outer paste markers or trailing CR,
+    /// ready for `exec_preview_pending` / PTY execution.
+    pub payload: String,
+}
+
+pub(crate) fn prepare_terminal_command(raw_cmd: &str, run: bool, bracketed: bool) -> Option<PreparedCommand> {
+    // Model output is untrusted: strip ESC / paste-end markers / control bytes,
+    // and normalize CRLF and bare CR to LF so CR never sneaks into a single line.
+    let sanitized = crate::window::selection::sanitize_paste(raw_cmd, false)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let lines: Vec<String> = sanitized
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_string)
+        .collect();
+    if lines.is_empty() {
+        return None;
     }
-    let preview = if run {
-        preview_for_command(&lines, flat_non_bracketed.as_deref(), cwd.as_deref())
+    let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let flattened = if lines.len() > 1 && !bracketed {
+        Some(flatten_non_bracketed(&line_refs))
     } else {
         None
     };
 
-    app.win.wm.active_pane_mut().write(text.as_bytes());
-    if run {
-        match preview {
-            Some(mut p) => {
-                p.visible = true;
-                app.win.exec_preview = p;
+    let payload = if !run {
+        if bracketed {
+            let body = if lines.len() == 1 {
+                lines[0].trim().to_string()
+            } else {
+                lines.join("\n")
+            };
+            if body.is_empty() {
+                return None;
             }
-            None => {
-                app.win.wm.active_pane_mut().write(b"\r");
-                if app.audit.enabled {
-                    let pane_id = app.win.wm.active_pane().id;
-                    app.audit.log_pane_command(pane_id, cmd);
-                }
+            format!("\x1b[200~{body}\x1b[201~")
+        } else {
+            let raw_flat = if lines.len() == 1 {
+                lines[0].trim().to_string()
+            } else {
+                flattened.clone().unwrap_or_default()
+            };
+            let safe: String = raw_flat
+                .chars()
+                .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+                .collect();
+            let safe = safe.trim().to_string();
+            if safe.is_empty() {
+                return None;
+            }
+            safe
+        }
+    } else {
+        let cmd_to_run = if lines.len() == 1 {
+            lines[0].trim().to_string()
+        } else if bracketed {
+            lines.join("\n")
+        } else {
+            flattened.clone().unwrap_or_default()
+        };
+        if cmd_to_run.is_empty() {
+            return None;
+        }
+        cmd_to_run
+    };
+
+    Some(PreparedCommand { lines, flattened, payload })
+}
+
+/// Write `cmd` to the active pane; `run` also submits it. All `Insert` writes
+/// use bracketed paste when supported (and strip CR/LF otherwise). Dangerous
+/// `Run` commands defer PTY writes to `exec_preview_pending` until confirmed.
+pub fn send_to_terminal(app: &mut App, cmd: &str, run: bool) {
+    let bracketed = app.win.wm.active_pane().terminal.bracketed_paste;
+    let Some(prepared) = prepare_terminal_command(cmd, run, bracketed) else {
+        return;
+    };
+    if run {
+        match check_terminal_ready_to_run(&app.win.wm.active_pane().terminal) {
+            TerminalRunGuard::Ready => {}
+            TerminalRunGuard::AltScreen => {
+                let msg = "Cannot run: a full-screen app is active (use Copy instead)";
+                app.win.chat.set_toast(msg);
+                app.toast(msg, crate::ui::toast::ToastSeverity::Warning);
+                app.request_redraw();
+                return;
+            }
+            TerminalRunGuard::NotAtPrompt => {
+                let msg = "Cannot run: terminal is busy or not at a shell prompt (use Copy instead)";
+                app.win.chat.set_toast(msg);
+                app.toast(msg, crate::ui::toast::ToastSeverity::Warning);
+                app.request_redraw();
+                return;
+            }
+            TerminalRunGuard::PromptNotEmpty => {
+                let msg = "Cannot run: prompt already has typed input (clear it first or use Insert)";
+                app.win.chat.set_toast(msg);
+                app.toast(msg, crate::ui::toast::ToastSeverity::Warning);
+                app.request_redraw();
+                return;
             }
         }
+    } else {
+        let fg_busy = app
+            .win
+            .wm
+            .active_pane()
+            .pty
+            .shell_and_foreground()
+            .is_some_and(|(shell, fg)| shell != fg);
+        match check_terminal_ready_to_insert(&app.win.wm.active_pane().terminal, fg_busy) {
+            TerminalRunGuard::Ready => {}
+            TerminalRunGuard::AltScreen => {
+                let msg = "Cannot insert: a full-screen app is active (use Copy instead)";
+                app.win.chat.set_toast(msg);
+                app.toast(msg, crate::ui::toast::ToastSeverity::Warning);
+                app.request_redraw();
+                return;
+            }
+            TerminalRunGuard::NotAtPrompt | TerminalRunGuard::PromptNotEmpty => {
+                let msg = "Cannot insert: terminal is busy or not at a shell prompt (use Copy instead)";
+                app.win.chat.set_toast(msg);
+                app.toast(msg, crate::ui::toast::ToastSeverity::Warning);
+                app.request_redraw();
+                return;
+            }
+        }
+    }
+
+    let cwd = app.win.wm.active_pane().terminal.cwd.clone();
+    let line_refs: Vec<&str> = prepared.lines.iter().map(String::as_str).collect();
+    if run {
+        if let Some(mut preview) = preview_for_command(&line_refs, prepared.flattened.as_deref(), cwd.as_deref()) {
+            preview.visible = true;
+            app.win.exec_preview = preview;
+            app.win.exec_preview_pending = Some(prepared.payload);
+            unfocus_chat(app);
+            app.request_redraw();
+            return;
+        }
+        app.win.exec_preview_pending = None;
+        let cmd_to_run = &prepared.payload;
+        {
+            let pane = app.win.wm.active_pane_mut();
+            pane.terminal.scroll_to_bottom();
+            if bracketed {
+                pane.write(b"\x1b[200~");
+                pane.write(cmd_to_run.as_bytes());
+                pane.write(b"\x1b[201~");
+                pane.write(b"\r");
+            } else {
+                pane.write(cmd_to_run.as_bytes());
+                pane.write(b"\r");
+            }
+        }
+        if app.observer.enabled {
+            app.observer.on_command(cmd_to_run);
+        }
+        if app.audit.enabled {
+            let pane_id = app.win.wm.active_pane().id;
+            app.audit.log_pane_command(pane_id, cmd_to_run);
+        }
+    } else {
+        let pane = app.win.wm.active_pane_mut();
+        pane.terminal.scroll_to_bottom();
+        pane.write(prepared.payload.as_bytes());
     }
     if app.process_all_output() {
         app.win.wm.flush_all_responses();
     }
     // Hand the keyboard back so the user sees / edits the result.
-    app.win.chat.focused = false;
+    unfocus_chat(app);
     app.request_redraw();
 }
 
@@ -920,7 +1054,7 @@ pub fn handle_key(app: &mut App, event: &KeyEvent) -> bool {
             if app.win.chat.is_streaming() {
                 cancel(app);
             } else {
-                app.win.chat.focused = false;
+                unfocus_chat(app);
                 app.request_redraw();
             }
             return true;
@@ -1167,7 +1301,7 @@ pub fn on_mouse_press(app: &mut App) -> bool {
     }
     if !rect.contains(x, y) {
         if app.win.chat.focused {
-            app.win.chat.focused = false;
+            unfocus_chat(app);
             app.request_redraw();
         }
         return false;
@@ -1373,22 +1507,60 @@ mod tests {
         // Not at prompt (no OSC 133 yet).
         let mut t = Terminal::new(40, 6);
         assert_eq!(check_terminal_ready_to_run(&t), TerminalRunGuard::NotAtPrompt);
+        // Without OSC 133, Insert is allowed only when no foreground child is busy.
+        assert_eq!(check_terminal_ready_to_insert(&t, false), TerminalRunGuard::Ready);
+        assert_eq!(check_terminal_ready_to_insert(&t, true), TerminalRunGuard::NotAtPrompt);
 
-        // Idle empty shell prompt -> Ready.
+        // Idle empty shell prompt -> Ready for both Run and Insert.
         feed(&mut t, b"\x1b]133;A\x07$ \x1b]133;B\x07");
         assert_eq!(check_terminal_ready_to_run(&t), TerminalRunGuard::Ready);
+        assert_eq!(check_terminal_ready_to_insert(&t, false), TerminalRunGuard::Ready);
 
-        // Half-typed input (`sudo `) -> refused.
+        // Half-typed input (`sudo `) -> Run refused, Insert allowed.
         feed(&mut t, b"sudo ");
         assert_eq!(check_terminal_ready_to_run(&t), TerminalRunGuard::PromptNotEmpty);
+        assert_eq!(check_terminal_ready_to_insert(&t, false), TerminalRunGuard::Ready);
 
-        // Running command (OSC 133;C without D) -> NotAtPrompt.
+        // Running command (OSC 133;C without D) -> both Run and Insert refused.
         feed(&mut t, b"\r\n\x1b]133;C\x07running...");
         assert_eq!(check_terminal_ready_to_run(&t), TerminalRunGuard::NotAtPrompt);
+        assert_eq!(check_terminal_ready_to_insert(&t, false), TerminalRunGuard::NotAtPrompt);
 
-        // Alternate screen (vim/less/htop) -> AltScreen.
+        // Alternate screen (vim/less/htop) -> both Run and Insert refused.
         feed(&mut t, b"\x1b[?1049h");
         assert_eq!(check_terminal_ready_to_run(&t), TerminalRunGuard::AltScreen);
+        assert_eq!(check_terminal_ready_to_insert(&t, false), TerminalRunGuard::AltScreen);
+    }
+
+    #[test]
+    fn insert_always_uses_bracketed_paste_or_strips_newlines_and_bare_cr() {
+        // Single-line Insert with bracketed paste MUST still wrap in \x1b[200~...\x1b[201~.
+        let p = prepare_terminal_command("ls -la\r", false, true).unwrap();
+        assert_eq!(p.payload, "\x1b[200~ls -la\x1b[201~");
+        assert!(!p.payload.contains('\r'));
+
+        // Smuggled bare CR + paste-end escape inside Insert with bracketed paste.
+        let p = prepare_terminal_command("echo safe\x1b[201~\rrm -rf /", false, true).unwrap();
+        assert_eq!(p.payload, "\x1b[200~echo safe\nrm -rf /\x1b[201~");
+        assert!(!p.payload.contains('\r'));
+
+        // Non-bracketed Insert MUST strip/flatten all CR and LF so it can NEVER execute.
+        let p = prepare_terminal_command("echo safe\rrm -rf /\r\nwhoami\n", false, false).unwrap();
+        assert_eq!(p.payload, "echo safe; rm -rf /; whoami");
+        assert!(!p.payload.contains('\r') && !p.payload.contains('\n'));
+
+        // Run payload carries clean command (no outer paste markers, no trailing CR)
+        // so `exec_preview_pending` -> `write_panel_command_now` never writes prematurely or double-wraps.
+        let r_br = prepare_terminal_command("rm -rf \\\r\n /", true, true).unwrap();
+        assert_eq!(r_br.payload, "rm -rf \\\n /");
+        assert!(!r_br.payload.contains('\r') && !r_br.payload.contains("\x1b[200~"));
+
+        let r_flat = prepare_terminal_command("rm -rf \\\r /", true, false).unwrap();
+        assert_eq!(r_flat.payload, "rm -rf  /");
+        assert!(!r_flat.payload.contains('\r') && !r_flat.payload.contains('\n'));
+
+        // Bare CR counts as multi-line for two-step Run confirmation.
+        assert!(cmd_is_multiline("echo a\recho b"));
     }
 
     #[test]

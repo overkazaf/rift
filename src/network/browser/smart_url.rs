@@ -5,15 +5,24 @@
 pub const SEARCH_URL_PREFIX: &str = "https://www.google.com/search?q=";
 
 /// Turn raw address-bar text into a URL to load. Returns `None` for blank input.
+/// Only `http://`, `https://`, and `about:blank` are allowed as target schemes;
+/// disallowed schemes (`file://`, `ssh://`, `javascript:`, `vscode://`, etc.)
+/// fall back to a web search query instead of passing through to the WebView.
 pub fn resolve(input: &str) -> Option<String> {
     let s = input.trim();
     if s.is_empty() {
         return None;
     }
-    if has_scheme(s) {
-        return Some(s.to_string());
+    if s.eq_ignore_ascii_case("about:blank") {
+        return Some("about:blank".to_string());
     }
-    if s.chars().any(char::is_whitespace) {
+    if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Some(search_url(s));
+    }
+    if s.contains("://") {
+        if is_allowed_http_url(s) {
+            return Some(s.to_string());
+        }
         return Some(search_url(s));
     }
     match host_kind(host_of(s)) {
@@ -27,18 +36,15 @@ pub fn search_url(query: &str) -> String {
     format!("{SEARCH_URL_PREFIX}{}", url_encode(query))
 }
 
-/// `scheme://...` or one of the opaque schemes we allow typing directly.
-fn has_scheme(s: &str) -> bool {
-    if let Some(i) = s.find("://") {
-        let scheme = &s[..i];
-        return !scheme.is_empty()
-            && scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-            && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c));
-    }
-    let lower = s.to_ascii_lowercase();
-    ["about:", "data:", "file:", "blob:", "view-source:"]
-        .iter()
-        .any(|p| lower.starts_with(p))
+fn is_allowed_http_url(s: &str) -> bool {
+    let rest = if let Some(r) = s.get(..7).filter(|p| p.eq_ignore_ascii_case("http://")).map(|_| &s[7..]) {
+        r
+    } else if let Some(r) = s.get(..8).filter(|p| p.eq_ignore_ascii_case("https://")).map(|_| &s[8..]) {
+        r
+    } else {
+        return false;
+    };
+    !rest.is_empty() && !rest.starts_with(['/', '?', '#'])
 }
 
 /// `host[:port]` part of a scheme-less input (before any path/query/fragment).
@@ -140,9 +146,35 @@ mod tests {
     fn explicit_scheme_kept() {
         assert_eq!(r("https://a.com/x"), "https://a.com/x");
         assert_eq!(r("http://localhost:3000"), "http://localhost:3000");
-        assert_eq!(r("file:///tmp/a.html"), "file:///tmp/a.html");
+        assert_eq!(r("HTTPS://EXAMPLE.COM"), "HTTPS://EXAMPLE.COM");
         assert_eq!(r("about:blank"), "about:blank");
+        assert_eq!(r("ABOUT:BLANK"), "about:blank");
         assert_eq!(r("  https://a.com  "), "https://a.com");
+    }
+
+    #[test]
+    fn disallowed_schemes_fall_back_to_search() {
+        for bad in [
+            "file:///tmp/a.html",
+            "file:///etc/passwd",
+            "ssh://evil.example.com",
+            "javascript:alert(1)",
+            "javascript://example.com/%0aalert(1)",
+            "vscode://file/etc/passwd",
+            "data:text/html,<script>alert(1)</script>",
+            "blob:https://example.com/123",
+            "view-source:https://example.com",
+            "about:config",
+            "https:///etc/passwd",
+            "http://",
+        ] {
+            let resolved = r(bad);
+            assert!(
+                resolved.starts_with(SEARCH_URL_PREFIX),
+                "disallowed input {bad:?} must become search URL, got {resolved:?}"
+            );
+            assert!(crate::network::webview::is_allowed_navigation_url(&resolved));
+        }
     }
 
     #[test]

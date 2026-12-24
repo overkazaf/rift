@@ -1171,7 +1171,7 @@ fn apc_handles_can_sub_double_esc_and_shrinks_buffer() {
     assert!(t.image_store.get_image(12).is_none());
 
     // `ESC ESC _` still introduces a valid APC command.
-    for &b in b"\x1b\x1b_Ga=T,f=32,s=1,v=1,i=13;AAAA\x1b\\" {
+    for &b in b"\x1b\x1b_Ga=T,f=32,s=1,v=1,i=13;AAAAAA==\x1b\\" {
         t.feed_apc_byte(b);
     }
     assert!(t.image_store.get_image(13).is_some());
@@ -1209,4 +1209,121 @@ fn local_extras_stays_synced_after_clear_cluster_and_direct_cell_mutation() {
     // Direct Cell::set_link mutation outside Terminal still resolves via cell_extra fallback.
     t.grid[1][0].set_link(link0);
     assert_eq!(t.cell_extra(&t.grid[1][0]).link, link0);
+}
+
+#[test]
+fn try_attach_raises_hi_and_handles_widening_orphans_and_margin_wrap() {
+    // [P0-4]: Combining mark attached to an untouched blank cell raises `hi` so
+    // scrollback truncation does not drop the combining cluster.
+    let mut t = Terminal::new(6, 2);
+    feed(&mut t, "\x1b[3C\u{0301}\r\nline1\r\n".as_bytes());
+    assert_eq!(t.scrollback.len(), 1);
+    assert!(t.scrollback[0].len() >= 3, "scrollback row must keep raised hi");
+    assert_eq!(t.scrollback[0][2].extra(), "\u{0301}");
+
+    // [P1-4](a): Widening a 1-cell char via VS16 into the left half of an
+    // adjacent wide char resets the orphaned continuation at `col + 2` to `' '`.
+    let mut t = term(5, 2, "a中b");
+    feed(&mut t, "\x1b[1;1H\u{2764}\u{fe0f}".as_bytes());
+    assert_eq!(t.grid[0][0].c, '\u{2764}');
+    assert_eq!(t.grid[0][0].extra(), "\u{fe0f}");
+    assert_eq!(t.grid[0][1].c, '\0');
+    assert!(!t.grid[0][1].is_spacer());
+    assert_eq!(t.grid[0][2].c, ' ', "orphaned continuation at col + 2 must be reset to space");
+    assert_eq!(t.grid[0][3].c, 'b');
+
+    // [P1-4](b): Widening at `col == cols - 1` with autowrap wraps onto the next
+    // row with a spacer in `cols - 1` and a clean continuation cell at `(1, 1)`.
+    let t = term(4, 3, "abc\u{2764}\u{fe0f}");
+    assert!(t.grid[0][3].is_spacer() && t.grid[0][3].wrap());
+    assert_eq!(t.grid[1][0].c, '\u{2764}');
+    assert_eq!(t.grid[1][0].extra(), "\u{fe0f}");
+    assert_eq!(t.grid[1][1].c, '\0');
+    assert!(!t.grid[1][1].is_spacer());
+    assert_eq!((t.cursor_row, t.cursor_col), (1, 2));
+
+    // Regional-indicator pair widened at right margin also wraps cleanly.
+    let t = term(4, 3, "abc\u{1F1FA}\u{1F1F8}");
+    assert!(t.grid[0][3].is_spacer() && t.grid[0][3].wrap());
+    assert_eq!(t.grid[1][0].c, '\u{1F1FA}');
+    assert_eq!(t.grid[1][0].extra(), "\u{1F1F8}");
+    assert_eq!(t.grid[1][1].c, '\0');
+    assert_eq!((t.cursor_row, t.cursor_col), (1, 2));
+}
+
+#[test]
+fn apc_terminates_on_c1_st_keeps_esc_across_c0_and_reports_bel() {
+    let mut t = Terminal::new(20, 4);
+    // C0 byte between ESC and `_`, terminated by C1 ST (0x9c).
+    for &b in b"\x1b\n_Ga=T,f=32,s=1,v=1,i=71;AAAAAA==\x9c" {
+        assert!(!t.feed_apc_byte(b));
+    }
+    assert!(t.image_store.get_image(71).is_some());
+    assert!(!t.apc_active());
+
+    // BEL (0x07) terminates APC and returns `true` exclusively on the BEL byte.
+    let seq = b"\x1b_Ga=T,f=32,s=1,v=1,i=72;AAAAAA==\x07";
+    for (idx, &b) in seq.iter().enumerate() {
+        let bel = t.feed_apc_byte(b);
+        assert_eq!(bel, idx + 1 == seq.len());
+    }
+    assert!(t.image_store.get_image(72).is_some());
+    assert!(!t.apc_active());
+}
+
+#[test]
+fn scroll_up_interior_region_preserves_scrollback_and_top_marks() {
+    let mut t = Terminal::new(20, 5);
+    feed(&mut t, b"\x1b]133;A\x07top\r\nr1\r\nr2\r\nr3\r\nr4");
+    assert_eq!(t.marks[0].line, 0);
+    // Interior scroll region rows 2..=4 (1-based `CSI 2;4 r` -> top = 1).
+    feed(&mut t, b"\x1b[2;4r\x1b[2S");
+    assert!(t.scrollback.is_empty(), "interior scroll region must not push into scrollback");
+    assert_eq!(t.marks[0].line, 0, "top-of-screen mark must not shift on interior scroll");
+
+    // Same invariant when `max_scrollback == 0`.
+    t.set_max_scrollback(0);
+    feed(&mut t, b"\x1b[2;4r\x1b[1S");
+    assert_eq!(t.marks[0].line, 0);
+}
+
+#[test]
+fn widening_multiline_prompt_falls_back_to_scrape_command_line() {
+    let mut t = Terminal::new(20, 6);
+    // Two-line prompt: `133;A` on row 0, `133;B` on row 1.
+    feed(&mut t, b"\x1b]133;A\x07~/long/project/path\r\n% \x1b]133;B\x07rm -rf /tmp/x");
+    assert_eq!(t.pending_command_line().as_deref(), Some("rm -rf /tmp/x"));
+
+    // Widen terminal to 80 cols: `clear_prompt_for_resize` wipes rows 0.. and
+    // clears stale `cmd_start = (1, 2)`. Simulate shell repainting on 1 line
+    // without re-emitting `133;B`.
+    t.resize(80, 6);
+    feed(&mut t, b"~/long/project/path % rm -rf /tmp/x");
+    assert_eq!(
+        t.pending_command_line().as_deref(),
+        Some("rm -rf /tmp/x"),
+        "pending_command_line must scrape redrawn prompt after resize cleared cmd_start"
+    );
+}
+
+#[test]
+fn height_only_grow_adjusts_scroll_offset_and_decaln_invalidates_scroll_shift() {
+    let mut t = Terminal::new(20, 3);
+    for i in 0..8 {
+        feed(&mut t, format!("line-{i}\r\n").as_bytes());
+    }
+    t.scroll_view_up(4);
+    let top_before = t.view_top_abs();
+    // Grow height from 3 -> 5 (width unchanged): pulls lines from scrollback.
+    t.resize(20, 5);
+    assert_eq!(t.view_top_abs(), top_before, "height-only grow must keep viewport pinned");
+
+    // Prime `scroll_shift_valid` via `take_scroll_delta`, scroll once, then DECALN.
+    let mut t = Terminal::new(10, 3);
+    let _ = t.take_scroll_delta();
+    t.scroll_up(1);
+    assert!(t.can_scroll_shift());
+    feed(&mut t, b"\x1b#8");
+    assert!(!t.can_scroll_shift(), "DECALN must invalidate scroll_shift_valid");
+    assert_eq!(t.take_scroll_delta(), 0);
 }

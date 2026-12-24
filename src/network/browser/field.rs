@@ -203,23 +203,44 @@ impl AddrField {
         self.set_cursor(self.chars.len(), extend);
     }
 
-    /// Update the horizontal scroll so the cursor fits in `cols` columns and
-    /// return the visible char range `(start, end)`.
+    /// Update the horizontal scroll so the cursor fits in `cols` display
+    /// columns and return the visible char range `(start, end)`.
     pub fn visible_range(&mut self, cols: usize) -> (usize, usize) {
+        use unicode_width::UnicodeWidthChar;
         let n = self.chars.len();
         if cols == 0 {
             return (0, 0);
         }
+        let mut col_of = Vec::with_capacity(n + 1);
+        col_of.push(0usize);
+        for &c in &self.chars {
+            let w = c.width().unwrap_or(0);
+            col_of.push(col_of.last().copied().unwrap_or(0) + w);
+        }
+
+        self.scroll = self.scroll.min(n);
         if self.cursor < self.scroll {
             self.scroll = self.cursor;
         }
-        if self.cursor >= self.scroll + cols {
-            self.scroll = self.cursor + 1 - cols;
+        let cursor_right = if self.cursor < n {
+            col_of[self.cursor + 1].max(col_of[self.cursor] + 1)
+        } else {
+            col_of[n] + 1
+        };
+        while self.scroll < self.cursor && cursor_right.saturating_sub(col_of[self.scroll]) > cols {
+            self.scroll += 1;
         }
         // Don't leave blank space on the right when text could fill the field.
-        let max_scroll = (n + 1).saturating_sub(cols);
-        self.scroll = self.scroll.min(max_scroll);
-        (self.scroll, (self.scroll + cols).min(n))
+        let total_right = col_of[n] + 1;
+        while self.scroll > 0 && total_right.saturating_sub(col_of[self.scroll - 1]) <= cols {
+            self.scroll -= 1;
+        }
+        let start_col = col_of[self.scroll];
+        let mut end = self.scroll;
+        while end < n && col_of[end + 1].saturating_sub(start_col) <= cols {
+            end += 1;
+        }
+        (self.scroll, end)
     }
 
     #[cfg(test)]
@@ -227,9 +248,20 @@ impl AddrField {
         self.scroll
     }
 
-    /// Map a clicked column (relative to the field's text origin) to a char index.
+    /// Map a clicked display column (relative to the field's text origin) to a char index.
     pub fn pos_from_col(&self, col: usize) -> usize {
-        (self.scroll + col).min(self.chars.len())
+        use unicode_width::UnicodeWidthChar;
+        let mut i = self.scroll.min(self.chars.len());
+        let mut used = 0usize;
+        while i < self.chars.len() {
+            let w = self.chars[i].width().unwrap_or(0);
+            if used + w > col {
+                return i;
+            }
+            used += w;
+            i += 1;
+        }
+        self.chars.len()
     }
 }
 
@@ -431,5 +463,20 @@ mod tests {
         assert_eq!(a.selection(), Some((2, 8)));
         a.set_cursor(2, true);
         assert_eq!(a.selection(), None);
+    }
+
+    #[test]
+    fn cjk_scroll_and_pos_from_col_use_display_width() {
+        // Each CJK char occupies 2 display cells -> 4 chars = 8 cells.
+        let mut a = f("你好世界");
+        // In 5 columns, trailing caret (1 col) + 2 CJK chars (4 cols) fit -> chars 2..4.
+        assert_eq!(a.visible_range(5), (2, 4));
+        a.move_home(false);
+        assert_eq!(a.visible_range(4), (0, 2));
+        // Column 0..2 maps to char 0 ('你'), column 2..4 maps to char 1 ('好').
+        assert_eq!(a.pos_from_col(0), 0);
+        assert_eq!(a.pos_from_col(1), 0);
+        assert_eq!(a.pos_from_col(2), 1);
+        assert_eq!(a.pos_from_col(3), 1);
     }
 }

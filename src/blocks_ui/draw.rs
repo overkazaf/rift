@@ -102,6 +102,8 @@ pub fn draw(
     let h = height as usize;
     let cw = renderer.cell_width();
     let ch = renderer.cell_height();
+    let scale = renderer.effective_scale();
+    let right_margin = super::view::EDGE_MARGIN.max(crate::ui::scrollbar::hit_rect_width_scaled(cw, scale));
     let theme_bg = renderer.theme.bg;
     let t_secs = renderer.start_time.elapsed().as_secs_f32();
     let active_tab = wm.active_tab;
@@ -146,8 +148,8 @@ pub fn draw(
             let sep = view::chip_sep(b.running, b.exit_code);
             let is_hover = hover.is_some_and(|hv| hv.pane == *idx && hv.block == s.block);
             if is_hover {
-                let tb = view::toolbar_layout(
-                    rect.x, rect.width, rect.y + s.first * ch, cw, ch, b.running, b.collapsed,
+                let tb = view::toolbar_layout_scaled(
+                    rect.x, rect.width, rect.y + s.first * ch, cw, ch, b.running, b.collapsed, scale,
                 );
                 toolbar = Some((tb, hover.and_then(|hv| hv.button), s.first));
             }
@@ -167,7 +169,6 @@ pub fn draw(
         plans.push(PanePlan { rect: *rect, spans, toolbar });
     }
 
-    let scale = renderer.effective_scale();
     let tk = Tokens::with_scale(&renderer.theme, cw.max(1), ch.max(1), scale);
     let gutter_w = ((GUTTER_W as f32) * scale).round().max(2.0) as usize;
     let pulse = 0.5 + 0.5 * (t_secs * std::f32::consts::TAU / 1.4).sin();
@@ -239,8 +240,7 @@ pub fn draw(
             let (badge, dur, sep) = &sp.chip;
             let text_w = (crate::ui::tabbar::text_cols(badge) + crate::ui::tabbar::text_cols(sep) + crate::ui::tabbar::text_cols(dur)) * cw;
             let pill_w = text_w + 12;
-            let margin = super::view::EDGE_MARGIN.max(crate::ui::scrollbar::hit_rect_width(cw));
-            let right = x_end.saturating_sub(margin);
+            let right = x_end.saturating_sub(right_margin);
             if pill_w + 8 * cw > right.saturating_sub(r.x) {
                 continue;
             }
@@ -285,14 +285,13 @@ pub fn draw(
             if y1 > y_max || y1 > h {
                 continue;
             }
-            let margin = super::view::EDGE_MARGIN.max(crate::ui::scrollbar::hit_rect_width(cw));
-            let avail = x_end.saturating_sub(r.x + margin);
+            let avail = x_end.saturating_sub(r.x + right_margin);
             let (shown, cols) = crate::ui::tabbar::fit_title_ellipsized(hint_text, avail.saturating_sub(12) / cw.max(1));
             if cols == 0 {
                 continue;
             }
             let pill_w = (cols * cw + 12).min(avail);
-            let x0 = x_end.saturating_sub(margin + pill_w).max(r.x);
+            let x0 = x_end.saturating_sub(right_margin + pill_w).max(r.x);
             let x1 = (x0 + pill_w).min(x_end);
             fill(buffer, w, x0, x1, y0, y1, pack_rgb(tk.elevated));
             let border_px = pack_rgb(ok_c);

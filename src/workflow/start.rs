@@ -21,6 +21,7 @@ use crate::app::App;
 
 /// A start request waiting for its worktrees.
 pub(crate) struct StartCtx {
+    pub origin: crate::app::windows::WinId,
     pub spec: Spec,
     pub cwd: PathBuf,
     /// "Creating 3 worktrees for \"add retry\"" for the progress toast.
@@ -95,6 +96,7 @@ fn open_with(app: &mut App, tpl: Template) {
 
 pub(crate) fn start(app: &mut App, spec: Spec) {
     let id = app.workflows.fresh_id();
+    let origin = app.win.id;
     let cwd = runtime::active_cwd(app);
     let n = spec.kinds.len();
     let label = match spec.tpl.strategy {
@@ -105,7 +107,7 @@ pub(crate) fn start(app: &mut App, spec: Spec) {
     let known = app.workflows.delivery.clone();
     let tx = app.workflows.tx.clone();
     let (strategy, worktree, kinds, task, dir) = (spec.tpl.strategy, spec.worktree, spec.kinds.clone(), spec.task.clone(), cwd.clone());
-    app.workflows.starting.insert(id, StartCtx { spec, cwd, label });
+    app.workflows.starting.insert(id, StartCtx { origin, spec, cwd, label });
     std::thread::spawn(move || {
         let result = prepare(strategy, worktree, &kinds, &task, &dir, &known);
         let _ = tx.send(JobMsg::Prepared { id, result });
@@ -368,14 +370,43 @@ fn spawn_tests(app: &mut App, id: u64) {
     });
 }
 
+pub(crate) fn take_orphaned_worktrees(prep: Prep) -> Vec<crate::agents::launch::WorktreePlan> {
+    prep.plans
+}
+
 pub(crate) fn on_prepared(app: &mut App, id: u64, result: Result<Prep, String>) {
     let Some(ctx) = app.workflows.starting.remove(&id) else { return };
+    let origin = ctx.origin;
     match result {
-        Ok(prep) => finish_start(app, id, ctx, prep),
+        Ok(prep) => {
+            app.workflows.delivery.extend(prep.deliveries.iter().map(|(k, d)| (*k, *d)));
+            if !app.windows.contains(origin) {
+                log::info!("workflow start {id}: origin window {origin} closed during preparation; rolling back worktrees");
+                let orphans = take_orphaned_worktrees(prep);
+                if !orphans.is_empty() {
+                    std::thread::spawn(move || super::gitops::rollback_worktrees(&orphans));
+                }
+                app.request_redraw_all();
+                return;
+            }
+            app.with_window(origin, |app| {
+                finish_start(app, id, ctx, prep);
+            });
+            app.request_redraw_all();
+        }
         Err(e) => {
             log::error!("workflow start: {e}");
-            app.win.blocks_ui.show_toast(format!("Workflow failed to start: {e}"));
-            app.request_redraw();
+            let msg = format!("Workflow failed to start: {e}");
+            if app
+                .with_window(origin, |app| {
+                    app.win.blocks_ui.show_toast(msg.clone());
+                    app.request_redraw();
+                })
+                .is_none()
+            {
+                app.win.blocks_ui.show_toast(msg);
+            }
+            app.request_redraw_all();
         }
     }
 }

@@ -85,6 +85,15 @@ pub fn sync_selection(app: &mut App) -> bool {
     changed
 }
 
+fn set_terminal_scroll_offset(term: &mut crate::terminal::Terminal, target: usize) {
+    let clamped = target.min(term.scrollback_len());
+    if clamped > term.scroll_offset {
+        term.scroll_view_up(clamped - term.scroll_offset);
+    } else if clamped < term.scroll_offset {
+        term.scroll_view_down(term.scroll_offset - clamped);
+    }
+}
+
 /// Scroll `term`'s viewport by `delta_visual` visual rows (`> 0` = up/older,
 /// `< 0` = down/newer), stepping atomically across collapsed command blocks.
 pub fn scroll_terminal_visual(term: &mut crate::terminal::Terminal, delta_visual: isize) {
@@ -101,7 +110,7 @@ pub fn scroll_terminal_visual(term: &mut crate::terminal::Terminal, delta_visual
     } else {
         let total = term.scrollback.len() + term.grid.len();
         let next = crate::blocks_ui::view::step_scroll_offset(total, term.scroll_offset, delta_visual, &folds);
-        term.scroll_offset = next.min(term.scrollback.len());
+        set_terminal_scroll_offset(term, next);
     }
 }
 
@@ -496,8 +505,69 @@ pub fn handle_wheel(app: &mut App, delta: MouseScrollDelta) {
 
 // ── Scrollbar ───────────────────────────────────────────────────────────
 
-/// (pane index, pane rect, rows, scrollback len, offset) of panes that
-/// currently have a scrollbar.
+/// Visual `(vis_rows, vis_scrollback_len, vis_scroll_offset)` for `t`'s
+/// scrollbar, collapsing folded command blocks into 1 placeholder row each.
+/// Returns `None` on the alternate screen or when visual scrollback is 0.
+pub(crate) fn visual_scrollbar_metrics(
+    t: &crate::terminal::Terminal,
+) -> Option<(usize, usize, usize)> {
+    if t.is_alt_screen() {
+        return None;
+    }
+    let folds = if t.blocks.osc_seen() {
+        crate::blocks_ui::view::folds_of(&t.blocks)
+    } else {
+        Vec::new()
+    };
+    if folds.is_empty() {
+        let sb = t.scrollback_len();
+        (sb > 0).then_some((t.rows, sb, t.scroll_offset.min(sb)))
+    } else {
+        let raw_total = t.scrollback_len() + t.grid.len();
+        let vis_rows = t.rows.min(t.grid.len());
+        let vis_total = crate::blocks_ui::view::visual_total_rows(raw_total, &folds);
+        let vis_sb = vis_total.saturating_sub(vis_rows);
+        (vis_sb > 0).then(|| {
+            let vis_off = crate::blocks_ui::view::raw_to_visual_offset(
+                raw_total,
+                t.scroll_offset,
+                &folds,
+            )
+            .min(vis_sb);
+            (vis_rows, vis_sb, vis_off)
+        })
+    }
+}
+
+/// Drag `t`'s scrollbar thumb to `thumb_top` px in a track of height `track_h`,
+/// mapping from visual scroll offset back to raw `scroll_offset` across collapsed
+/// blocks and updating viewport state via `scroll_view_up` / `scroll_view_down`.
+pub(crate) fn drag_terminal_scrollbar(
+    t: &mut crate::terminal::Terminal,
+    track_h: usize,
+    thumb_top: usize,
+    scale: f32,
+) {
+    let Some((vis_rows, vis_sb, _)) = visual_scrollbar_metrics(t) else {
+        return;
+    };
+    let vis_off = scrollbar::offset_for_thumb_top_scaled(track_h, vis_rows, vis_sb, thumb_top, scale);
+    let folds = if t.blocks.osc_seen() {
+        crate::blocks_ui::view::folds_of(&t.blocks)
+    } else {
+        Vec::new()
+    };
+    let raw_target = if folds.is_empty() {
+        vis_off
+    } else {
+        let raw_total = t.scrollback_len() + t.grid.len();
+        crate::blocks_ui::view::visual_to_raw_offset(raw_total, vis_off, &folds)
+    };
+    set_terminal_scroll_offset(t, raw_target);
+}
+
+/// (pane index, pane rect, vis_rows, vis_scrollback_len, vis_offset) of panes
+/// that currently have a visible scrollbar.
 fn scrollable_panes(app: &App) -> Vec<(usize, PaneRect, usize, usize, usize)> {
     let area = app.content_area();
     app.win.wm
@@ -505,8 +575,8 @@ fn scrollable_panes(app: &App) -> Vec<(usize, PaneRect, usize, usize, usize)> {
         .into_iter()
         .filter_map(|(idx, rect, _)| {
             let t = &app.win.wm.active_tab().pane(idx)?.terminal;
-            (!t.is_alt_screen() && t.scrollback_len() > 0)
-                .then(|| (idx, rect, t.rows, t.scrollback_len(), t.scroll_offset))
+            let (rows, sb, off) = visual_scrollbar_metrics(t)?;
+            Some((idx, rect, rows, sb, off))
         })
         .collect()
 }
@@ -524,18 +594,19 @@ fn scrollbar_press(app: &mut App) -> bool {
         panes::focus_pane_idx(app, idx);
     }
     let now = Instant::now();
+    let page = rows.saturating_sub(1).max(1) as isize;
     match scrollbar::hit_track_scaled(rect.height, rows, sb, off, y - rect.y, scale) {
         Some(TrackHit::Thumb { grab }) => {
             app.win.mui.scrollbar.drag = Some(Drag { pane: idx, grab });
         }
         Some(TrackHit::PageUp) => {
             if let Some(p) = app.win.wm.active_tab_mut().pane_mut(idx) {
-                p.terminal.scroll_view_up(rows.saturating_sub(1).max(1));
+                scroll_terminal_visual(&mut p.terminal, page);
             }
         }
         Some(TrackHit::PageDown) => {
             if let Some(p) = app.win.wm.active_tab_mut().pane_mut(idx) {
-                p.terminal.scroll_view_down(rows.saturating_sub(1).max(1));
+                scroll_terminal_visual(&mut p.terminal, -page);
             }
         }
         None => return false,
@@ -555,9 +626,8 @@ fn scrollbar_drag(app: &mut App) {
     let y = app.win.cursor_y;
     let scale = app.win.renderer.effective_scale();
     if let Some(p) = app.win.wm.active_tab_mut().pane_mut(d.pane) {
-        let t = &mut p.terminal;
         let top = y.saturating_sub(rect.y + d.grab);
-        t.scroll_offset = scrollbar::offset_for_thumb_top_scaled(rect.height, t.rows, t.scrollback_len(), top, scale);
+        drag_terminal_scrollbar(&mut p.terminal, rect.height, top, scale);
     }
     app.win.mui.scrollbar.note_activity(d.pane, Instant::now());
     app.request_redraw();
@@ -695,13 +765,9 @@ fn autoscroll(app: &mut App, now: Instant) -> Option<Instant> {
     };
     let due = app.win.mui.last_autoscroll.is_none_or(|t| now.duration_since(t) >= AUTOSCROLL);
     if due {
-        let lines = (1 + dist / (ch * 2)).min(8);
-        let t = &mut app.win.wm.active_pane_mut().terminal;
-        if up {
-            t.scroll_view_up(lines);
-        } else {
-            t.scroll_view_down(lines);
-        }
+        let lines = (1 + dist / (ch * 2)).min(8) as isize;
+        let delta = if up { lines } else { -lines };
+        scroll_terminal_visual(&mut app.win.wm.active_pane_mut().terminal, delta);
         app.win.mui.last_autoscroll = Some(now);
         drag_selection(app);
     }
@@ -1045,5 +1111,60 @@ mod tests {
         // Scrolling back down the same number of visual steps returns to bottom (0).
         scroll_terminal_visual(&mut pane.terminal, -(steps as isize));
         assert_eq!(pane.terminal.scroll_offset, 0);
+    }
+
+    #[test]
+    fn scrollbar_metrics_drag_and_paging_respect_collapsed_blocks() {
+        let mut pane = crate::window::Pane::scripted(0, 40, 10);
+        // Feed 80 lines across two OSC 133 blocks so raw scrollback > 0.
+        let mut feed = String::new();
+        for blk in 0..2 {
+            feed.push_str(&format!("\x1b]133;A\x07$ \x1b]133;B\x07cmd {blk}\x1b]133;C\x07\r\n"));
+            for i in 0..35 {
+                feed.push_str(&format!("out {blk}-{i}\r\n"));
+            }
+            feed.push_str("\x1b]133;D;0\x07");
+        }
+        feed.push_str("\x1b]133;A\x07$ \x1b]133;B\x07");
+        pane.feed(feed.as_bytes());
+
+        let (vis_rows_open, vis_sb_open, vis_off_open) =
+            visual_scrollbar_metrics(&pane.terminal).expect("scrollable before fold");
+        assert_eq!(vis_rows_open, 10);
+        assert_eq!(vis_off_open, 0);
+
+        // Collapse block 1 (35 output lines -> 1 placeholder row, saving 34 visual rows).
+        pane.terminal.blocks.toggle_collapse(1);
+        let (vis_rows, vis_sb, vis_off) =
+            visual_scrollbar_metrics(&pane.terminal).expect("still scrollable after 1 fold");
+        assert_eq!(vis_rows, 10);
+        assert!(vis_sb + 30 <= vis_sb_open, "collapsed block must shrink visual scrollback");
+        assert_eq!(vis_off, 0);
+
+        // Thumb at bottom of 200px track hits Thumb near bottom and PageUp above it.
+        let th = scrollbar::thumb_scaled(200, vis_rows, vis_sb, vis_off, 1.0).unwrap();
+        assert!(matches!(
+            scrollbar::hit_track_scaled(200, vis_rows, vis_sb, vis_off, th.y + 1, 1.0),
+            Some(TrackHit::Thumb { .. })
+        ));
+        assert_eq!(
+            scrollbar::hit_track_scaled(200, vis_rows, vis_sb, vis_off, 0, 1.0),
+            Some(TrackHit::PageUp)
+        );
+
+        // Dragging thumb to top (0) maps visual offset -> full raw scrollback and bumps scroll_gen.
+        let gen_before = pane.terminal.scroll_gen();
+        drag_terminal_scrollbar(&mut pane.terminal, 200, 0, 1.0);
+        assert!(pane.terminal.scroll_gen() > gen_before, "scrollbar drag must bump scroll_gen");
+        let (_, vis_sb_top, vis_off_top) = visual_scrollbar_metrics(&pane.terminal).unwrap();
+        assert_eq!(vis_off_top, vis_sb_top);
+
+        // Dragging thumb to bottom returns raw scroll_offset to 0.
+        drag_terminal_scrollbar(&mut pane.terminal, 200, 200, 1.0);
+        assert_eq!(pane.terminal.scroll_offset, 0);
+
+        // If collapsing ALL blocks leaves <= rows visual rows total, scrollbar disappears cleanly.
+        pane.terminal.blocks.toggle_collapse(0);
+        assert_eq!(visual_scrollbar_metrics(&pane.terminal), None);
     }
 }

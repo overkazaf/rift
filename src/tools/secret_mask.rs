@@ -145,19 +145,85 @@ pub fn redact(input: &str) -> (String, usize) {
     (s, n)
 }
 
+fn is_pem_base64_token(trimmed: &str) -> bool {
+    if trimmed.len() < 2 || trimmed.len() > 128 {
+        return false;
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    {
+        return false;
+    }
+    // Avoid swallowing a short lowercase Unix path like `/tmp/key` on the line above.
+    !(trimmed.len() < 16
+        && trimmed.starts_with('/')
+        && trimmed.bytes().all(|b| b.is_ascii_lowercase() || b == b'/'))
+}
+
+fn is_pem_header_line(trimmed: &str) -> bool {
+    trimmed.starts_with("Proc-Type:") || trimmed.starts_with("DEK-Info:")
+}
+
+/// Byte offset in `prefix` where an orphaned PEM base64 suffix (preceding an
+/// unmatched `-----END ... PRIVATE KEY-----`) begins.
+fn orphan_pem_body_start(prefix: &str) -> usize {
+    let (before_last_nl, same_line) = match prefix.rfind('\n') {
+        Some(nl) => (&prefix[..=nl], &prefix[nl + 1..]),
+        None => ("", prefix),
+    };
+    let same_trimmed = same_line.trim_matches([' ', '\t', '\r']);
+    if !same_trimmed.is_empty() && !is_pem_base64_token(same_trimmed) {
+        return prefix.len();
+    }
+
+    let mut cut = before_last_nl.len();
+    let mut saw_body = !same_trimmed.is_empty();
+    let mut cursor = before_last_nl.len();
+    while cursor > 0 {
+        let without_nl = &prefix[..cursor - 1];
+        let line_start = without_nl.rfind('\n').map_or(0, |i| i + 1);
+        let trimmed = without_nl[line_start..].trim_matches([' ', '\t', '\r']);
+        if is_pem_base64_token(trimmed) {
+            saw_body = true;
+            cut = line_start;
+            cursor = line_start;
+        } else if saw_body && is_pem_header_line(trimmed) {
+            cut = line_start;
+            cursor = line_start;
+        } else if saw_body && trimmed.is_empty() {
+            // Encrypted PEM separates `DEK-Info:` headers from base64 with one blank line.
+            if line_start > 0 {
+                let prev_wo_nl = &prefix[..line_start - 1];
+                let prev_start = prev_wo_nl.rfind('\n').map_or(0, |i| i + 1);
+                let prev_trimmed = prev_wo_nl[prev_start..].trim_matches([' ', '\t', '\r']);
+                if is_pem_header_line(prev_trimmed) {
+                    cut = prev_start;
+                    cursor = prev_start;
+                    continue;
+                }
+            }
+            break;
+        } else {
+            break;
+        }
+    }
+    cut
+}
+
 fn redact_private_keys(s: &str, n: &mut usize) -> String {
-    let mut out = String::with_capacity(s.len());
+    let mut pass1 = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(b) = rest.find("-----BEGIN ") {
         let after = &rest[b + 11..];
         let header_end = after.find("-----").unwrap_or(after.len());
         if !after[..header_end].contains("PRIVATE KEY") {
-            out.push_str(&rest[..b + 11]);
+            pass1.push_str(&rest[..b + 11]);
             rest = after;
             continue;
         }
-        out.push_str(&rest[..b]);
-        out.push_str("[REDACTED:private key]");
+        pass1.push_str(&rest[..b]);
+        pass1.push_str("[REDACTED:private key]");
         *n += 1;
         // Skip to the matching END marker (or to the end of input).
         let from = b + 11 + header_end;
@@ -172,7 +238,35 @@ fn redact_private_keys(s: &str, n: &mut usize) -> String {
             None => rest = "",
         }
     }
-    out.push_str(rest);
+    pass1.push_str(rest);
+
+    // Second pass: catch orphaned PEM base64 tails ending in `-----END ... PRIVATE KEY-----`
+    // when the `-----BEGIN ` banner was sliced off by a ring buffer or byte cap.
+    if !pass1.contains("-----END ") {
+        return pass1;
+    }
+    let mut out = String::with_capacity(pass1.len());
+    let mut rem = pass1.as_str();
+    while let Some(e) = rem.find("-----END ") {
+        let after = &rem[e + 9..];
+        let Some(footer_end) = after.find("-----") else {
+            out.push_str(rem);
+            rem = "";
+            break;
+        };
+        if !after[..footer_end].contains("PRIVATE KEY") {
+            out.push_str(&rem[..e + 9 + footer_end + 5]);
+            rem = &after[footer_end + 5..];
+            continue;
+        }
+        out.push_str(&rem[..e]);
+        let cut = orphan_pem_body_start(&out);
+        out.truncate(cut);
+        out.push_str("[REDACTED:private key]");
+        *n += 1;
+        rem = &after[footer_end + 5..];
+    }
+    out.push_str(rem);
     out
 }
 
@@ -202,6 +296,63 @@ fn redact_url_creds(s: &str, n: &mut usize) -> String {
     out
 }
 
+/// If an unclosed quote (`"` or `'`) opened an enclosing shell/CLI argument on
+/// the same line before a header name, return that quote byte.
+fn enclosing_quote_before(line_prefix: &str) -> Option<u8> {
+    let mut open: Option<u8> = None;
+    let mut escaped = false;
+    for c in line_prefix.chars() {
+        match open {
+            Some(q) => {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' && q == b'"' {
+                    escaped = true;
+                } else if c == q as char {
+                    open = None;
+                }
+            }
+            None => {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' || c == '\'' {
+                    open = Some(c as u8);
+                }
+            }
+        }
+    }
+    open
+}
+
+/// Find the closing `q` on the current line (skipping `\"` when `q == b'"'`),
+/// or return `None` if EOL/EOF is reached first.
+fn find_closing_quote_on_line(s: &str, start: usize, q: u8) -> Option<usize> {
+    let mut escaped = false;
+    for (rel, c) in s[start..].char_indices() {
+        if c == '\n' || c == '\r' {
+            return None;
+        }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if c == '\\' && q == b'"' {
+            escaped = true;
+            continue;
+        }
+        if c == q as char {
+            return Some(start + rel);
+        }
+    }
+    None
+}
+
+fn find_eol(s: &str, start: usize) -> usize {
+    s[start..].find(['\n', '\r']).map_or(s.len(), |i| start + i)
+}
+
 fn redact_headers(s: &str, n: &mut usize) -> String {
     let lower = s.to_ascii_lowercase();
     let bytes = s.as_bytes();
@@ -210,43 +361,65 @@ fn redact_headers(s: &str, n: &mut usize) -> String {
     loop {
         // Find the earliest header name followed by optional closing quote + optional spaces + `:`.
         // Covers both HTTP (`Authorization: Bearer ...`) and JSON (`"Authorization": "Basic ..."`).
-        let mut best: Option<(usize, usize)> = None;
+        let mut best: Option<(usize, usize, bool)> = None;
         for name in HEADER_NAMES {
             let mut search = pos;
             while let Some(rel) = lower[search..].find(name) {
                 let at = search + rel;
                 let before_ok = at == 0 || !is_tok(bytes[at - 1]);
-                let mut k = at + name.len();
-                let quoted_key = matches!(bytes.get(k), Some(b'"' | b'\''));
-                if quoted_key {
-                    k += 1;
-                }
+                let line_start = s[..at].rfind(['\n', '\r']).map_or(0, |i| i + 1);
+                let after_name = at + name.len();
+                let quoted_key = matches!(
+                    bytes.get(after_name),
+                    Some(&q @ (b'"' | b'\'')) if at > line_start && bytes[at - 1] == q
+                );
+                let mut k = after_name + usize::from(quoted_key);
                 while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
                     k += 1;
                 }
                 if before_ok && bytes.get(k) == Some(&b':') {
                     let colon_end = k + 1;
-                    if best.is_none_or(|(b_at, _)| at < b_at) {
-                        best = Some((at, colon_end));
+                    if best.is_none_or(|(b_at, _, _)| at < b_at) {
+                        best = Some((at, colon_end, quoted_key));
                     }
                     break;
                 }
-                search = at + name.len();
+                search = after_name;
             }
         }
-        let Some((_, vstart)) = best else { break };
+        let Some((at, vstart, quoted_key)) = best else { break };
         out.push_str(&s[pos..vstart]);
 
-        // Skip leading spaces after `:` to detect JSON quoted values (`"Authorization": "Basic ..."`).
+        let line_start = s[..at].rfind(['\n', '\r']).map_or(0, |i| i + 1);
+        let enclosing_q = if quoted_key {
+            None
+        } else {
+            enclosing_quote_before(&s[line_start..at])
+        };
+
+        // Skip leading spaces after `:` to detect JSON/YAML quoted values.
         let mut ws_end = vstart;
         while ws_end < bytes.len() && (bytes[ws_end] == b' ' || bytes[ws_end] == b'\t') {
             ws_end += 1;
         }
-        if let Some(&q @ (b'"' | b'\'')) = bytes.get(ws_end) {
-            let inner_start = ws_end + 1;
-            let inner_end = s[inner_start..]
-                .find([q as char, '\n', '\r'])
-                .map_or(s.len(), |i| inner_start + i);
+        let eol = find_eol(s, vstart);
+
+        // Determine if the entire header value is a single quoted literal (`"..."` / `'...'`).
+        let quoted_val_end = match (enclosing_q, bytes.get(ws_end)) {
+            (_, Some(&q @ (b'"' | b'\''))) if quoted_key => {
+                Some((ws_end + 1, find_closing_quote_on_line(s, ws_end + 1, q).unwrap_or(eol)))
+            }
+            (None, Some(&q @ (b'"' | b'\''))) => {
+                find_closing_quote_on_line(s, ws_end + 1, q).and_then(|qc| {
+                    let trailing = s[qc + 1..eol].trim();
+                    (trailing.is_empty() || trailing.starts_with('#') || trailing.starts_with(','))
+                        .then_some((ws_end + 1, qc))
+                })
+            }
+            _ => None,
+        };
+
+        if let Some((inner_start, inner_end)) = quoted_val_end {
             let value = &s[inner_start..inner_end];
             out.push_str(&s[vstart..inner_start]);
             if value.trim().is_empty() || value.trim_start().starts_with("[REDACTED") {
@@ -257,9 +430,11 @@ fn redact_headers(s: &str, n: &mut usize) -> String {
             }
             pos = inner_end;
         } else {
-            let line_end = s[vstart..]
-                .find(['\n', '\r', '"', '\''])
-                .map_or(s.len(), |i| vstart + i);
+            // Only stop at `"` or `'` if that exact quote opened an enclosing argument before the header!
+            let line_end = match enclosing_q {
+                Some(eq) => find_closing_quote_on_line(s, vstart, eq).unwrap_or(eol),
+                None => eol,
+            };
             let value = &s[vstart..line_end];
             if value.trim().is_empty() || value.trim_start().starts_with("[REDACTED") {
                 out.push_str(value);
@@ -375,7 +550,8 @@ fn sensitive_name(name: &str) -> bool {
 }
 
 /// Byte range of the value starting at `i` (after the separator): optional
-/// quote, then up to whitespace / quote / `&`. Returns (start, end).
+/// quote (respecting `\"` escapes inside double-quoted strings), then up to
+/// whitespace / quote / `&` / `;`. Returns `(start, end)`.
 fn value_span(s: &str, mut i: usize) -> (usize, usize) {
     let b = s.as_bytes();
     while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
@@ -389,12 +565,12 @@ fn value_span(s: &str, mut i: usize) -> (usize, usize) {
         _ => None,
     };
     let start = i;
-    let end = s[start..]
-        .find(|c: char| match quote {
-            Some(q) => c == q as char || c == '\n',
-            None => c.is_whitespace() || matches!(c, '"' | '\'' | '&' | ';'),
-        })
-        .map_or(s.len(), |e| start + e);
+    let end = match quote {
+        Some(q) => find_closing_quote_on_line(s, start, q).unwrap_or_else(|| find_eol(s, start)),
+        None => s[start..]
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '&' | ';'))
+            .map_or(s.len(), |e| start + e),
+    };
     (start, end)
 }
 
@@ -444,12 +620,12 @@ fn redact_assignments(s: &str, n: &mut usize) -> String {
         };
         let (vs, ve) = value_span(s, k + 1);
         let v = &s[vs..ve];
-        if benign_value(v) || (colon && v.len() < 6) || v.is_empty() {
+        // `token: expired` is prose; `password: correcthorsebatterystaple` and
+        // `"token": "x"` / `{"password": "12345"}` are real credentials.
+        let quoted = j > i || (vs > 0 && matches!(b[vs - 1], b'"' | b'\''));
+        if benign_value(v) || (colon && !quoted && v.len() < 6) || v.is_empty() {
             continue;
         }
-        // `token: expired` is prose; `password: correcthorsebatterystaple` and
-        // `"token": "x"` / `token: abc123` are real credentials.
-        let quoted = j > i || (vs > 0 && matches!(b[vs - 1], b'"' | b'\''));
         if colon && !quoted && PROSE_STATUS_WORDS.contains(&v.to_ascii_lowercase().as_str()) {
             continue;
         }
@@ -646,5 +822,53 @@ mod redact_tests {
         assert!(!o.contains("abc123456789"), "{o}");
         let (o, _) = redact("Token 9f86d081884c7d659a2feaa0");
         assert!(!o.contains("9f86d081884c7d659a2feaa0"), "{o}");
+    }
+
+    #[test]
+    fn redacts_cookie_inner_quotes_digest_auth_escaped_quotes_short_json_passwords_and_orphan_pem() {
+        // 1) Cookie with inner quoted attribute + subsequent session_id must redact the full line.
+        let (o, n) = redact("Cookie: theme=\"dark\"; session_id=9f86d081884c7d659a2feaa0\r\nHost: example.com");
+        assert_eq!(o, "Cookie: [REDACTED]\r\nHost: example.com");
+        assert!(n >= 1 && !o.contains("9f86d081884c7d659a2feaa0"), "{o}");
+
+        // Enclosing single-quoted curl -H argument with inner double quotes stops only at `'`.
+        let (o, _) = redact("curl -H 'Cookie: theme=\"dark\"; session_id=9f86d081884c7d659a2feaa0' https://example.com");
+        assert_eq!(o, "curl -H 'Cookie: [REDACTED]' https://example.com");
+
+        // Enclosing double-quoted curl -H argument with backslash-escaped inner quotes stops at outer `"`.
+        let (o, _) = redact(r#"curl -H "Cookie: theme=\"dark\"; session_id=9f86d081884c7d659a2feaa0" https://example.com"#);
+        assert_eq!(o, r#"curl -H "Cookie: [REDACTED]" https://example.com"#);
+
+        // HTTP Digest Authorization header with multiple quoted fields.
+        let (o, _) = redact(
+            r#"Authorization: Digest username="Mufasa", realm="test@host.com", nonce="dcd98b7102dd2f0e8b11d0f600bfb0c093", response="6629fae49393a05397450978507c4ef1""#,
+        );
+        assert_eq!(o, "Authorization: [REDACTED]");
+
+        // 2) Escaped quotes inside double-quoted secret values (`"my\"secret123"`).
+        let (o, _) = redact(r#"PASSWORD="my\"secret123" next=ok"#);
+        assert_eq!(o, r#"PASSWORD="[REDACTED]" next=ok"#);
+        let (o, _) = redact(r#"{"api_secret": "my\"secret123"}"#);
+        assert_eq!(o, r#"{"api_secret": "[REDACTED]"}"#);
+
+        // 3) Short quoted JSON/YAML secrets (< 6 chars) are redacted while unquoted prose stays intact.
+        let (o, n) = redact(r#"{"password": "12345"}"#);
+        assert_eq!(o, r#"{"password": "[REDACTED]"}"#);
+        assert_eq!(n, 1);
+        assert_eq!(redact("invalid token: expired").1, 0);
+
+        // 4) Orphaned PEM private key tail when `-----BEGIN ...` was truncated off the head.
+        let orphan = "[… 4096 bytes truncated …]\n\
+                      MIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7MhgHcTz6sE2I2yPB\n\
+                      QyNTUxOQAAACB1234567890abcdef+/==\n\
+                      -----END OPENSSH PRIVATE KEY-----\n\
+                      $ ls";
+        let (o, n) = redact(orphan);
+        assert_eq!(o, "[… 4096 bytes truncated …]\n[REDACTED:private key]\n$ ls");
+        assert_eq!(n, 1);
+
+        // Non-private-key PEM footers (certificates) remain untouched.
+        let cert_tail = "MIIEpAIBAAKCAQEA0Z3VS5JJ\n-----END CERTIFICATE-----";
+        assert_eq!(redact(cert_tail), (cert_tail.into(), 0));
     }
 }

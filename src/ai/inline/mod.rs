@@ -67,8 +67,9 @@ pub const UNCONFIGURED_MSG: &str = "Configure an AI provider in Preferences to e
 /// This only says a provider is reachable. Whether the user *agreed* to use
 /// it is [`crate::ai::consent::allowed`]; the inline entry points use [`ai_ok`].
 pub fn llm_ready(c: &LlmConfig) -> bool {
-    let local = crate::ai::local::usage::is_loopback_url(&c.api_url);
-    c.enabled && (c.api_key.as_deref().is_some_and(|k| !k.is_empty()) || c.provider == "ollama" || local)
+    let local = crate::ai::local::usage::is_loopback_url(c.api_url.trim());
+    let ollama = c.provider.trim().eq_ignore_ascii_case("ollama");
+    c.enabled && (c.api_key.as_deref().is_some_and(|k| !k.is_empty()) || ollama || local)
 }
 
 /// Did a block that started at `ts` and ran `dur_ms` finish within
@@ -427,13 +428,23 @@ fn build_model(app: &App) -> ContextModel {
 
 // ── Cmd+K ──
 
+fn close_popover(app: &mut App) -> bool {
+    if app.win.inline_ai.popover.take().is_some() {
+        app.win.inline_ai.ime_hint = None;
+        crate::app::overlays::clear_ime(app);
+        true
+    } else {
+        false
+    }
+}
+
 /// Open (or toggle) the ask popover. With a `#` command in the prompt this
 /// refines that command instead.
 pub fn open(app: &mut App) {
     if overlay_open(app) {
         return;
     }
-    if app.win.inline_ai.popover.take().is_some() {
+    if close_popover(app) {
         app.request_redraw();
         return;
     }
@@ -464,7 +475,7 @@ fn submit_popover(app: &mut App) {
     match pop.mode.clone() {
         PopoverMode::Ask => {
             let Some(req) = pop.resolved.to_request(q) else { return };
-            app.win.inline_ai.popover = None;
+            close_popover(app);
             crate::ai::hub::ask(app, req);
         }
         PopoverMode::RefineNl { previous } => {
@@ -472,7 +483,7 @@ fn submit_popover(app: &mut App) {
                 return;
             }
             let query = q.to_string();
-            app.win.inline_ai.popover = None;
+            close_popover(app);
             if ai_ok(app, true, Feature::Nl) {
                 start_nl(app, query, previous.clone(), Some(previous));
             }
@@ -488,7 +499,7 @@ pub fn on_key_modal(app: &mut App, event: &KeyEvent) -> bool {
         return false;
     }
     if overlay_open(app) {
-        app.win.inline_ai.popover = None;
+        close_popover(app);
         return false;
     }
     let m = app.win.modifiers;
@@ -538,7 +549,7 @@ pub fn on_key_modal(app: &mut App, event: &KeyEvent) -> bool {
         }
     }
     if close {
-        app.win.inline_ai.popover = None;
+        close_popover(app);
     } else if submit {
         submit_popover(app);
     }
@@ -903,7 +914,7 @@ pub fn on_click(app: &mut App) -> bool {
         if hits.popover.is_some_and(|r| r.contains(x, y)) {
             return true;
         }
-        app.win.inline_ai.popover = None;
+        close_popover(app);
         app.request_redraw();
         return false;
     }
@@ -957,7 +968,7 @@ pub fn tick(app: &mut App, wake_at: &mut Instant) {
         }
     }
     if app.win.inline_ai.popover.is_some() && overlay_open(app) {
-        app.win.inline_ai.popover = None;
+        close_popover(app);
         app.request_redraw();
     }
 
@@ -1004,10 +1015,11 @@ mod tests {
     fn llm_readiness() {
         assert!(!llm_ready(&cfg(false, "ollama", "http://localhost:11434", None)));
         assert!(llm_ready(&cfg(true, "ollama", "http://localhost:11434", None)));
+        assert!(llm_ready(&cfg(true, " Ollama ", "  http://192.168.1.50:11434  ", None)));
         assert!(llm_ready(&cfg(true, "openai", "https://api.openai.com", Some("sk-x"))));
         assert!(!llm_ready(&cfg(true, "openai", "https://api.openai.com", None)));
         assert!(!llm_ready(&cfg(true, "openai", "https://api.openai.com", Some(""))));
-        assert!(llm_ready(&cfg(true, "custom", "http://127.0.0.1:8080", None)));
+        assert!(llm_ready(&cfg(true, "custom", "  http://[::ffff:127.0.0.1]:8080  ", None)));
     }
 
     #[test]

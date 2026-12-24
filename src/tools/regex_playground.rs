@@ -317,67 +317,138 @@ impl RegexPlayground {
             cx.text_fit(inner_x, inner_y, r.w.saturating_sub(2 * pad), "(type sample text to match against)", tk.text_faint);
         }
 
-        let mut gi = 0usize; // global char offset into test_text
-        let mut row = 0usize;
-        'lines: for line in self.test_text.split('\n') {
-            let line_chars: Vec<char> = line.chars().collect();
-            let mut li = 0usize;
-            loop {
-                if row >= max_rows {
-                    break 'lines;
-                }
-                let take = line_chars.len().saturating_sub(li).min(max_cols);
-                let y = inner_y + row * ch;
-                let slice_base = gi + li;
+        let (visual_rows, (cur_row, cur_col)) =
+            layout_test_text(&self.test_text, &self.matches, max_cols, max_rows);
 
-                // Render in runs of matched/unmatched so each match gets a
-                // single highlighted background + one text draw call.
-                let mut k = 0usize;
-                while k < take {
-                    let gpos0 = slice_base + k;
-                    let midx0 = self.matches.iter().position(|m| gpos0 >= m.start && gpos0 < m.end);
-                    let mut k2 = k + 1;
-                    while k2 < take {
-                        let gpos = slice_base + k2;
-                        let midx = self.matches.iter().position(|m| gpos >= m.start && gpos < m.end);
-                        if midx != midx0 {
-                            break;
-                        }
-                        k2 += 1;
-                    }
-                    let run: String = line_chars[li + k..li + k2].iter().collect();
-                    let x = inner_x + k * cw;
-                    if let Some(mi) = midx0 {
-                        let color = match_color(tk, mi);
-                        let bg = crate::ui::kit::mix(tk.field, color, 0.28);
-                        cx.fill(crate::ui::kit::Rect::new(x, y, (k2 - k) * cw, ch), bg);
-                        cx.text(x, y, &run, color);
-                    } else {
-                        cx.text(x, y, &run, tk.text);
-                    }
-                    k = k2;
-                }
-
-                li += take;
-                row += 1;
-                if li >= line_chars.len() {
-                    break;
+        for (row, runs) in visual_rows.iter().enumerate() {
+            let y = inner_y + row * ch;
+            for run in runs {
+                let x = inner_x + run.col * cw;
+                if let Some(mi) = run.match_idx {
+                    let color = match_color(tk, mi);
+                    let bg = crate::ui::kit::mix(tk.field, color, 0.28);
+                    cx.fill(crate::ui::kit::Rect::new(x, y, run.cells * cw, ch), bg);
+                    cx.text(x, y, &run.text, color);
+                } else {
+                    cx.text(x, y, &run.text, tk.text);
                 }
             }
-            gi += line_chars.len() + 1; // +1 for the '\n' separator
         }
 
         if is_active {
-            let nl_count = self.test_text.matches('\n').count();
-            let last_line_len = self.test_text.split('\n').next_back().map(|l| l.chars().count()).unwrap_or(0);
-            let cur_row = nl_count.min(max_rows.saturating_sub(1));
-            let cur_col = last_line_len.min(max_cols.saturating_sub(1));
             cx.fill(
                 crate::ui::kit::Rect::new(inner_x + cur_col * cw, inner_y + cur_row * ch, 2 * tk.scale, ch),
                 tk.accent,
             );
         }
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct VisualRun {
+    col: usize,
+    cells: usize,
+    match_idx: Option<usize>,
+    text: String,
+}
+
+fn char_cells(c: char) -> usize {
+    use unicode_width::UnicodeWidthChar;
+    c.width().unwrap_or(0)
+}
+
+/// Lay out `test_text` into wrapped visual rows of at most `max_cols` display
+/// cells (up to `max_rows` rows), returning per-run cell offsets/widths and
+/// the `(row, col)` display cell position of the trailing caret.
+fn layout_test_text(
+    test_text: &str,
+    matches: &[MatchResult],
+    max_cols: usize,
+    max_rows: usize,
+) -> (Vec<Vec<VisualRun>>, (usize, usize)) {
+    let max_cols = max_cols.max(1);
+    let max_rows = max_rows.max(1);
+    let mut rows: Vec<Vec<VisualRun>> = Vec::new();
+    let mut gi = 0usize; // global char offset into test_text
+    let mut caret_row = 0usize;
+    let mut caret_col = 0usize;
+
+    for (line_idx, line) in test_text.split('\n').enumerate() {
+        if line_idx > 0 {
+            caret_row += 1;
+            caret_col = 0;
+        }
+        let line_chars: Vec<char> = line.chars().collect();
+        if line_chars.is_empty() {
+            if rows.len() < max_rows {
+                rows.push(Vec::new());
+            }
+            gi += 1; // +1 for '\n' separator
+            continue;
+        }
+        let mut li = 0usize;
+        while li < line_chars.len() {
+            let mut take = 0usize;
+            let mut used_cols = 0usize;
+            while li + take < line_chars.len() {
+                let w = char_cells(line_chars[li + take]);
+                if used_cols + w > max_cols && take > 0 {
+                    break;
+                }
+                used_cols += w;
+                take += 1;
+            }
+
+            if rows.len() < max_rows {
+                let slice_base = gi + li;
+                let mut row_runs = Vec::new();
+                let mut col_off = 0usize;
+                let mut k = 0usize;
+                while k < take {
+                    let gpos0 = slice_base + k;
+                    let midx0 = matches.iter().position(|m| gpos0 >= m.start && gpos0 < m.end);
+                    let mut k2 = k + 1;
+                    while k2 < take {
+                        let gpos = slice_base + k2;
+                        let midx = matches.iter().position(|m| gpos >= m.start && gpos < m.end);
+                        if midx != midx0 {
+                            break;
+                        }
+                        k2 += 1;
+                    }
+                    let slice = &line_chars[li + k..li + k2];
+                    let run_cells: usize = slice.iter().copied().map(char_cells).sum();
+                    let run: String = slice.iter().collect();
+                    row_runs.push(VisualRun {
+                        col: col_off,
+                        cells: run_cells,
+                        match_idx: midx0,
+                        text: run,
+                    });
+                    col_off += run_cells;
+                    k = k2;
+                }
+                rows.push(row_runs);
+            }
+
+            li += take;
+            if li < line_chars.len() {
+                caret_row += 1;
+                caret_col = 0;
+            } else {
+                caret_col = used_cols;
+            }
+        }
+        gi += line_chars.len() + 1; // +1 for '\n' separator
+    }
+
+    (
+        rows,
+        (
+            caret_row.min(max_rows.saturating_sub(1)),
+            caret_col.min(max_cols),
+        ),
+    )
 }
 
 /// Alternate success/accent per match index — also means two touching
@@ -1318,5 +1389,38 @@ mod tests {
         }
         assert_eq!(rp.test_text, "foo\nfoo");
         assert_eq!(rp.matches.len(), 2);
+    }
+
+    #[test]
+    fn layout_test_text_aligns_cjk_highlights_wrapping_and_caret_by_cell_width() {
+        // "中文abc": '中'(2) + '文'(2) + 'a'(1) + 'b'(1) + 'c'(1) = 7 display cells.
+        let mut rp = RegexPlayground::new();
+        rp.pattern = "ab".into();
+        rp.test_text = "中文abc".into();
+        rp.recompile();
+        assert_eq!(rp.matches.len(), 1);
+        assert_eq!((rp.matches[0].start, rp.matches[0].end), (2, 4));
+
+        let (rows, caret) = layout_test_text(&rp.test_text, &rp.matches, 20, 6);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0],
+            vec![
+                VisualRun { col: 0, cells: 4, match_idx: None, text: "中文".into() },
+                VisualRun { col: 4, cells: 2, match_idx: Some(0), text: "ab".into() },
+                VisualRun { col: 6, cells: 1, match_idx: None, text: "c".into() },
+            ]
+        );
+        // Caret must sit at display column 7 (not char index 5).
+        assert_eq!(caret, (0, 7));
+
+        // Wrapping 3 wide CJK chars (6 cells) at max_cols = 4 wraps onto row 1, col 2.
+        let (wrapped, wcaret) = layout_test_text("一二三", &[], 4, 6);
+        assert_eq!(wrapped.len(), 2);
+        assert_eq!(wrapped[0][0].text, "一二");
+        assert_eq!(wrapped[0][0].cells, 4);
+        assert_eq!(wrapped[1][0].text, "三");
+        assert_eq!(wrapped[1][0].cells, 2);
+        assert_eq!(wcaret, (1, 2));
     }
 }

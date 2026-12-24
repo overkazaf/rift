@@ -187,25 +187,23 @@ impl Shared {
     }
 
     pub(crate) fn try_connect_client(&self) -> Option<u64> {
-        self.clients
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_CLIENTS).then_some(n + 1))
+        atomic_update(&self.clients, |n| (n < MAX_CLIENTS).then_some(n + 1))
             .ok()
             .map(|_| self.next_client.fetch_add(1, Ordering::Relaxed))
     }
 
     pub(crate) fn client_gone(&self) {
-        let _ = self.clients.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_sub(1)));
+        let _ = atomic_update(&self.clients, |n| Some(n.saturating_sub(1)));
     }
 
     pub(crate) fn try_connect_hook(&self) -> Option<u64> {
-        self.hook_clients
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_HOOK_CLIENTS).then_some(n + 1))
+        atomic_update(&self.hook_clients, |n| (n < MAX_HOOK_CLIENTS).then_some(n + 1))
             .ok()
             .map(|_| self.next_client.fetch_add(1, Ordering::Relaxed))
     }
 
     pub(crate) fn hook_gone(&self) {
-        let _ = self.hook_clients.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_sub(1)));
+        let _ = atomic_update(&self.hook_clients, |n| Some(n.saturating_sub(1)));
     }
 
     pub fn log(&self, a: Activity) {
@@ -224,6 +222,20 @@ impl Shared {
 
     pub fn activity_len(&self) -> usize {
         self.activity.lock().map(|g| g.len()).unwrap_or(0)
+    }
+}
+
+/// CAS loop helper avoiding deprecated `AtomicUsize::fetch_update`.
+pub(crate) fn atomic_update(atom: &AtomicUsize, mut f: impl FnMut(usize) -> Option<usize>) -> Result<usize, usize> {
+    let mut cur = atom.load(Ordering::Acquire);
+    loop {
+        let Some(next) = f(cur) else {
+            return Err(cur);
+        };
+        match atom.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(prev) => return Ok(prev),
+            Err(actual) => cur = actual,
+        }
     }
 }
 
@@ -267,5 +279,23 @@ pub trait Backend: Send + Sync {
     /// approvals when the client connection drops (`disconnected()` returns true).
     fn call_cancellable(&self, req: AppRequest, _disconnected: &(dyn Fn() -> bool + Sync)) -> Reply {
         self.call(req)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_update_enforces_bounds_and_saturates_down() {
+        let a = AtomicUsize::new(0);
+        assert_eq!(atomic_update(&a, |n| (n < 2).then_some(n + 1)), Ok(0));
+        assert_eq!(atomic_update(&a, |n| (n < 2).then_some(n + 1)), Ok(1));
+        assert_eq!(atomic_update(&a, |n| (n < 2).then_some(n + 1)), Err(2));
+        assert_eq!(a.load(Ordering::SeqCst), 2);
+        assert_eq!(atomic_update(&a, |n| Some(n.saturating_sub(1))), Ok(2));
+        assert_eq!(atomic_update(&a, |n| Some(n.saturating_sub(1))), Ok(1));
+        assert_eq!(atomic_update(&a, |n| Some(n.saturating_sub(1))), Ok(0));
+        assert_eq!(a.load(Ordering::SeqCst), 0);
     }
 }

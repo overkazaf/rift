@@ -314,16 +314,68 @@ fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
     (m(a.0, b.0), m(a.1, b.1), m(a.2, b.2))
 }
 
+fn char_cells(c: char) -> usize {
+    use unicode_width::UnicodeWidthChar;
+    c.width().unwrap_or(0)
+}
+
+fn slice_cells(chars: &[char]) -> usize {
+    chars.iter().copied().map(char_cells).sum()
+}
+
+fn str_cells(s: &str) -> usize {
+    use unicode_width::UnicodeWidthStr;
+    UnicodeWidthStr::width(s)
+}
+
+/// Compute `(selection_col_start_and_width, cursor_col)` in display cells
+/// relative to the visible slice `chars[s..e]`.
+fn field_selection_and_cursor_cols(
+    chars: &[char],
+    s: usize,
+    e: usize,
+    selection: Option<(usize, usize)>,
+    cursor: usize,
+) -> (Option<(usize, usize)>, usize) {
+    let sel_cols = selection.and_then(|(a, b)| {
+        let (a, b) = (a.max(s).min(e), b.min(e).max(s));
+        (a < b).then(|| (slice_cells(&chars[s..a]), slice_cells(&chars[a..b])))
+    });
+    let cur = cursor.clamp(s, e);
+    let cur_col = slice_cells(&chars[s..cur]);
+    (sel_cols, cur_col)
+}
+
 fn fit(chars: &[char], cols: usize) -> String {
-    if chars.len() <= cols {
+    if slice_cells(chars) <= cols {
         return chars.iter().collect();
     }
     if cols <= 2 {
-        return chars.iter().take(cols).collect();
+        let mut out = String::new();
+        let mut used = 0usize;
+        for &c in chars {
+            let w = char_cells(c);
+            if used + w > cols {
+                break;
+            }
+            used += w;
+            out.push(c);
+        }
+        return out;
     }
-    let mut s: String = chars.iter().take(cols - 2).collect();
-    s.push_str("..");
-    s
+    let budget = cols - 2;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for &c in chars {
+        let w = char_cells(c);
+        if used + w > budget {
+            break;
+        }
+        used += w;
+        out.push(c);
+    }
+    out.push_str("..");
+    out
 }
 
 /// What the toolbar shows about the page (a `WebViewPane` snapshot, which
@@ -436,18 +488,17 @@ pub fn render_page(
         let ty = f.y + f.h.saturating_sub(ch) / 2;
         if editing {
             let (s, e) = ui.field.visible_range(cols);
-            if let Some((a, b)) = ui.field.selection() {
-                let (a, b) = (a.max(s), b.min(e));
-                if a < b {
-                    let sel = pack_rgb(mix(field_bg, accent, 0.45));
-                    fill_rect(buf, bw, tx + (a - s) * cw, ty, (b - a) * cw, ch, sel);
-                }
+            let chars = ui.field.chars();
+            let (sel_cols, cur_col) =
+                field_selection_and_cursor_cols(chars, s, e, ui.field.selection(), ui.field.cursor());
+            if let Some((sel_off, sel_w)) = sel_cols {
+                let sel = pack_rgb(mix(field_bg, accent, 0.45));
+                fill_rect(buf, bw, tx + sel_off * cw, ty, sel_w * cw, ch, sel);
             }
-            let shown: String = ui.field.chars()[s..e].iter().collect();
+            let shown: String = chars[s..e].iter().collect();
             render_text(buf, bw, font, &shown, tx, ty, fg);
             // Cursor bar.
-            let col = ui.field.cursor() - s;
-            let cx = tx + col * cw;
+            let cx = tx + cur_col * cw;
             if cx < f.x + f.w {
                 fill_rect(buf, bw, cx, ty, 2, ch, pack_rgb(accent));
             }
@@ -459,7 +510,7 @@ pub fn render_page(
                 render_text(buf, bw, font, &fit(&url, cols), tx, ty, crate::ui::dim(fg, 0.85));
             } else {
                 let title_s = fit(&title, cols);
-                let used = title_s.chars().count();
+                let used = str_cells(&title_s);
                 render_text(buf, bw, font, &title_s, tx, ty, fg);
                 let rest = cols.saturating_sub(used + 3);
                 if rest >= 8 {
@@ -571,5 +622,23 @@ mod tests {
         let c: Vec<char> = "abcdefghij".chars().collect();
         assert_eq!(fit(&c, 20), "abcdefghij");
         assert_eq!(fit(&c, 6), "abcd..");
+    }
+
+    #[test]
+    fn cjk_fit_selection_and_cursor_use_display_cell_widths() {
+        // "中文测试" = 8 display cells; fitting in 6 cols leaves 4 cells for CJK ("中文") + "..".
+        let cjk: Vec<char> = "中文测试".chars().collect();
+        assert_eq!(fit(&cjk, 8), "中文测试");
+        assert_eq!(fit(&cjk, 6), "中文..");
+        assert!(str_cells(&fit(&cjk, 5)) <= 5);
+        assert_eq!(fit(&cjk, 2), "中");
+        assert_eq!(fit(&cjk, 1), "");
+
+        // "a中文b" -> 'a'(1), '中'(2), '文'(2), 'b'(1).
+        // Selecting chars 1..3 ("中文") starts at cell 1 with width 4 cells; cursor at 4 sits at cell 6.
+        let mixed: Vec<char> = "a中文b".chars().collect();
+        let (sel, cur_col) = field_selection_and_cursor_cols(&mixed, 0, 4, Some((1, 3)), 4);
+        assert_eq!(sel, Some((1, 4)));
+        assert_eq!(cur_col, 6);
     }
 }

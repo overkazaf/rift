@@ -151,8 +151,8 @@ impl Terminal {
         self.saved_alt.col = self.saved_alt.col.min(cols - 1);
         self.alt_cursor = (self.alt_cursor.0.min(rows - 1), self.alt_cursor.1.min(cols - 1));
         self.tab_stops.resize(cols, false);
-        for i in old_cols.min(cols)..cols {
-            self.tab_stops[i] = i % 8 == 0;
+        for (i, stop) in self.tab_stops.iter_mut().enumerate().take(cols).skip(old_cols.min(cols)) {
+            *stop = i % 8 == 0;
         }
         self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
         self.grid.mark_all_dirty();
@@ -191,6 +191,11 @@ impl Terminal {
         self.cursor_row = row;
         self.cursor_col = 0;
         self.wrap_next = false;
+        // Drop pre-resize `cmd_start` / `cont_starts` coordinates (e.g. a
+        // wrapped multi-line prompt that collapses to fewer rows when widened)
+        // so `pending_command_line()` safely falls back to `scrape_command_line()`
+        // until the shell emits a fresh `133;B`.
+        self.blocks.on_prompt_start(pl);
         // Anything the app drew from here on is gone as well.
         if self.frame_top.is_some_and(|f| f >= pl) {
             self.frame_top = None;
@@ -252,6 +257,7 @@ impl Terminal {
                 let pulled: Vec<Vec<Cell>> = self.scrollback.drain(at..).collect();
                 main.splice(0..0, pulled);
                 cur_row += pull;
+                self.scroll_offset = self.scroll_offset.saturating_sub(pull);
             }
             while main.len() < new_rows {
                 main.push(blank_row(new_cols));

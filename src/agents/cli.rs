@@ -227,8 +227,23 @@ pub fn run(_args: &[String]) -> i32 {
 
 #[cfg(unix)]
 fn send(path: &std::path::Path, line: &str) -> std::io::Result<String> {
+    send_with_peer_check(path, line, crate::mcp::server::peer_is_us)
+}
+
+#[cfg(unix)]
+fn send_with_peer_check(
+    path: &std::path::Path,
+    line: &str,
+    check_peer: impl FnOnce(&std::os::unix::net::UnixStream) -> bool,
+) -> std::io::Result<String> {
     use std::os::unix::net::UnixStream;
     let mut s = UnixStream::connect(path)?;
+    if !check_peer(&s) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to send agent event to a socket owned by another user",
+        ));
+    }
     s.set_read_timeout(Some(Duration::from_secs(2)))?;
     s.set_write_timeout(Some(Duration::from_secs(2)))?;
     s.write_all(line.as_bytes())?;
@@ -370,5 +385,28 @@ mod tests {
         let payload = format!("123456789{}", "中".repeat(5));
         let out = read_limited_utf8(payload.as_bytes(), 10);
         assert!(out.starts_with("123456789"), "got {out:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn send_rejects_foreign_peer_before_writing() {
+        use std::os::unix::net::UnixListener;
+        let dir = std::env::temp_dir().join(format!("rift-cli-peer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("foreign.sock");
+        let l = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            buf
+        });
+        let req = build_request(&Args::default(), HookKind::Done, Some(1));
+        let err = send_with_peer_check(&path, &req, |_| false).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        let received = server.join().unwrap();
+        assert!(received.is_empty(), "must never send hook payload to foreign peer: {received:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

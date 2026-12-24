@@ -8,4 +8,4 @@ crate-type = ["cdylib"]
 
 # Build: cargo build --target wasm32-unknown-unknown --release
 # Output: target/wasm32-unknown-unknown/release/hello_plugin.wasm
-# Load:   rterm --plugin path/to/hello_plugin.wasm
+# Load:   rift --plugin path/to/hello_plugin.wasm

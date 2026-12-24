@@ -179,18 +179,27 @@ impl Autocomplete {
         if is_first_word {
             let prefix = parts.first().copied().unwrap_or("");
             let prefix_lower = prefix.to_lowercase();
+            let mut seen_cmds = HashSet::new();
 
             // `try_read` never blocks the UI thread if the one-time index is still populating.
             if let Ok(idx) = self.index.try_read() {
-                for cmd in &idx.path_commands {
-                    if cmd.to_lowercase().starts_with(&prefix_lower) && cmd != prefix {
+                for raw_cmd in &idx.path_commands {
+                    let cmd = sanitize_candidate(raw_cmd);
+                    let cmd = cmd.trim();
+                    if cmd.is_empty() {
+                        continue;
+                    }
+                    if cmd.to_lowercase().starts_with(&prefix_lower)
+                        && cmd != prefix
+                        && seen_cmds.insert(cmd.to_string())
+                    {
                         let desc = self
                             .command_hints
-                            .get(cmd.as_str())
-                            .map(|d| d.to_string())
+                            .get(cmd)
+                            .map(|d| sanitize_candidate(d))
                             .unwrap_or_default();
                         self.suggestions.push(Suggestion {
-                            text: cmd.clone(),
+                            text: cmd.to_string(),
                             kind: SuggestionKind::Command,
                             description: desc,
                         });
@@ -200,14 +209,19 @@ impl Autocomplete {
                     }
                 }
 
-                let mut seen = HashSet::new();
-                for cmd in &idx.history {
+                let mut seen_hist = HashSet::new();
+                for raw_cmd in &idx.history {
+                    let cmd = sanitize_candidate(raw_cmd);
+                    let cmd = cmd.trim();
+                    if cmd.is_empty() {
+                        continue;
+                    }
                     if cmd.to_lowercase().starts_with(&prefix_lower)
                         && cmd != prefix
-                        && seen.insert(cmd.clone())
+                        && seen_hist.insert(cmd.to_string())
                     {
                         self.suggestions.push(Suggestion {
-                            text: cmd.clone(),
+                            text: cmd.to_string(),
                             kind: SuggestionKind::History,
                             description: "history".to_string(),
                         });
@@ -224,7 +238,13 @@ impl Autocomplete {
                 parts.last().copied().unwrap_or("")
             };
             if let Some(suggestions) = self.complete_path(last_word, cwd) {
-                self.suggestions = suggestions;
+                for mut s in suggestions {
+                    s.text = sanitize_candidate(&s.text);
+                    s.description = sanitize_candidate(&s.description);
+                    if !s.text.trim().is_empty() {
+                        self.suggestions.push(s);
+                    }
+                }
             }
         }
 
@@ -350,10 +370,7 @@ impl Autocomplete {
         // Width: widest "icon text   description" among the visible window.
         let scroll = scroll_into_view(self.selected, 0, max_items);
         let window = &self.suggestions[scroll..(scroll + max_items).min(self.suggestions.len())];
-        let want_cols = window.iter()
-            .map(|s| 2 + s.text.chars().count() + if s.description.is_empty() { 0 } else { 3 + s.description.chars().count() })
-            .max()
-            .unwrap_or(20);
+        let want_cols = window.iter().map(suggestion_cols).max().unwrap_or(20);
         let popup_w = (want_cols * tk.cw + 4 * tk.sp.md + 2 * tk.sp.sm)
             .clamp(24 * tk.cw, (buf_width / 2).max(24 * tk.cw))
             .min(buf_width);
@@ -385,6 +402,57 @@ impl Autocomplete {
         }).collect();
         cx.list(inner, &items, Some(self.selected - scroll), 0, None);
     }
+}
+
+pub(crate) fn suggestion_cols(s: &Suggestion) -> usize {
+    use crate::ai::chat::markdown::str_cells;
+    2 + str_cells(&s.text)
+        + if s.description.is_empty() {
+            0
+        } else {
+            3 + str_cells(&s.description)
+        }
+}
+
+/// Strip ANSI escape sequences and control characters (`\r`, `\n`, `\x1b`,
+/// C0/DEL/C1) so autocomplete candidates can never inject newlines or escape
+/// sequences into the terminal when accepted.
+pub(crate) fn sanitize_candidate(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '\x1b' => match it.peek().copied() {
+                Some('[') => {
+                    it.next();
+                    for n in it.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&n) {
+                            break;
+                        }
+                    }
+                }
+                Some(']' | 'P' | '_' | '^' | 'X') => {
+                    it.next();
+                    while let Some(n) = it.next() {
+                        if n == '\x07' {
+                            break;
+                        }
+                        if n == '\x1b' {
+                            if it.peek() == Some(&'\\') {
+                                it.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn scan_path_entries() -> Vec<String> {
@@ -532,5 +600,44 @@ mod qa_tests {
 
         let parsed = parse_history_bytes(&bytes, true);
         assert_eq!(parsed, vec!["git status; git diff", "ls 的", "echo a; echo b"]);
+    }
+
+    #[test]
+    fn suggestion_cols_uses_cjk_display_width_and_update_in_strips_control_chars() {
+        // 6 CJK chars = 12 terminal cells (2 + 2 + 3 + 12 = 19, vs 13 if counted by chars).
+        let cjk = Suggestion {
+            text: "ls".into(),
+            kind: SuggestionKind::Command,
+            description: "列出目录内容".into(),
+        };
+        assert_eq!(suggestion_cols(&cjk), 19);
+
+        // Control characters (`\r`, `\n`, `\x1b` CSI/OSC) must never survive in candidates.
+        let mut ac = Autocomplete::with_index(
+            vec![
+                "git-clean\r".into(),
+                "git\x1b[201~evil".into(),
+                "\r\n\x1b[31m".into(),
+            ],
+            vec![
+                "git status\r\n".into(),
+                "git log\x1b]52;c;ZXY=\x07".into(),
+            ],
+        );
+        ac.update_in("gi", None);
+        assert!(ac.visible);
+        for s in ac.suggestions() {
+            assert!(
+                !s.text.chars().any(|c| c.is_control()),
+                "control char leaked in candidate: {:?}",
+                s.text
+            );
+            assert!(!s.text.contains("[201~"), "CSI payload leaked: {:?}", s.text);
+        }
+        let texts: Vec<&str> = ac.suggestions().iter().map(|s| s.text.as_str()).collect();
+        assert!(texts.contains(&"git-clean"), "{texts:?}");
+        assert!(texts.contains(&"gitevil"), "{texts:?}");
+        assert!(texts.contains(&"git status"), "{texts:?}");
+        assert!(texts.contains(&"git log"), "{texts:?}");
     }
 }

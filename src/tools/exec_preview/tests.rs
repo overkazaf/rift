@@ -417,3 +417,154 @@ fn closes_shell_depth_and_wrapper_bypasses() {
     assert_eq!(sev("find . -exec sh -c 'rm -rf /' \\;"), Some(C));
     assert_eq!(sev("find . -exec bash --norc -c 'rm -rf /' \\;"), Some(C));
 }
+
+#[test]
+fn hardening_nested_substitutions_and_ansi_c_escapes() {
+    // [D6-P0-1]: nested substitutions inside $((...)) and ${...}
+    assert_eq!(sev("echo $(( 1 + $(rm -rf /) ))"), Some(C));
+    assert_eq!(sev("echo $(( `rm -rf /` ))"), Some(C));
+    assert_eq!(sev("echo ${FOO:-$(rm -rf /)}"), Some(C));
+    assert_eq!(sev("echo ${FOO:=`rm -rf ~`}"), Some(C));
+    assert_eq!(sev("echo \"${FOO:-'$(rm -rf /)'}\""), Some(C));
+    assert_eq!(sev("echo ${FOO:-'$(rm -rf /)'}"), None);
+
+    // [D6-P0-2a]: octal and unicode ANSI-C $'...' escapes
+    assert_eq!(sev("$'\\162\\155' -rf /"), Some(C));
+    assert_eq!(sev("$'\\562\\555' -rf /"), Some(C));
+    assert_eq!(sev("$'\\u0072\\u006d' -rf /"), Some(C));
+    assert_eq!(sev("$'\\U00000072\\U0000006d' -rf /"), Some(C));
+}
+
+#[test]
+fn hardening_heredocs_and_stdin_shell_pipelines() {
+    // [D6-P0-2b]: unquoted heredoc command substitutions
+    assert_eq!(sev("cat <<EOF\n$(rm -rf /)\nEOF"), Some(C));
+    assert_eq!(sev("cat <<EOF\n`rm -rf /`\nEOF"), Some(C));
+    assert_eq!(sev("cat <<'EOF'\n$(rm -rf /)\nEOF"), None);
+
+    // [D6-P0-2c]: shell stdin from <<<, <<, literal echo/printf, and arbitrary | sh
+    assert_eq!(sev("sh <<< 'rm -rf /'"), Some(C));
+    assert_eq!(sev("bash <<'EOF'\nrm -rf /\nEOF"), Some(C));
+    assert_eq!(sev("echo 'rm -rf /' | sh"), Some(C));
+    assert_eq!(sev("echo -e '\\x72\\x6d -rf /' | bash"), Some(C));
+    assert_eq!(sev("printf '%s %s\\n' rm '-rf /' | zsh"), Some(C));
+    assert_eq!(sev("base64 -d <<< 'cm0gLXJmIC8=' | bash"), Some(W));
+    assert_eq!(sev("base64 -d <<< 'cm0gLXJmIC8=' | sudo bash"), Some(C));
+    assert_eq!(sev("cat payload.sh | sh"), Some(W));
+
+    // Opaque in flatten_commands for non-literal pipe to shell
+    let flat = flatten_commands("base64 -d payload | bash");
+    assert!(flat.cmds.iter().any(|c| c.opaque), "non-literal pipe into bash must mark shell command opaque: {flat:?}");
+}
+
+#[test]
+fn hardening_fish_env_time_and_shell_c_elision() {
+    // [D5-P0-2]: fish -C / --init-command
+    assert_eq!(sev("fish -C 'rm -rf /' -c 'ls'"), Some(C));
+    assert_eq!(sev("fish --init-command='rm -rf /' -c 'ls'"), Some(C));
+    assert_eq!(sev("fish --init-command 'rm -rf /'"), Some(C));
+    assert_eq!(sev("fish -C'rm -rf /'"), Some(C));
+
+    // Strict shell_c elision in flatten_commands
+    let clean = flatten_commands("sh -c 'ls -la'");
+    assert_eq!(clean.cmds.len(), 1);
+    assert_eq!(clean.cmds[0].name, "ls");
+
+    for non_elided in [
+        "bash --rcfile /tmp/evil -c 'ls'",
+        "bash --init-file=/tmp/evil -c 'ls'",
+        "bash -ic 'ls'",
+        "fish -C 'echo hi' -c 'ls'",
+        "sh -c 'ls' extra_arg0",
+    ] {
+        let flat = flatten_commands(non_elided);
+        assert!(
+            flat.cmds.iter().any(|c| c.name == "bash" || c.name == "fish" || c.name == "sh"),
+            "{non_elided:?} must NOT elide outer shell: {flat:?}"
+        );
+    }
+
+    // [D5-P0-3]: time -o / --output
+    assert_eq!(sev("/usr/bin/time -o /etc/passwd ls"), Some(C));
+    assert_eq!(sev("time --output=/etc/passwd ls"), Some(C));
+    assert_eq!(sev("time -a -o /etc/hosts ls"), Some(W));
+    assert_eq!(sev("time -o /tmp/t.log rm -rf /"), Some(C));
+    let flat_time = flatten_commands("/usr/bin/time -o /tmp/out.log ls");
+    assert_eq!(flat_time.cmds[0].name, "ls");
+    assert_eq!(flat_time.cmds[0].writes.len(), 1);
+    assert_eq!(flat_time.cmds[0].writes[0].text, "/tmp/out.log");
+
+    // [D5-P1-2]: env -S / --split-string
+    assert_eq!(sev("env -S 'rm -rf /'"), Some(C));
+    assert_eq!(sev("env -S'rm -rf /'"), Some(C));
+    assert_eq!(sev("env --split-string='rm -rf /'"), Some(C));
+    assert_eq!(sev("env --split-string 'rm -rf /'"), Some(C));
+    assert_eq!(sev("env -i -S 'FOO=1 rm -rf' /"), Some(C));
+
+    // [D5-P0-1]: FlatCmd.reads populated from < and <> and dynamic heredoc/herestring
+    let flat_read = flatten_commands("cat < /etc/shadow <> ./rw.txt");
+    assert_eq!(flat_read.cmds[0].reads.len(), 2);
+    assert_eq!(flat_read.cmds[0].reads[0].text, "/etc/shadow");
+    assert_eq!(flat_read.cmds[0].reads[1].text, "./rw.txt");
+    assert_eq!(flat_read.cmds[0].writes.len(), 1);
+    assert_eq!(flat_read.cmds[0].writes[0].text, "./rw.txt");
+
+    let flat_dyn_here = flatten_commands("cat <<< \"$SECRET\"");
+    assert!(flat_dyn_here.cmds[0].reads.iter().any(|r| r.dynamic));
+}
+
+#[test]
+fn hardening_chmod_xargs_and_git_rules() {
+    // [D6-P0-3]: chmod / chown --reference and negative symbolic modes
+    assert_eq!(sev("chmod -R -rwx /"), Some(C));
+    assert_eq!(sev("chmod -R -w ~"), Some(C));
+    assert_eq!(sev("chmod --reference=/tmp/x -R /"), Some(C));
+    assert_eq!(sev("chmod --reference /tmp/x -R /"), Some(C));
+    assert_eq!(sev("chown --reference=/tmp/x -R /"), Some(C));
+    assert_eq!(sev("chgrp --reference /tmp/x -R ~"), Some(C));
+
+    // xargs shred / truncate / chmod and xargs --process-slot-var
+    assert_eq!(sev("find . | xargs shred -u"), Some(W));
+    assert_eq!(sev("echo /dev/sda | xargs shred /dev/sda"), Some(C));
+    assert_eq!(sev("find . | xargs truncate -s 0"), Some(W));
+    assert_eq!(sev("find . | xargs chmod -R 777"), Some(W));
+    assert_eq!(sev("find . | xargs --process-slot-var=SLOT rm -rf"), Some(C));
+
+    // git --har* prefix, switch -f/--force/--discard-changes, checkout -B
+    assert_eq!(sev("git reset --har"), Some(W));
+    assert_eq!(sev("git reset --ha HEAD~1"), Some(W));
+    assert_eq!(sev("git switch -f main"), Some(W));
+    assert_eq!(sev("git switch --force main"), Some(W));
+    assert_eq!(sev("git switch --discard-changes main"), Some(W));
+    assert_eq!(sev("git checkout -B main"), Some(W));
+    assert_eq!(sev("git switch main"), None);
+    assert_eq!(sev("git switch -c feat"), None);
+
+    // git -C <dir> and --work-tree=<dir> honored when inspecting dirty tree
+    let tmp = std::env::temp_dir().join(format!("rift-git-cwd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let clean_dir = tmp.join("clean");
+    let dirty_dir = tmp.join("dirty");
+    std::fs::create_dir_all(&clean_dir).unwrap();
+    std::fs::create_dir_all(&dirty_dir).unwrap();
+    let init_repo = |d: &std::path::Path, dirty: bool| {
+        let ok = std::process::Command::new("git").args(["init", "-q"]).current_dir(d).status().is_ok_and(|s| s.success());
+        if ok && dirty {
+            std::fs::write(d.join("untracked.txt"), b"dirty").unwrap();
+        }
+        ok
+    };
+    if init_repo(&clean_dir, false) && init_repo(&dirty_dir, true) {
+        let clean_s = clean_dir.to_string_lossy().to_string();
+        let dirty_s = dirty_dir.to_string_lossy().to_string();
+        let p_c = ExecPreview::check_command_in(&format!("git -C '{dirty_s}' reset --hard"), Some(&clean_s)).unwrap();
+        assert_eq!(p_c.severity, C, "git -C <dirty> from clean cwd must detect dirty repo: {:?}", p_c.impacts);
+        let p_wt = ExecPreview::check_command_in(
+            &format!("git --git-dir='{dirty_s}/.git' --work-tree='{dirty_s}' reset --har"),
+            Some(&clean_s),
+        )
+        .unwrap();
+        assert_eq!(p_wt.severity, C, "git --work-tree=<dirty> must detect dirty repo: {:?}", p_wt.impacts);
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}

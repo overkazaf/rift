@@ -12,7 +12,7 @@
 
 use std::io::{BufRead, BufReader};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, TrySendError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,10 @@ use winit::event_loop::EventLoopProxy;
 
 use super::json::{quote, Json};
 use crate::ai::LlmConfig;
+
+const STREAM_CHANNEL_BOUND: usize = 256;
+pub const MAX_WORKER_DELTA_BYTES: usize = 256 * 1024;
+pub const MAX_WORKER_REASONING_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamEvent {
@@ -75,14 +79,14 @@ impl StreamHandle {
     /// A handle with no worker behind it: the chat UI shows its "answering"
     /// state. Used by the headless screenshot renderer, which never polls it.
     pub fn detached() -> StreamHandle {
-        let (_tx, rx) = channel();
+        let (_tx, rx) = sync_channel(1);
         StreamHandle { rx, cancel: Arc::new(AtomicBool::new(false)) }
     }
 
     /// A handle fed by hand (tests / replaying fixtures).
     #[cfg(test)]
     pub fn manual() -> (std::sync::mpsc::Sender<StreamEvent>, StreamHandle) {
-        let (tx, rx) = channel();
+        let (tx, rx) = std::sync::mpsc::channel();
         (tx, StreamHandle { rx, cancel: Arc::new(AtomicBool::new(false)) })
     }
 }
@@ -242,7 +246,7 @@ pub fn build_request(config: &LlmConfig, messages: &[ApiMessage]) -> StreamReque
         .map(|m| format!(r#"{{"role":"{}","content":{}}}"#, m.role, quote(&super::guard::scrub_outbound(&m.content))))
         .collect::<Vec<_>>()
         .join(",");
-    if config.provider == "ollama" {
+    if config.provider.trim().eq_ignore_ascii_case("ollama") {
         StreamRequest {
             url: config.chat_url(),
             body: format!(
@@ -391,13 +395,13 @@ impl Transport for LeashedTransport {
 }
 
 /// Shared agent for chat streams: the default configuration (env proxy
-/// included) plus the body-read leash.
+/// included, HTTP redirects disabled) plus the body-read leash.
 fn stream_agent() -> ureq::Agent {
     static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
     AGENT
         .get_or_init(|| {
             ureq::Agent::with_parts(
-                ureq::config::Config::default(),
+                ureq::config::Config::builder().max_redirects(0).build(),
                 LeashedConnector { inner: DefaultConnector::default() },
                 ureq::unversioned::resolver::DefaultResolver::default(),
             )
@@ -426,14 +430,29 @@ pub fn spawn_with_wake(
     wake: impl Fn() + Send + 'static,
 ) -> StreamHandle {
     let config = config.clone();
-    let (tx, rx) = channel();
+    let (tx, rx) = sync_channel::<StreamEvent>(STREAM_CHANNEL_BOUND);
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = cancel.clone();
     std::thread::spawn(move || {
         let emit = |ev: StreamEvent| -> bool {
-            let ok = tx.send(ev).is_ok();
-            wake();
-            ok
+            let mut pending = ev;
+            loop {
+                if flag.load(Ordering::Relaxed) {
+                    return false;
+                }
+                match tx.try_send(pending) {
+                    Ok(()) => {
+                        wake();
+                        return true;
+                    }
+                    Err(TrySendError::Full(returned)) => {
+                        wake();
+                        pending = returned;
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(TrySendError::Disconnected(_)) => return false,
+                }
+            }
         };
         if let Some(err) = config.unsupported_provider_error() {
             if !flag.load(Ordering::Relaxed) {
@@ -456,7 +475,8 @@ pub fn spawn_with_wake(
 }
 
 fn run(req: &StreamRequest, cancel: &AtomicBool, emit: &dyn Fn(StreamEvent) -> bool, to: Timeouts) -> Result<(), String> {
-    let mut builder = stream_agent().post(&req.url).header("Content-Type", "application/json");
+    let url = req.url.trim();
+    let mut builder = stream_agent().post(url).header("Content-Type", "application/json");
     if req.ndjson {
         builder = builder.header("Accept", "application/x-ndjson");
     } else {
@@ -468,11 +488,12 @@ fn run(req: &StreamRequest, cancel: &AtomicBool, emit: &dyn Fn(StreamEvent) -> b
     let mut cfg = builder
         .config()
         .http_status_as_error(false)
+        .max_redirects(0)
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_recv_response(Some(to.response))
         // Upper bound for one whole answer; the idle timer handles stalls.
         .timeout_global(Some(Duration::from_secs(900)));
-    if crate::ai::local::usage::is_loopback_url(&req.url) {
+    if crate::ai::local::usage::is_loopback_url(url) {
         // A proxy from the environment must never see (or relay) local traffic.
         cfg = cfg.proxy(None);
     }
@@ -505,18 +526,26 @@ fn request_error(e: &str, to: Timeouts) -> String {
 enum Line {
     Text(String),
     Eof,
+    Aborted,
 }
 
 /// Read one line (without the terminator) refusing to buffer more than
-/// `MAX_LINE_BYTES`. Invalid UTF-8 is replaced, not fatal.
-fn read_line_capped<R: BufRead>(r: &mut R) -> std::io::Result<Line> {
+/// `MAX_LINE_BYTES` and stopping promptly if `abort` is set. Invalid UTF-8 is
+/// replaced, not fatal.
+fn read_line_capped<R: BufRead>(r: &mut R, abort: &AtomicBool) -> std::io::Result<Line> {
     let mut buf: Vec<u8> = Vec::new();
     loop {
+        if abort.load(Ordering::Relaxed) {
+            return Ok(Line::Aborted);
+        }
         let avail = match r.fill_buf() {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         };
+        if abort.load(Ordering::Relaxed) {
+            return Ok(Line::Aborted);
+        }
         if avail.is_empty() {
             return Ok(if buf.is_empty() { Line::Eof } else { Line::Text(String::from_utf8_lossy(&buf).into_owned()) });
         }
@@ -544,23 +573,66 @@ enum Flow {
     Failed(String),
 }
 
+fn char_aligned_prefix(s: &str, max_bytes: usize) -> &str {
+    let mut cut = max_bytes.min(s.len());
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    &s[..cut]
+}
+
 /// Interprets lines and decides what an end-of-stream means.
 struct Engine {
     ndjson: bool,
     deltas: usize,
+    delta_bytes: usize,
+    reasoning_bytes: usize,
     finish_seen: bool,
     junk: String,
 }
 
 impl Engine {
     fn new(ndjson: bool) -> Self {
-        Self { ndjson, deltas: 0, finish_seen: false, junk: String::new() }
+        Self {
+            ndjson,
+            deltas: 0,
+            delta_bytes: 0,
+            reasoning_bytes: 0,
+            finish_seen: false,
+            junk: String::new(),
+        }
     }
 
     /// Does this line count as the model talking (vs. blank lines / `:` keep-alives)?
     fn is_activity(line: &str) -> bool {
         let t = line.trim();
         !t.is_empty() && !t.starts_with(':')
+    }
+
+    fn emit_capped_delta(&mut self, d: String, done_after: bool, emit: &dyn Fn(StreamEvent) -> bool) -> Flow {
+        if self.delta_bytes.saturating_add(d.len()) > MAX_WORKER_DELTA_BYTES {
+            let avail = MAX_WORKER_DELTA_BYTES.saturating_sub(self.delta_bytes);
+            let head = char_aligned_prefix(&d, avail);
+            if !head.is_empty() {
+                self.delta_bytes += head.len();
+                self.deltas += 1;
+                if !emit(StreamEvent::Delta(head.to_string())) {
+                    return Flow::Finished;
+                }
+            }
+            return Flow::Failed("Response reached the 256 KB size limit".into());
+        }
+        self.delta_bytes += d.len();
+        self.deltas += 1;
+        if !emit(StreamEvent::Delta(d)) {
+            return Flow::Finished; // receiver dropped
+        }
+        if done_after {
+            self.finish_seen = true;
+            emit(StreamEvent::Done);
+            return Flow::Finished;
+        }
+        Flow::Continue
     }
 
     fn feed(&mut self, line: &str, emit: &dyn Fn(StreamEvent) -> bool) -> Flow {
@@ -577,22 +649,21 @@ impl Engine {
             self.finish_seen = true;
         }
         match parsed {
-            Parsed::Delta(d) => {
-                self.deltas += 1;
-                if !emit(StreamEvent::Delta(d)) {
-                    return Flow::Finished; // receiver dropped
-                }
-            }
-            Parsed::DeltaAndDone(d) => {
-                self.deltas += 1;
-                self.finish_seen = true;
-                if !emit(StreamEvent::Delta(d)) {
-                    return Flow::Finished;
-                }
-                emit(StreamEvent::Done);
-                return Flow::Finished;
-            }
+            Parsed::Delta(d) => return self.emit_capped_delta(d, false, emit),
+            Parsed::DeltaAndDone(d) => return self.emit_capped_delta(d, true, emit),
             Parsed::Reasoning(r) => {
+                if self.reasoning_bytes.saturating_add(r.len()) > MAX_WORKER_REASONING_BYTES {
+                    let avail = MAX_WORKER_REASONING_BYTES.saturating_sub(self.reasoning_bytes);
+                    let head = char_aligned_prefix(&r, avail);
+                    if !head.is_empty() {
+                        self.reasoning_bytes += head.len();
+                        if !emit(StreamEvent::Reasoning(head.to_string())) {
+                            return Flow::Finished;
+                        }
+                    }
+                    return Flow::Failed("Model reasoning exceeded the 1 MB size limit".into());
+                }
+                self.reasoning_bytes += r.len();
                 if !emit(StreamEvent::Reasoning(r)) {
                     return Flow::Finished;
                 }
@@ -648,7 +719,8 @@ pub fn pump<R: BufRead>(
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
-        match read_line_capped(&mut reader).map_err(|e| format!("Stream interrupted: {e}"))? {
+        match read_line_capped(&mut reader, cancel).map_err(|e| format!("Stream interrupted: {e}"))? {
+            Line::Aborted => return Ok(()),
             Line::Eof => return eng.eof(emit),
             Line::Text(l) => match eng.feed(&l, emit) {
                 Flow::Continue => {}
@@ -682,7 +754,8 @@ fn pump_timed<R: BufRead + Send + 'static>(
         if abort_r.load(Ordering::Relaxed) {
             return;
         }
-        let msg = match read_line_capped(&mut reader) {
+        let msg = match read_line_capped(&mut reader, &abort_r) {
+            Ok(Line::Aborted) => return,
             Ok(Line::Text(l)) => Msg::Line(l),
             Ok(Line::Eof) => Msg::Eof,
             Err(e) => Msg::Err(format!("Stream interrupted: {e}")),
@@ -1036,5 +1109,108 @@ data: [DONE]
         }
         let ev = collect_reader(BufReader::new(EintrReader { step: 0 }), false);
         assert_eq!(ev, vec![StreamEvent::Delta("ok".into()), StreamEvent::Done]);
+    }
+
+    #[test]
+    fn worker_enforces_cumulative_delta_and_reasoning_caps() {
+        // 1) Delta cap (256 KB): stops streaming and preserves char-aligned partial output.
+        let chunk = "中".repeat(10_000); // 30_000 bytes
+        let mut sse_delta = String::new();
+        for _ in 0..10 {
+            sse_delta.push_str(&format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{chunk}\"}}}}]}}\n"));
+        }
+        sse_delta.push_str("data: [DONE]\n");
+        let ev = collect(&sse_delta, false, false);
+        let total_delta: usize = ev
+            .iter()
+            .filter_map(|e| if let StreamEvent::Delta(t) = e { Some(t.len()) } else { None })
+            .sum();
+        assert!(total_delta <= MAX_WORKER_DELTA_BYTES && total_delta > MAX_WORKER_DELTA_BYTES - 4);
+        assert!(matches!(ev.last(), Some(StreamEvent::Error(e)) if e.contains("256 KB")), "{:?}", ev.last());
+
+        // 2) Reasoning cap (1 MB): stops runaway CoT loops.
+        let rchunk = "r".repeat(100_000);
+        let mut sse_reason = String::new();
+        for _ in 0..12 {
+            sse_reason.push_str(&format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"reasoning_content\":\"{rchunk}\"}}}}]}}\n"
+            ));
+        }
+        let ev_r = collect(&sse_reason, false, false);
+        let total_reason: usize = ev_r
+            .iter()
+            .filter_map(|e| if let StreamEvent::Reasoning(t) = e { Some(t.len()) } else { None })
+            .sum();
+        assert_eq!(total_reason, MAX_WORKER_REASONING_BYTES);
+        assert!(matches!(ev_r.last(), Some(StreamEvent::Error(e)) if e.contains("1 MB")), "{:?}", ev_r.last());
+    }
+
+    #[test]
+    fn read_line_capped_honours_abort_mid_line() {
+        struct DripReader {
+            abort: Arc<AtomicBool>,
+            reads: usize,
+        }
+        impl std::io::Read for DripReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.reads += 1;
+                if self.reads >= 3 {
+                    self.abort.store(true, Ordering::Relaxed);
+                }
+                buf[0] = b'x';
+                Ok(1)
+            }
+        }
+        let abort = Arc::new(AtomicBool::new(false));
+        let mut reader = BufReader::with_capacity(1, DripReader { abort: Arc::clone(&abort), reads: 0 });
+        let line = read_line_capped(&mut reader, &abort).unwrap();
+        assert!(matches!(line, Line::Aborted));
+    }
+
+    #[test]
+    fn stream_refuses_307_redirect() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_port = target.local_addr().unwrap().port();
+        let hit = Arc::new(AtomicBool::new(false));
+        let hit_c = Arc::clone(&hit);
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = target.accept() {
+                hit_c.store(true, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: [DONE]\n\n"
+                );
+            }
+        });
+
+        let redir = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redir_url = format!("http://127.0.0.1:{}", redir.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = redir.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{target_port}/v1/chat/completions\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            }
+        });
+
+        let cfg = LlmConfig {
+            provider: "openai-compatible-local".into(),
+            model: "m".into(),
+            api_url: redir_url,
+            api_key: None,
+            enabled: true,
+        };
+        let handle = spawn_with_wake(&cfg, || vec![ApiMessage::new("user", "hi")], || {});
+        let ev = handle.rx.recv_timeout(Duration::from_secs(3)).expect("error event");
+        assert!(matches!(ev, StreamEvent::Error(_)), "expected redirect error, got {ev:?}");
+        assert!(!hit.load(Ordering::SeqCst), "redirect target must never be contacted");
     }
 }

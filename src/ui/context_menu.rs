@@ -559,17 +559,19 @@ mod tests {
     fn gpu_transparent_shadow_preserves_alpha_and_short_window_clips() {
         let mut font = FontManager::new(&crate::config::find_font_path(), 14.0);
         let theme = Theme::catppuccin_mocha();
-        let (w, h) = (300usize, 120usize);
-        let mut buf = vec![crate::ui::UI_TRANSPARENT; w * h];
         let m = menu(true, Some("https://example.com"));
+        let natural = m.rect(font.cell_width, font.cell_height, 1000, 1000);
+        let (w, h) = (natural.x + natural.w + 32, 120usize);
+        let mut buf = vec![crate::ui::UI_TRANSPARENT; w * h];
         m.render(&mut buf, w, h, &mut font, &theme);
         let r = m.rect(font.cell_width, font.cell_height, w, h);
         // Pixels just outside the menu (in the drop shadow) must stay translucent,
         // NEVER opaque black `0x0000_0000` (which caused black borders in GPU mode).
-        let sx = (r.x + r.w + 2).min(w - 1);
+        let sx = r.x + r.w + 2;
         let sy = (r.y + r.h / 2).min(h - 1);
         let p = buf[sy * w + sx];
         assert_ne!(p >> 24, 0, "shadow over GPU transparent UI layer must remain translucent, got {p:#010x}");
+        assert_ne!(p >> 24, 0xFF, "shadow pixel outside menu must actually carry shadow coverage, got {p:#010x}");
         // Clipped rows must never be hit outside visible area.
         assert!(m.visible_rows(r, font.cell_height).iter().all(|(_, ir)| ir.y + ir.h <= r.y + r.h));
     }

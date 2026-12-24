@@ -479,6 +479,40 @@ impl Workflows {
         }
     }
 
+    pub(crate) fn toggle_queue_pause(&mut self, uid: usize, agent_idle: bool) {
+        let unpaused_non_empty = {
+            let q = self.queue_mut(uid);
+            q.paused = !q.paused;
+            !q.paused && !q.is_empty()
+        };
+        if unpaused_non_empty && agent_idle && !self.managed(uid) {
+            self.armed.insert(uid);
+        } else if !unpaused_non_empty {
+            self.armed.remove(&uid);
+        }
+    }
+
+    pub(crate) fn retain_armed(&mut self, is_live: impl Fn(usize) -> bool) {
+        let Workflows { ref runs, ref queues, ref mut armed, .. } = *self;
+        armed.retain(|uid| {
+            !runs.iter().any(|r| !r.is_finished() && r.panes().contains(uid))
+                && queues.get(uid).is_some_and(|q| !q.is_empty() && !q.paused)
+                && is_live(*uid)
+        });
+    }
+
+    pub(crate) fn prune_queues(&mut self, pane_exists: impl Fn(usize) -> bool) {
+        self.queues.retain(|uid, _| pane_exists(*uid));
+        self.armed.retain(|uid| pane_exists(*uid));
+        if self.countdown.as_ref().is_some_and(|c| !pane_exists(c.uid)) {
+            self.countdown = None;
+            self.last_countdown_paint = None;
+        }
+        if self.ui.queue.as_ref().is_some_and(|ed| !pane_exists(ed.uid)) {
+            self.ui.queue = None;
+        }
+    }
+
     /// Queues for the session file: per tab, (in-order pane index, queue).
     pub fn queues_for_session(&self, wm: &crate::window::WindowManager) -> Vec<queue::LeafQueues> {
         wm.tabs
@@ -740,11 +774,9 @@ fn on_delivery_failed(app: &mut App, p: &PendingSend) {
 /// Queued tasks: arm, count down, send.
 fn poll_queues(app: &mut App, now: Instant, wake_at: &mut Instant) -> bool {
     let mut changed = false;
-    // Only agents that still have something to send stay armed.
-    let queues = &app.workflows.queues;
+    // Only unmanaged agents that still have something to send stay armed.
     let agents = &app.agents;
-    app.workflows.armed.retain(|uid| queues.get(uid).is_some_and(|q| !q.is_empty() && !q.paused) && agents.session(*uid).is_some_and(|s| s.state.is_live()));
-    // Drop queues of panes that no longer exist (never the persisted-but-unattached ones: those wait for their pane).
+    app.workflows.retain_armed(|uid| agents.session(uid).is_some_and(|s| s.state.is_live()));
     // A running countdown ticks at a throttled cadence.
     let editing_uid = app.workflows.ui.queue.as_ref().map(|ed| ed.uid);
     if let Some(c) = app.workflows.countdown.clone() {
@@ -755,9 +787,10 @@ fn poll_queues(app: &mut App, now: Instant, wake_at: &mut Instant) -> bool {
             return true;
         }
         let state = app.agents.session(c.uid).map(|s| s.state);
-        let still = app.workflows.queues.get(&c.uid).is_some_and(|q| !q.is_empty() && !q.paused);
+        let still = !app.workflows.managed(c.uid)
+            && app.workflows.queues.get(&c.uid).is_some_and(|q| !q.is_empty() && !q.paused);
         if state != Some(AgentState::Idle) || !still {
-            // The user got there first (typed, approval prompt, closed): stand down.
+            // The user got there first (typed, approval prompt, closed) or a workflow owns the pane: stand down.
             app.workflows.countdown = None;
             app.workflows.last_countdown_paint = None;
             app.workflows.armed.remove(&c.uid);
@@ -789,6 +822,7 @@ fn poll_queues(app: &mut App, now: Instant, wake_at: &mut Instant) -> bool {
             .copied()
             .find(|uid| {
                 editing_uid != Some(*uid)
+                    && !app.workflows.managed(*uid)
                     && app.workflows.queues.get(uid).is_some_and(|q| !q.is_empty() && !q.paused)
                     && !app.workflows.pending.iter().any(|p| p.uid == *uid)
                     && app.agents.session(*uid).is_some_and(|s| s.state == AgentState::Idle && now.saturating_duration_since(s.state_since) >= Duration::from_millis(400))
@@ -868,7 +902,7 @@ fn check_gone(app: &mut App, now: Instant) {
     }
     let alive: HashSet<usize> = app.all_pane_ids().into_iter().collect();
     app.workflows.prune_runs(|uid| alive.contains(&uid));
-    // Queues of closed panes go away; queues loaded from a session wait for a pane with that id.
+    app.workflows.prune_queues(|uid| alive.contains(&uid));
 }
 
 // ───────────────────────────── user actions ─────────────────────────────
@@ -1092,11 +1126,8 @@ fn apply_queue_act(app: &mut App, uid: usize, act: ui::QueueAct) {
         }
         A::Clear => wf.queue_mut(uid).clear(),
         A::TogglePause => {
-            let q = wf.queue_mut(uid);
-            q.paused = !q.paused;
-            if !q.paused && !q.is_empty() && app.agents.session(uid).is_some_and(|s| s.state == AgentState::Idle) {
-                app.workflows.armed.insert(uid);
-            }
+            let is_idle = app.agents.session(uid).is_some_and(|s| s.state == AgentState::Idle);
+            app.workflows.toggle_queue_pause(uid, is_idle);
         }
     }
     app.workflows.drop_empty_queue(uid);

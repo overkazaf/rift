@@ -71,6 +71,8 @@ pub fn env_candidate() -> Option<EnvCandidate> {
     const CANDIDATES: &[(&str, &str, &str, &str)] = &[
         ("OPENAI_API_KEY", "openai", "https://api.openai.com", "gpt-4o-mini"),
         ("DEEPSEEK_API_KEY", "deepseek", "https://api.deepseek.com", "deepseek-chat"),
+        ("GLM_API_KEY", "glm", "https://open.bigmodel.cn", "glm-4.6"),
+        ("ZHIPU_API_KEY", "glm", "https://open.bigmodel.cn", "glm-4.6"),
         ("ZHIPUAI_API_KEY", "glm", "https://open.bigmodel.cn", "glm-4.6"),
     ];
     for &(var, provider, api_url, model) in CANDIDATES {
@@ -183,9 +185,17 @@ pub fn maybe_prompt(app: &mut App) {
     }
 }
 
+pub(crate) fn sanitize_active_config(mut cfg: LlmConfig) -> LlmConfig {
+    if local::routing::is_local(&cfg) {
+        cfg.api_key = None;
+    }
+    cfg
+}
+
 /// Make `cfg` the active model: live config, chat header, and a persisted
 /// `[llm]` (provider/model/api_url; the API key is never written).
 pub fn set_active(app: &mut App, cfg: LlmConfig) {
+    let cfg = sanitize_active_config(cfg);
     if local::routing::is_local(&cfg) {
         app.llm.last_local = Some(cfg.clone());
     } else {
@@ -337,5 +347,20 @@ mod tests {
     fn host_is_extracted_from_url() {
         let e = EnvCandidate { var: "X", provider: "p", api_url: "https://api.deepseek.com/v1", model: "m", key: "k".into() };
         assert_eq!(e.host(), "api.deepseek.com");
+    }
+
+    #[test]
+    fn sanitize_active_config_clears_api_key_on_local_endpoints() {
+        let local_with_key = LlmConfig {
+            provider: "openai-compatible-local".into(),
+            model: "qwen".into(),
+            api_url: "http://127.0.0.1:1234/v1".into(),
+            api_key: Some("sk-cloud-secret".into()),
+            enabled: true,
+        };
+        assert_eq!(sanitize_active_config(local_with_key).api_key, None);
+
+        let cloud_with_key = llm(true);
+        assert_eq!(sanitize_active_config(cloud_with_key).api_key.as_deref(), Some("k"));
     }
 }

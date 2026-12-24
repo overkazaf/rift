@@ -406,13 +406,33 @@ impl WindowManager {
         self.active_tab_mut().equalize_border_clamped(area, border_idx, min, inset)
     }
 
+    /// Synchronize pane geometry for `tab_idx`: resize immediately when
+    /// `tab_idx` is active, or defer via [`Tab::pending_area`] when inactive.
+    fn sync_tab_geometry(&mut self, tab_idx: usize, area: PaneRect) {
+        let (cw, ch) = self.last_cell;
+        let eff_area = if area.width > 0 && area.height > 0 { area } else { self.last_area };
+        if cw == 0 || ch == 0 || eff_area.width == 0 || eff_area.height == 0 {
+            return;
+        }
+        let inset = self.pane_inset;
+        let active = self.active_tab;
+        if let Some(tab) = self.tabs.get_mut(tab_idx) {
+            if tab_idx == active {
+                tab.resize_to(cw, ch, eff_area, inset);
+            } else {
+                tab.pending_area = Some(eff_area);
+            }
+        }
+    }
+
     /// Split pane `target` along `dir`; the new shell starts in `cwd`.
     /// Validates `can_split` BEFORE clearing zoom or shifting focus so refused
     /// splits leave existing zoom and focus untouched.
     pub fn split_pane_in(&mut self, target: usize, dir: SplitDir, area: PaneRect, min: MinSize, cwd: Option<&str>) -> Option<usize> {
         let (t, p) = self.locate_pane(target)?;
         let inset = self.pane_inset;
-        if !self.tabs[t].can_split_pane_with_inset(p, area, dir, min, inset) {
+        let eff_area = if area.width > 0 && area.height > 0 { area } else { self.last_area };
+        if !self.tabs[t].can_split_pane_with_inset(p, eff_area, dir, min, inset) {
             return None;
         }
         let (cols, rows) = {
@@ -420,7 +440,7 @@ impl WindowManager {
             (pane.terminal.cols, pane.terminal.rows)
         };
         let (c, r) = self.tabs[t]
-            .split_half_dims(p, area, dir, self.last_cell, inset)
+            .split_half_dims(p, eff_area, dir, self.last_cell, inset)
             .unwrap_or_else(|| match dir {
                 SplitDir::Horizontal => ((cols / 2).max(1), rows),
                 SplitDir::Vertical => (cols, (rows / 2).max(1)),
@@ -429,6 +449,7 @@ impl WindowManager {
         let pane = self.make_pane(id, c, r, cwd);
         self.tabs[t].active = p;
         self.tabs[t].split(dir, pane);
+        self.sync_tab_geometry(t, eff_area);
         Some(id)
     }
 
@@ -470,6 +491,7 @@ impl WindowManager {
                 rc.apply_to(&mut pane.terminal);
             }
         }
+        self.sync_tab_geometry(tab_idx, self.last_area);
     }
 
     pub fn focus_next_pane(&mut self) {
@@ -671,10 +693,16 @@ impl WindowManager {
             rc.apply_to(&mut pane.terminal);
         }
         let mut tab = Tab::new(pane);
-        tab.title = title.to_string();
         self.size_new_tab(&mut tab);
-        self.tabs.push(tab);
-        self.active_tab = self.tabs.len() - 1;
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            self.push_auto_tab(tab);
+        } else {
+            tab.title = trimmed.to_string();
+            tab.custom_title = true;
+            self.tabs.push(tab);
+            self.active_tab = self.tabs.len() - 1;
+        }
     }
 
     pub fn close_tab_at(&mut self, idx: usize) -> bool {
@@ -1028,5 +1056,64 @@ mod padding_tests {
         assert_eq!(wm.active_tab().active, 0);
         assert!(wm.active_tab().pane(0).unwrap().terminal.cols < 40);
         assert!(wm.active_tab().pane(1).unwrap().terminal.cols < 40);
+    }
+
+    #[test]
+    fn split_pane_in_and_restore_layout_sync_geometry_and_pending_area() {
+        let mut wm = WindowManager::headless(80, 24);
+        let area = PaneRect { x: 0, y: 0, width: 100 * CW, height: 30 * CH };
+        wm.resize_to(CW, CH, area);
+        let min = MinSize::from_cells(CW, CH);
+
+        // Active tab `split_pane_in` immediately resizes both panes.
+        let p0 = wm.active_pane().id;
+        assert!(wm.split_pane_in(p0, SplitDir::Horizontal, area, min, None).is_some());
+        assert!(wm.active_tab().pane(0).unwrap().terminal.cols <= 50);
+        assert!(wm.active_tab().pane(1).unwrap().terminal.cols <= 50);
+
+        // Background tab `split_pane_in` marks `pending_area` and resizes on switch.
+        wm.new_tab(80, 24); // tab 1 is now active; tab 0 is inactive
+        let bg_p1 = wm.tabs[0].pane(1).unwrap().id;
+        assert!(wm.split_pane_in(bg_p1, SplitDir::Vertical, area, min, None).is_some());
+        assert_eq!(wm.tabs[0].pending_area, Some(area));
+        wm.switch_tab(0);
+        assert_eq!(wm.tabs[0].pending_area, None);
+        assert!(wm.tabs[0].pane(1).unwrap().terminal.rows <= 15);
+        assert!(wm.tabs[0].pane(2).unwrap().terminal.rows <= 15);
+
+        // `restore_layout` syncs active tab immediately and schedules `pending_area` on inactive tab.
+        let saved = PaneNode::Split {
+            dir: SplitDir::Horizontal,
+            ratio: 0.5,
+            first: Box::new(PaneNode::Leaf(None)),
+            second: Box::new(PaneNode::Leaf(None)),
+        };
+        wm.new_tab(80, 24); // tab 2 (active)
+        wm.new_tab(80, 24); // tab 3 (active)
+        wm.restore_layout(2, &saved, 1); // inactive tab 2 -> deferred
+        assert_eq!(wm.tabs[2].pending_area, Some(area));
+        wm.restore_layout(3, &saved, 1); // active tab 3 -> immediate
+        assert!(wm.tabs[3].pane(0).unwrap().terminal.cols <= 50);
+        assert!(wm.tabs[3].pane(1).unwrap().terminal.cols <= 50);
+        wm.switch_tab(2);
+        assert!(wm.tabs[2].pane(0).unwrap().terminal.cols <= 50);
+    }
+
+    #[test]
+    fn add_ssh_tab_sets_custom_title_when_non_empty_and_auto_when_empty() {
+        let mut wm = WindowManager::headless(80, 24);
+        let p1 = Pane::scripted(wm.alloc_pane_id(), 80, 24);
+        wm.add_ssh_tab(p1, "  prod-ssh  ");
+        assert_eq!(wm.active_tab().title, "prod-ssh");
+        assert!(wm.active_tab().custom_title);
+
+        let p2 = Pane::scripted(wm.alloc_pane_id(), 80, 24);
+        wm.add_ssh_tab(p2, "   ");
+        assert_eq!(wm.active_tab().title, "Tab 2");
+        assert!(!wm.active_tab().custom_title);
+
+        // `renumber_tabs` must preserve the named SSH tab's custom title.
+        wm.renumber_tabs();
+        assert_eq!(wm.tabs[1].title, "prod-ssh");
     }
 }

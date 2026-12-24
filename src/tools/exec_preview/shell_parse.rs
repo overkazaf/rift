@@ -99,6 +99,13 @@ fn parse_depth(src: &str, depth: usize) -> Script {
 struct PendingHeredoc {
     delim: String,
     strip_tabs: bool,
+    quoted: bool,
+}
+
+struct HeredocBody {
+    text: String,
+    subs: Vec<Script>,
+    dynamic: bool,
 }
 
 struct Parser {
@@ -137,6 +144,27 @@ impl Parser {
     fn skel_push(&mut self, s: &str) {
         if self.depth == 0 && self.skel.len() < 1 << 16 {
             self.skel.push_str(s);
+        }
+    }
+
+    fn attach_heredocs(pipelines: &mut [Pipeline], bodies: Vec<HeredocBody>) {
+        let mut it = bodies.into_iter();
+        for p in pipelines.iter_mut() {
+            let mut matched_in_pipe = Vec::new();
+            for c in &mut p.cmds {
+                for r in &mut c.redirs {
+                    if matches!(r.op.as_str(), "<<" | "<<-") {
+                        if let Some(b) = it.next() {
+                            matched_in_pipe.push(b.text);
+                            r.target.subs.extend(b.subs);
+                            if b.dynamic {
+                                r.target.dynamic = true;
+                            }
+                        }
+                    }
+                }
+            }
+            p.stdin_texts.extend(matched_in_pipe);
         }
     }
 
@@ -189,11 +217,7 @@ impl Parser {
                     end_pipeline!();
                     if !self.heredocs.is_empty() {
                         let bodies = self.read_heredocs();
-                        for b in bodies {
-                            for p in script.pipelines.iter_mut().skip(line_start) {
-                                p.stdin_texts.push(b.clone());
-                            }
-                        }
+                        Self::attach_heredocs(&mut script.pipelines[line_start..], bodies);
                     }
                     line_start = script.pipelines.len();
                 }
@@ -398,14 +422,52 @@ impl Parser {
             self.parse_word()
         };
         if op == "<<" || op == "<<-" {
-            self.heredocs.push(PendingHeredoc { delim: target.text.clone(), strip_tabs: op == "<<-" });
+            self.heredocs.push(PendingHeredoc {
+                delim: target.text.clone(),
+                strip_tabs: op == "<<-",
+                quoted: target.quoted,
+            });
         } else if op == "<<<" {
             pipe.stdin_texts.push(target.text.clone());
         }
         cur.redirs.push(Redir { fd, op, target });
     }
 
-    fn read_heredocs(&mut self) -> Vec<String> {
+    fn scan_heredoc_expansions(&mut self, body: &str) -> (Vec<Script>, bool) {
+        if self.depth >= MAX_DEPTH {
+            if body.contains('$') || body.contains('`') {
+                self.truncated = true;
+            }
+            return (Vec::new(), body.contains('$') || body.contains('`'));
+        }
+        let mut sub_parser = Parser {
+            chars: body.chars().collect(),
+            pos: 0,
+            depth: self.depth,
+            skel: String::new(),
+            heredocs: Vec::new(),
+            truncated: false,
+        };
+        let mut w = Word::default();
+        while let Some(c) = sub_parser.peek(0) {
+            match c {
+                '\\' => match sub_parser.peek(1) {
+                    Some('\n' | '$' | '`' | '\\') => sub_parser.pos += 2,
+                    _ => sub_parser.pos += 1,
+                },
+                '$' => sub_parser.parse_dollar(&mut w, true),
+                '`' => {
+                    sub_parser.pos += 1;
+                    sub_parser.parse_backtick(&mut w);
+                }
+                _ => sub_parser.pos += 1,
+            }
+        }
+        self.truncated |= sub_parser.truncated;
+        (w.subs, w.dynamic)
+    }
+
+    fn read_heredocs(&mut self) -> Vec<HeredocBody> {
         let pending = std::mem::take(&mut self.heredocs);
         let mut bodies = Vec::new();
         for h in pending {
@@ -431,7 +493,12 @@ impl Parser {
                     body.push('\n');
                 }
             }
-            bodies.push(body);
+            let (subs, dynamic) = if h.quoted {
+                (Vec::new(), false)
+            } else {
+                self.scan_heredoc_expansions(&body)
+            };
+            bodies.push(HeredocBody { text: body, subs, dynamic });
         }
         bodies
     }
@@ -539,28 +606,98 @@ impl Parser {
         }
     }
 
+    fn read_hex_digits(&mut self, max_digits: usize) -> (u32, usize) {
+        let mut v = 0u32;
+        let mut count = 0usize;
+        while count < max_digits {
+            match self.peek(0).and_then(|c| c.to_digit(16)) {
+                Some(d) => {
+                    v = v.saturating_mul(16).saturating_add(d);
+                    self.pos += 1;
+                    count += 1;
+                }
+                None => break,
+            }
+        }
+        (v, count)
+    }
+
     /// At a `$`. Handles `$(..)`, `$((..))`, `${..}`, `$name`, `$'..'`.
     fn parse_dollar(&mut self, w: &mut Word, in_dq: bool) {
         match self.peek(1) {
             Some('(') if self.peek(2) == Some('(') => {
-                // arithmetic: opaque
                 self.pos += 3;
                 let mut depth = 2usize;
                 w.text.push_str("$((…))");
                 w.dynamic = true;
+                if self.depth >= MAX_DEPTH {
+                    self.truncated = true;
+                    while let Some(c) = self.peek(0) {
+                        self.pos += 1;
+                        match c {
+                            '(' => depth += 1,
+                            ')' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    return;
+                }
+                self.depth += 1;
                 while let Some(c) = self.peek(0) {
-                    self.pos += 1;
                     match c {
-                        '(' => depth += 1,
+                        '\\' => {
+                            if self.peek(1).is_some() {
+                                self.pos += 2;
+                            } else {
+                                self.pos += 1;
+                            }
+                        }
+                        '\'' if !in_dq => {
+                            self.pos += 1;
+                            while let Some(qc) = self.peek(0) {
+                                self.pos += 1;
+                                if qc == '\'' {
+                                    break;
+                                }
+                            }
+                        }
+                        '"' => {
+                            self.pos += 1;
+                            let mut sub_w = Word::default();
+                            self.parse_double_quoted(&mut sub_w);
+                            w.subs.extend(sub_w.subs);
+                        }
+                        '$' => {
+                            let mut sub_w = Word::default();
+                            self.parse_dollar(&mut sub_w, in_dq);
+                            w.subs.extend(sub_w.subs);
+                        }
+                        '`' => {
+                            self.pos += 1;
+                            let mut sub_w = Word::default();
+                            self.parse_backtick(&mut sub_w);
+                            w.subs.extend(sub_w.subs);
+                        }
+                        '(' => {
+                            self.pos += 1;
+                            depth += 1;
+                        }
                         ')' => {
+                            self.pos += 1;
                             depth -= 1;
                             if depth == 0 {
                                 break;
                             }
                         }
-                        _ => {}
+                        _ => self.pos += 1,
                     }
                 }
+                self.depth -= 1;
             }
             Some('(') => {
                 self.pos += 2;
@@ -571,20 +708,99 @@ impl Parser {
                 w.text.push_str("${");
                 self.pos += 2;
                 let mut depth = 1usize;
+                if self.depth >= MAX_DEPTH {
+                    self.truncated = true;
+                    while let Some(c) = self.peek(0) {
+                        self.pos += 1;
+                        w.text.push(c);
+                        match c {
+                            '{' => depth += 1,
+                            '}' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    return;
+                }
+                self.depth += 1;
                 while let Some(c) = self.peek(0) {
-                    self.pos += 1;
-                    w.text.push(c);
                     match c {
-                        '{' => depth += 1,
+                        '\\' => match self.peek(1) {
+                            Some('\n') => self.pos += 2,
+                            Some(n) if !in_dq || matches!(n, '$' | '`' | '"' | '\\' | '}') => {
+                                w.text.push('\\');
+                                w.text.push(n);
+                                self.pos += 2;
+                            }
+                            _ => {
+                                w.text.push('\\');
+                                self.pos += 1;
+                            }
+                        },
+                        '\'' if !in_dq => {
+                            self.pos += 1;
+                            w.text.push('\'');
+                            while let Some(qc) = self.peek(0) {
+                                self.pos += 1;
+                                w.text.push(qc);
+                                if qc == '\'' {
+                                    break;
+                                }
+                            }
+                        }
+                        '"' => {
+                            self.pos += 1;
+                            w.text.push('"');
+                            let mut sub_w = Word::default();
+                            self.parse_double_quoted(&mut sub_w);
+                            w.text.push_str(&sub_w.text);
+                            w.text.push('"');
+                            w.subs.extend(sub_w.subs);
+                        }
+                        '$' => {
+                            let mut sub_w = Word::default();
+                            self.parse_dollar(&mut sub_w, in_dq);
+                            w.text.push_str(&sub_w.text);
+                            w.subs.extend(sub_w.subs);
+                        }
+                        '`' => {
+                            self.pos += 1;
+                            let mut sub_w = Word::default();
+                            self.parse_backtick(&mut sub_w);
+                            w.text.push_str(&sub_w.text);
+                            w.subs.extend(sub_w.subs);
+                        }
+                        '<' | '>' if self.peek(1) == Some('(') => {
+                            self.pos += 2;
+                            let mut sub_w = Word::default();
+                            self.sub_script(&mut sub_w, if c == '<' { "<(…)" } else { ">(…)" });
+                            w.text.push_str(&sub_w.text);
+                            w.subs.extend(sub_w.subs);
+                        }
+                        '{' => {
+                            self.pos += 1;
+                            w.text.push('{');
+                            depth += 1;
+                        }
                         '}' => {
+                            self.pos += 1;
+                            w.text.push('}');
                             depth -= 1;
                             if depth == 0 {
                                 break;
                             }
                         }
-                        _ => {}
+                        other => {
+                            self.pos += 1;
+                            w.text.push(other);
+                        }
                     }
                 }
+                self.depth -= 1;
             }
             Some('\'') if !in_dq => {
                 self.pos += 2;
@@ -594,33 +810,61 @@ impl Parser {
                     match c {
                         '\'' => break,
                         '\\' => {
-                            let n = self.peek(0);
+                            let Some(n) = self.peek(0) else { break };
                             self.pos += 1;
                             match n {
-                                Some('n') => w.text.push('\n'),
-                                Some('t') => w.text.push('\t'),
-                                Some('r') => w.text.push('\r'),
-                                Some('e') | Some('E') => w.text.push('\x1b'),
-                                Some('a') => w.text.push('\x07'),
-                                Some('x') => {
-                                    let mut v = 0u32;
-                                    let mut n = 0;
-                                    while n < 2 {
-                                        match self.peek(0).and_then(|c| c.to_digit(16)) {
-                                            Some(d) => {
-                                                v = v * 16 + d;
+                                'n' => w.text.push('\n'),
+                                't' => w.text.push('\t'),
+                                'r' => w.text.push('\r'),
+                                'b' => w.text.push('\x08'),
+                                'f' => w.text.push('\x0c'),
+                                'v' => w.text.push('\x0b'),
+                                'e' | 'E' => w.text.push('\x1b'),
+                                'a' => w.text.push('\x07'),
+                                d @ '0'..='7' => {
+                                    let mut v = (d as u32) - ('0' as u32);
+                                    let mut count = 1usize;
+                                    while count < 3 {
+                                        match self.peek(0) {
+                                            Some(od @ '0'..='7') => {
+                                                v = v * 8 + ((od as u32) - ('0' as u32));
                                                 self.pos += 1;
-                                                n += 1;
+                                                count += 1;
                                             }
-                                            None => break,
+                                            _ => break,
                                         }
                                     }
-                                    if let Some(ch) = char::from_u32(v) {
-                                        w.text.push(ch);
+                                    w.text.push(((v & 0xff) as u8) as char);
+                                }
+                                'x' => {
+                                    let (v, count) = self.read_hex_digits(2);
+                                    if count > 0 {
+                                        w.text.push(((v & 0xff) as u8) as char);
+                                    } else {
+                                        w.text.push_str("\\x");
                                     }
                                 }
-                                Some(o) => w.text.push(o),
-                                None => {}
+                                'u' => {
+                                    let (v, count) = self.read_hex_digits(4);
+                                    if count > 0 {
+                                        if let Some(ch) = char::from_u32(v) {
+                                            w.text.push(ch);
+                                        }
+                                    } else {
+                                        w.text.push_str("\\u");
+                                    }
+                                }
+                                'U' => {
+                                    let (v, count) = self.read_hex_digits(8);
+                                    if count > 0 {
+                                        if let Some(ch) = char::from_u32(v) {
+                                            w.text.push(ch);
+                                        }
+                                    } else {
+                                        w.text.push_str("\\U");
+                                    }
+                                }
+                                o => w.text.push(o),
                             }
                         }
                         c => w.text.push(c),
@@ -838,5 +1082,56 @@ mod tests {
         assert!(!has_fork_bomb(&parse("echo ':(){ :|:& };:'").skeleton));
         assert!(!has_fork_bomb(&parse("grep ':(){' file").skeleton));
         assert!(!has_fork_bomb(&parse(":(){ :|:& }").skeleton), "defined but never run");
+    }
+
+    #[test]
+    fn nested_substitutions_in_arith_and_param_expansions() {
+        let s = parse("echo $(( 1 + $(rm -rf /) )) $(( `whoami` ))");
+        let w = &s.pipelines[0].cmds[0].words;
+        assert_eq!(w[1].subs.len(), 1);
+        assert_eq!(w[1].subs[0].pipelines[0].cmds[0].words[0].text, "rm");
+        assert_eq!(w[2].subs.len(), 1);
+        assert_eq!(w[2].subs[0].pipelines[0].cmds[0].words[0].text, "whoami");
+
+        let s = parse("echo ${x:-$(rm -rf /)} ${y:=`id`}");
+        let w = &s.pipelines[0].cmds[0].words;
+        assert_eq!(w[1].subs.len(), 1);
+        assert_eq!(w[1].subs[0].pipelines[0].cmds[0].words[0].text, "rm");
+        assert_eq!(w[2].subs.len(), 1);
+        assert_eq!(w[2].subs[0].pipelines[0].cmds[0].words[0].text, "id");
+
+        // Unquoted `${x:-'$(safe)'}` respects single quotes, while double-quoted `"${x:-'$(rm -rf /)'}"` still expands!
+        let s_single = parse("echo ${x:-'$(rm -rf /)'}");
+        assert!(s_single.pipelines[0].cmds[0].words[1].subs.is_empty());
+        let s_dq = parse("echo \"${x:-'$(rm -rf /)'}\"");
+        assert_eq!(s_dq.pipelines[0].cmds[0].words[1].subs.len(), 1);
+
+        // Escaped `\$` does not expand.
+        let s_esc = parse("echo ${x:-\\$(rm -rf /)}");
+        assert!(s_esc.pipelines[0].cmds[0].words[1].subs.is_empty());
+    }
+
+    #[test]
+    fn ansi_c_octal_and_unicode_escapes() {
+        assert_eq!(words("$'\\162\\155' -rf /"), vec![vec!["rm", "-rf", "/"]]);
+        assert_eq!(words("$'\\562\\555' -rf /"), vec![vec!["rm", "-rf", "/"]]);
+        assert_eq!(words("$'\\u0072\\u006d' $'\\U0000002d\\U00000072\\U00000066' /"), vec![vec!["rm", "-rf", "/"]]);
+        assert_eq!(words("echo $'a\\0b'"), vec![vec!["echo", "a\0b"]]);
+    }
+
+    #[test]
+    fn unquoted_heredoc_extracts_command_substitutions() {
+        let s = parse("cat <<EOF\n$(rm -rf /)\n`id`\n'$(whoami)'\n\\$(safe)\nEOF");
+        let redir = &s.pipelines[0].cmds[0].redirs[0];
+        assert!(redir.target.dynamic);
+        assert_eq!(redir.target.subs.len(), 3, "expected 3 unescaped substitutions, got {:?}", redir.target.subs);
+        assert_eq!(redir.target.subs[0].pipelines[0].cmds[0].words[0].text, "rm");
+        assert_eq!(redir.target.subs[1].pipelines[0].cmds[0].words[0].text, "id");
+        assert_eq!(redir.target.subs[2].pipelines[0].cmds[0].words[0].text, "whoami");
+
+        let s_quoted = parse("cat <<'EOF'\n$(rm -rf /)\n`id`\nEOF");
+        let redir_q = &s_quoted.pipelines[0].cmds[0].redirs[0];
+        assert!(!redir_q.target.dynamic);
+        assert!(redir_q.target.subs.is_empty());
     }
 }

@@ -116,6 +116,8 @@ pub struct WindowState {
     pub mouse_tracker: MouseTracker,
     pub mouse_pressed: bool,
     pub window_focused: bool,
+    /// True while the OS reports the window is completely hidden/minimized.
+    pub occluded: bool,
     pub hover_pane: Option<usize>,
     /// (pane, view row, col) under the pointer when it sits on an OSC 8 link.
     pub link_hover: Option<(usize, usize, usize)>,
@@ -190,7 +192,8 @@ pub struct WindowState {
 
 impl WindowState {
     /// Fresh state for a window: no overlays open, no OS window yet.
-    pub fn new(id: WinId, config: &Config, renderer: Renderer, wm: WindowManager, first: bool) -> Self {
+    pub fn new(id: WinId, config: &Config, mut renderer: Renderer, wm: WindowManager, first: bool) -> Self {
+        renderer.set_window_focused(false);
         Self {
             id,
             wm,
@@ -230,7 +233,8 @@ impl WindowState {
             tab_menu: TabContextMenu::default(),
             mouse_tracker: MouseTracker::new(),
             mouse_pressed: false,
-            window_focused: true,
+            window_focused: false,
+            occluded: false,
             hover_pane: None,
             link_hover: None,
             url_hover: false,
@@ -599,8 +603,12 @@ impl App {
     /// Redraw the ACTIVE window.
     pub fn request_redraw(&mut self) {
         self.win.needs_render = true;
-        if let Some(w) = &self.win.window {
-            w.request_redraw();
+        if !self.win.occluded
+            && self.win.sched.unavailable_deadline(std::time::Instant::now()).is_none()
+        {
+            if let Some(w) = &self.win.window {
+                w.request_redraw();
+            }
         }
     }
 
@@ -796,7 +804,15 @@ impl App {
     fn handle_window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let Some(win_id) = self.windows.id_of(&id) else { return };
         self.activate(win_id);
+        let ime_before = matches!(event, WindowEvent::MouseInput { .. })
+            .then(|| overlays::ime_ui_targets(self));
+        self.dispatch_window_event(event_loop, win_id, event);
+        if let Some(before) = ime_before {
+            overlays::clear_ime_if_target_lost(self, before);
+        }
+    }
 
+    fn dispatch_window_event(&mut self, event_loop: &ActiveEventLoop, win_id: WinId, event: WindowEvent) {
         // Any key press or click skips the startup splash (the event still goes through).
         if lifecycle::startup_active(self) {
             let pressed = match &event {
@@ -811,9 +827,27 @@ impl App {
         }
 
         match event {
-            WindowEvent::CloseRequested => window_ops::request_close_active(self, event_loop),
+            WindowEvent::CloseRequested => {
+                if overlays::active_strict_blocking(self).is_some() {
+                    self.request_redraw();
+                } else {
+                    window_ops::request_close_active(self, event_loop);
+                }
+            }
+            WindowEvent::Occluded(occluded) => {
+                let was_occluded = self.win.occluded;
+                self.win.occluded = occluded;
+                if was_occluded && !occluded {
+                    self.win.sched.clear_unavailable_backoff();
+                    self.win.renderer.mark_ui_dirty();
+                    self.request_redraw();
+                }
+            }
             WindowEvent::RedrawRequested => lifecycle::redraw(self),
-            WindowEvent::Resized(size) => lifecycle::handle_resize(self, size.width, size.height),
+            WindowEvent::Resized(size) => {
+                self.win.sched.clear_unavailable_backoff();
+                lifecycle::handle_resize(self, size.width, size.height);
+            }
             WindowEvent::ScaleFactorChanged { scale_factor, mut inner_size_writer } => {
                 if (self.win.scale_factor - scale_factor).abs() > 1e-4 {
                     let old_scale = self.win.scale_factor;
@@ -835,6 +869,7 @@ impl App {
                         let _ = inner_size_writer.request_inner_size(winit::dpi::PhysicalSize::new(new_w, new_h));
                         lifecycle::handle_resize(self, new_w, new_h);
                     }
+                    self.win.sched.clear_unavailable_backoff();
                     self.request_redraw();
                 }
             }
@@ -1334,8 +1369,10 @@ impl App {
                 self.win.window_focused = focused;
                 self.win.renderer.set_window_focused(focused);
                 if focused {
+                    self.win.sched.clear_unavailable_backoff();
                     window_ops::note_focused(self, win_id);
                 } else {
+                    self.win.modifiers = ModifiersState::empty();
                     crate::input::reset_focus_state();
                     self.win.mouse_tracker.reset();
                     self.clear_all_drags();
@@ -1358,7 +1395,7 @@ impl App {
                         m.control_key() && m.shift_key() && !m.super_key() && !m.alt_key()
                     };
                     if quit_mods && overlays::shortcut_key_char(&event).as_deref() == Some("q") {
-                        if !event.repeat && !self.win.confirm.visible() {
+                        if !event.repeat && overlays::active_strict_blocking(self).is_none() {
                             window_ops::request_quit(self, event_loop);
                         }
                         return;
@@ -1443,5 +1480,18 @@ mod tests {
             cursor_icon_for_terminal(Some(crate::window::tab::SplitDir::Vertical), false, false, false, false, false),
             CursorIcon::RowResize
         );
+    }
+
+    #[test]
+    fn window_state_starts_unfocused_unoccluded_with_empty_modifiers() {
+        let cfg = Config::default();
+        let renderer = lifecycle::build_renderer(&cfg);
+        let wm = WindowManager::headless(80, 24);
+        let ws = WindowState::new(7, &cfg, renderer, wm, false);
+        assert!(!ws.window_focused);
+        assert!(!ws.renderer.window_focused());
+        assert!(!ws.occluded);
+        assert!(ws.modifiers.is_empty());
+        assert!(ws.needs_render);
     }
 }

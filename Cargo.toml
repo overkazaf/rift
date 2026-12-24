@@ -6,7 +6,6 @@ authors = ["overkazaf <jjccddeeajoh@gmail.com>"]
 description = "A cyberpunk terminal emulator with AI, SSH, time travel, and 32 built-in developer tools"
 license = "MIT"
 repository = "https://github.com/overkazaf/rift"
-homepage = "https://github.com/overkazaf/rift"
 keywords = ["terminal", "emulator", "cyberpunk", "ai", "ssh"]
 categories = ["command-line-utilities"]
 

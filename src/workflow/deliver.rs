@@ -93,6 +93,36 @@ pub fn parse_help(kind: AgentKind, help: &str) -> Delivery {
     }
 }
 
+/// Cap on captured `--help` output per stream so a noisy binary cannot bloat
+/// memory while both pipes are drained to EOF concurrently.
+const PROBE_MAX_BYTES: usize = 64 * 1024;
+
+fn read_capped<R: std::io::Read>(mut r: R, cap: usize) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let rem = cap.saturating_sub(kept.len());
+                if rem > 0 {
+                    kept.extend_from_slice(&buf[..n.min(rem)]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    kept
+}
+
+fn spawn_stream_drain<R: std::io::Read + Send + 'static>(stream: Option<R>, cap: usize) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || match stream {
+        Some(r) => read_capped(r, cap),
+        None => Vec::new(),
+    })
+}
+
 /// Run `<bin> --help` (blocking, at most `timeout`) and decide. Unknown or
 /// failing CLIs fall back to typing.
 pub fn probe(kind: AgentKind, timeout: Duration) -> Delivery {
@@ -110,24 +140,8 @@ pub fn probe(kind: AgentKind, timeout: Duration) -> Delivery {
     let Ok(mut child) = command.spawn() else {
         return Delivery::Typed;
     };
-    let mut out = child.stdout.take();
-    let mut err = child.stderr.take();
-    let reader = std::thread::spawn(move || {
-        use std::io::Read;
-        let mut s = String::new();
-        if let Some(o) = out.as_mut() {
-            let mut b = Vec::new();
-            let _ = o.read_to_end(&mut b);
-            s.push_str(&String::from_utf8_lossy(&b));
-        }
-        if let Some(e) = err.as_mut() {
-            let mut b = Vec::new();
-            let _ = e.read_to_end(&mut b);
-            s.push('\n');
-            s.push_str(&String::from_utf8_lossy(&b));
-        }
-        s
-    });
+    let out_reader = spawn_stream_drain(child.stdout.take(), PROBE_MAX_BYTES);
+    let err_reader = spawn_stream_drain(child.stderr.take(), PROBE_MAX_BYTES);
     let start = Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -140,9 +154,15 @@ pub fn probe(kind: AgentKind, timeout: Duration) -> Delivery {
             Err(_) => return Delivery::Typed,
         }
     };
-    let text = reader.join().unwrap_or_default();
+    let out_bytes = out_reader.join().unwrap_or_default();
+    let err_bytes = err_reader.join().unwrap_or_default();
     if !status.success() {
         return Delivery::Typed;
+    }
+    let mut text = String::from_utf8_lossy(&out_bytes).into_owned();
+    if !err_bytes.is_empty() {
+        text.push('\n');
+        text.push_str(&String::from_utf8_lossy(&err_bytes));
     }
     parse_help(kind, &text)
 }
@@ -197,8 +217,14 @@ pub fn shell_quote_for(s: &str, shell: ShellKind) -> Option<String> {
 }
 
 /// Can `prompt` go on a command line at all?
+///
+/// Leading `-` prompts are rejected so an option parser can never misinterpret
+/// a prompt (e.g. `-p ...` or `--dangerously-skip-permissions`) as a CLI flag.
 pub fn fits_argument(prompt: &str) -> bool {
-    !prompt.is_empty() && prompt.chars().count() <= MAX_ARG_CHARS && !prompt.chars().any(|c| c.is_control())
+    !prompt.is_empty()
+        && !prompt.starts_with('-')
+        && prompt.chars().count() <= MAX_ARG_CHARS
+        && !prompt.chars().any(|c| c.is_control())
 }
 
 /// The command to type for `kind` plus whether the prompt is inside it,
@@ -363,5 +389,41 @@ mod tests {
         assert_eq!(readiness(Some(AgentState::Error), ms(0), ms(0)), Ready::GiveUp);
         assert_eq!(readiness(Some(AgentState::Done { exit: Some(0) }), ms(0), ms(0)), Ready::GiveUp);
         assert_eq!(readiness(Some(AgentState::Starting), ms(0), GIVE_UP), Ready::GiveUp);
+    }
+
+    #[test]
+    fn leading_dash_prompts_fall_back_to_typed_delivery() {
+        assert!(!fits_argument("-p summarize"));
+        assert!(!fits_argument("--dangerously-skip-permissions"));
+        assert!(!fits_argument("- fix item 1"));
+        let (c, arg) = launch_with_prompt_for(AgentKind::ClaudeCode, Delivery::Positional, "--dangerously-skip-permissions", ShellKind::Posix);
+        assert_eq!((c.as_str(), arg), ("claude", false));
+        let (c, arg) = launch_with_prompt_for(AgentKind::Gemini, Delivery::Flag("-i"), "-p injected", ShellKind::Posix);
+        assert_eq!((c.as_str(), arg), ("gemini", false));
+    }
+
+    #[test]
+    fn concurrent_stream_drain_prevents_pipe_deadlock_and_caps_at_64k() {
+        // Spawn a child writing >200 KiB to BOTH stdout and stderr (exceeding OS 64 KiB pipe buffer).
+        // Sequential reads would deadlock if stderr filled first; concurrent draining finishes promptly
+        // and caps each captured buffer at PROBE_MAX_BYTES (64 KiB).
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("head -c 200000 /dev/zero | tr '\\0' 'B' >&2; head -c 200000 /dev/zero | tr '\\0' 'A'")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out_reader = spawn_stream_drain(child.stdout.take(), PROBE_MAX_BYTES);
+        let err_reader = spawn_stream_drain(child.stderr.take(), PROBE_MAX_BYTES);
+        let st = child.wait().unwrap();
+        assert!(st.success());
+        let out = out_reader.join().unwrap();
+        let err = err_reader.join().unwrap();
+        assert_eq!(out.len(), PROBE_MAX_BYTES);
+        assert_eq!(err.len(), PROBE_MAX_BYTES);
+        assert!(out.iter().all(|&b| b == b'A'));
+        assert!(err.iter().all(|&b| b == b'B'));
     }
 }

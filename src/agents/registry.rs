@@ -72,6 +72,7 @@ struct PaneTrack {
     seen_input: Option<Instant>,
     seen_submit: Option<Instant>,
     scanned_bytes: u64,
+    scanned_input: Option<Instant>,
     last_scan: Option<Instant>,
 }
 
@@ -86,6 +87,7 @@ impl PaneTrack {
             seen_input: None,
             seen_submit: None,
             scanned_bytes: u64::MAX,
+            scanned_input: None,
             last_scan: None,
         }
     }
@@ -296,6 +298,7 @@ impl AgentRegistry {
         t.seen_input = obs.last_input;
         t.seen_submit = obs.last_submit;
         t.scanned_bytes = u64::MAX;
+        t.scanned_input = obs.last_input;
         t.session_saw_block = obs.block_running;
         idx
     }
@@ -464,25 +467,30 @@ impl AgentRegistry {
         self.apply(idx, fx);
     }
 
-    /// Output arrived since the last screen scan (possibly throttled right now).
-    pub fn scan_pending(&self, uid: usize, bytes: u64) -> bool {
-        self.has_live(uid) && self.tracks.get(&uid).is_some_and(|t| t.scanned_bytes != bytes)
+    /// Output (or user input while waiting) arrived since the last screen scan (possibly throttled right now).
+    pub fn scan_pending(&self, uid: usize, scan_seq: u64) -> bool {
+        let Some(s) = self.session(uid).filter(|s| s.state.is_live()) else { return false };
+        self.tracks.get(&uid).is_some_and(|t| {
+            let input_while_waiting = s.state == AgentState::WaitingForUser && t.seen_input.is_some() && t.scanned_input != t.seen_input;
+            t.scanned_bytes != scan_seq || input_while_waiting
+        })
     }
 
     /// Should the runtime hand over the screen text of this pane now?
-    pub fn wants_scan(&self, uid: usize, bytes: u64, now: Instant) -> bool {
+    pub fn wants_scan(&self, uid: usize, scan_seq: u64, now: Instant) -> bool {
         let Some(s) = self.session(uid).filter(|s| s.state.is_live()) else { return false };
-        let _ = s;
         let Some(t) = self.tracks.get(&uid) else { return false };
         let due = t.last_scan.is_none_or(|l| now.saturating_duration_since(l) >= SCAN_INTERVAL);
-        due && t.scanned_bytes != bytes
+        let input_while_waiting = s.state == AgentState::WaitingForUser && t.seen_input.is_some() && t.scanned_input != t.seen_input;
+        due && (t.scanned_bytes != scan_seq || input_while_waiting)
     }
 
     /// Feed a screen snapshot (visible rows, top to bottom).
-    pub fn observe_screen(&mut self, uid: usize, lines: &[String], bytes: u64, now: Instant) {
+    pub fn observe_screen(&mut self, uid: usize, lines: &[String], scan_seq: u64, now: Instant) {
         let Some(i) = self.index_of(uid) else { return };
         if let Some(t) = self.tracks.get_mut(&uid) {
-            t.scanned_bytes = bytes;
+            t.scanned_bytes = scan_seq;
+            t.scanned_input = t.seen_input;
             t.last_scan = Some(now);
         }
         let prompt = state::match_approval(lines, &self.approval_extra);
@@ -1144,5 +1152,57 @@ mod tests {
         let exited = PaneObs { shell_exited: true, ..obs };
         r.observe_pane(&exited, &mut || Probe::Unknown, t0 + ms(200));
         assert!(!r.has_live(7));
+    }
+
+    #[test]
+    fn echo_window_dismissal_rescans_and_clears_waiting() {
+        let t0 = Instant::now();
+        let mut r = AgentRegistry::new();
+        let mut obs = PaneObs {
+            uid: 12,
+            osc_seen: true,
+            block_running: true,
+            running_cmd: Some("claude".into()),
+            bytes: 400,
+            last_output: Some(t0),
+            ..Default::default()
+        };
+        r.observe_pane(&obs, &mut || Probe::Unknown, t0);
+        let ev = HookEvent {
+            pane_id: Some(12),
+            agent: Some(AgentKind::ClaudeCode),
+            state: HookKind::Waiting,
+            message: Some("approve bash".into()),
+            cwd: None,
+        };
+        r.observe_hook(&ev, &|id| id == 12, &|_| Some(obs.clone()), t0 + ms(50));
+        assert_eq!(r.session(12).unwrap().state, AgentState::WaitingForUser);
+
+        let prompt_lines = vec![
+            "Do you want to proceed?".to_string(),
+            "❯ 1. Yes".to_string(),
+            "  2. No".to_string(),
+        ];
+        let act0 = crate::window::pane::PaneActivity { bytes: 400, render_gen: 1, ..Default::default() };
+        let seq0 = crate::agents::runtime::pane_scan_seq(&act0);
+        r.observe_screen(12, &prompt_lines, seq0, t0 + ms(100));
+        assert!(!r.wants_scan(12, seq0, t0 + ms(500)));
+
+        // User presses Esc at +550ms; TUI redraws within the 150ms echo window so `bytes` stays 400,
+        // while `last_input` updates and `render_gen` bumps to 2!
+        obs.last_input = Some(t0 + ms(550));
+        r.observe_pane(&obs, &mut || Probe::Unknown, t0 + ms(560));
+        // Even with identical `seq0`, user input while WaitingForUser forces a rescan once SCAN_INTERVAL passes.
+        assert!(r.wants_scan(12, seq0, t0 + ms(700)));
+
+        // And with `render_gen` bumped (`seq1 != seq0`), rescan also triggers and clears the prompt!
+        let act1 = crate::window::pane::PaneActivity { bytes: 400, render_gen: 2, last_input: obs.last_input, ..Default::default() };
+        let seq1 = crate::agents::runtime::pane_scan_seq(&act1);
+        assert_ne!(seq0, seq1);
+        assert!(r.wants_scan(12, seq1, t0 + ms(700)));
+        let cleared_lines = vec!["Cancelled.".to_string()];
+        r.observe_screen(12, &cleared_lines, seq1, t0 + ms(700));
+        r.tick(t0 + ms(4000));
+        assert_eq!(r.session(12).unwrap().state, AgentState::Idle);
     }
 }

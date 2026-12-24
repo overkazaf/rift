@@ -12,6 +12,11 @@ pub fn set_config_path(p: PathBuf) {
     let _ = CONFIG_PATH_OVERRIDE.set(p);
 }
 
+/// Custom `--config <path>` passed on the CLI, if any.
+pub fn config_path_override() -> Option<PathBuf> {
+    CONFIG_PATH_OVERRIDE.get().cloned()
+}
+
 pub fn clamp_font_size(v: f32) -> f32 {
     if v.is_finite() { v.clamp(super::FONT_SIZE_RANGE.0, super::FONT_SIZE_RANGE.1) } else { Config::default().font_size }
 }
@@ -58,11 +63,16 @@ pub fn save_config(config: &Config) {
     }
 }
 
-/// One managed setting: `[section] key = literal`.
+enum EditOp {
+    Set(String),
+    Remove,
+}
+
+/// One managed setting mutation in `[section]`.
 struct Edit {
     section: &'static str,
     key: &'static str,
-    literal: String,
+    op: EditOp,
 }
 
 fn quote(s: &str) -> String {
@@ -75,6 +85,10 @@ fn quote(s: &str) -> String {
             '\n' => o.push_str("\\n"),
             '\r' => o.push_str("\\r"),
             '\t' => o.push_str("\\t"),
+            c if (c as u32) < 0x20 || c == '\u{007f}' => {
+                use std::fmt::Write as _;
+                let _ = write!(o, "\\u{:04x}", c as u32);
+            }
             c => o.push(c),
         }
     }
@@ -112,16 +126,24 @@ pub fn compute_saved(existing: Option<&str>, config: &Config) -> Option<String> 
         edits.insert(0, Edit {
             section: "general",
             key: "theme",
-            literal: quote(&config.theme_name),
+            op: EditOp::Set(quote(&config.theme_name)),
         });
     }
-    Some(apply_edits(existing.unwrap_or(""), &edits))
+    let out = apply_edits(existing.unwrap_or(""), &edits);
+    if existing == Some(out.as_str()) {
+        None
+    } else {
+        Some(out)
+    }
 }
 
 fn apply_edits(text: &str, edits: &[Edit]) -> String {
     let mut text = text.to_string();
     for e in edits {
-        text = set_key(&text, e.section, e.key, &e.literal);
+        text = match &e.op {
+            EditOp::Set(literal) => set_key(&text, e.section, e.key, literal),
+            EditOp::Remove => remove_key(&text, e.section, e.key),
+        };
     }
     text
 }
@@ -146,61 +168,82 @@ fn shift_enter_str(m: crate::input::ShiftEnter) -> &'static str {
 /// The managed settings of `config`; with a `base`, only those that differ.
 fn managed_edits(config: &Config, base: Option<&Config>) -> Vec<Edit> {
     let mut edits: Vec<Edit> = Vec::new();
-    let mut push = |section, key, differs: bool, literal: String| {
-        if differs || base.is_none() {
-            edits.push(Edit { section, key, literal });
+    let no_base = base.is_none();
+    let mut push_op = |section: &'static str, key: &'static str, emit: bool, op: EditOp| {
+        if emit {
+            edits.push(Edit { section, key, op });
         }
     };
     let b = base.unwrap_or(config);
 
     let fs = clamp_font_size(config.font_size);
-    push("general", "font_size", (fs - b.font_size).abs() >= 0.05, fmt_f(fs, 1));
+    push_op("general", "font_size", no_base || (fs - b.font_size).abs() >= 0.05, EditOp::Set(fmt_f(fs, 1)));
     let (cols, rows) = (clamp_cols(config.cols as i64), clamp_rows(config.rows as i64));
-    push("general", "cols", cols != b.cols, cols.to_string());
-    push("general", "rows", rows != b.rows, rows.to_string());
+    push_op("general", "cols", no_base || cols != b.cols, EditOp::Set(cols.to_string()));
+    push_op("general", "rows", no_base || rows != b.rows, EditOp::Set(rows.to_string()));
     let op = clamp_opacity(config.opacity);
-    push("general", "opacity", (op - b.opacity).abs() >= 0.005, fmt_f(op, 2));
-    push("general", "theme", config.theme_name != b.theme_name, quote(&config.theme_name));
+    push_op("general", "opacity", no_base || (op - b.opacity).abs() >= 0.005, EditOp::Set(fmt_f(op, 2)));
+    push_op("general", "theme", no_base || config.theme_name != b.theme_name, EditOp::Set(quote(&config.theme_name)));
     let (px, py) = (clamp_padding(config.window_padding_x), clamp_padding(config.window_padding_y));
-    push("general", "window_padding_x", (px - b.window_padding_x).abs() >= 0.05, fmt_f(px, 1));
-    push("general", "window_padding_y", (py - b.window_padding_y).abs() >= 0.05, fmt_f(py, 1));
-    push("general", "window_padding_balance", config.window_padding_balance != b.window_padding_balance, config.window_padding_balance.to_string());
+    push_op("general", "window_padding_x", no_base || (px - b.window_padding_x).abs() >= 0.05, EditOp::Set(fmt_f(px, 1)));
+    push_op("general", "window_padding_y", no_base || (py - b.window_padding_y).abs() >= 0.05, EditOp::Set(fmt_f(py, 1)));
+    push_op("general", "window_padding_balance", no_base || config.window_padding_balance != b.window_padding_balance, EditOp::Set(config.window_padding_balance.to_string()));
     if let Some(f) = &config.font_family {
-        push("general", "font_family", config.font_family != b.font_family, quote(f));
+        push_op("general", "font_family", no_base || config.font_family != b.font_family, EditOp::Set(quote(f)));
     }
     if let Some(f) = &config.font_path {
-        push("general", "font_path", config.font_path != b.font_path, quote(f));
+        push_op("general", "font_path", no_base || config.font_path != b.font_path, EditOp::Set(quote(f)));
     }
-    push("general", "effect", config.effect != b.effect, quote(config.effect.map_or("none", |k| k.name())));
+    push_op("general", "effect", no_base || config.effect != b.effect, EditOp::Set(quote(config.effect.map_or("none", |k| k.name()))));
     let ei = if config.effect_intensity.is_finite() {
         config.effect_intensity.clamp(0.0, 1.0)
     } else {
         Config::default().effect_intensity
     };
-    push("general", "effect_intensity", (ei - b.effect_intensity).abs() >= 0.005, fmt_f(ei, 2));
-    push("general", "startup_animation", config.startup_animation != b.startup_animation, config.startup_animation.to_string());
-    push("general", "restore_session", config.restore_session != b.restore_session, config.restore_session.to_string());
-    push("general", "check_updates", config.check_updates != b.check_updates, config.check_updates.to_string());
+    push_op("general", "effect_intensity", no_base || (ei - b.effect_intensity).abs() >= 0.005, EditOp::Set(fmt_f(ei, 2)));
+    push_op("general", "startup_animation", no_base || config.startup_animation != b.startup_animation, EditOp::Set(config.startup_animation.to_string()));
+    push_op("general", "restore_session", no_base || config.restore_session != b.restore_session, EditOp::Set(config.restore_session.to_string()));
+    push_op("general", "check_updates", no_base || config.check_updates != b.check_updates, EditOp::Set(config.check_updates.to_string()));
     let sb = config.scrollback_lines.min(1_000_000);
-    push("general", "scrollback_lines", sb != b.scrollback_lines, sb.to_string());
-    push("general", "copy_on_select", config.copy_on_select != b.copy_on_select, config.copy_on_select.to_string());
-    push("general", "scroll_on_input", config.scroll_on_input != b.scroll_on_input, config.scroll_on_input.to_string());
-    push(
+    push_op("general", "scrollback_lines", no_base || sb != b.scrollback_lines, EditOp::Set(sb.to_string()));
+    let nas = if config.notify_after_secs.is_finite() {
+        config.notify_after_secs.clamp(0.0, 86_400.0)
+    } else {
+        Config::default().notify_after_secs
+    };
+    let nas_lit = if (nas * 10.0 - (nas * 10.0).round()).abs() < 1e-4 {
+        format!("{nas:.1}")
+    } else {
+        format!("{nas}")
+    };
+    push_op("general", "notify_after_secs", no_base || (nas - b.notify_after_secs).abs() >= 0.005, EditOp::Set(nas_lit));
+    push_op("general", "copy_on_select", no_base || config.copy_on_select != b.copy_on_select, EditOp::Set(config.copy_on_select.to_string()));
+    push_op("general", "scroll_on_input", no_base || config.scroll_on_input != b.scroll_on_input, EditOp::Set(config.scroll_on_input.to_string()));
+    push_op("general", "bold_is_bright", no_base || config.bold_is_bright != b.bold_is_bright, EditOp::Set(config.bold_is_bright.to_string()));
+    push_op("general", "renderer", no_base || config.renderer != b.renderer, EditOp::Set(quote(config.renderer.as_str())));
+    match config.font_ligatures {
+        Some(lig) => push_op("general", "font_ligatures", no_base || config.font_ligatures != b.font_ligatures, EditOp::Set(lig.to_string())),
+        None if base.is_some() && b.font_ligatures.is_some() => {
+            push_op("general", "font_ligatures", true, EditOp::Remove);
+        }
+        None => {}
+    }
+    push_op(
         "input",
         "option_as_meta",
-        config.input.option_as_meta != b.input.option_as_meta,
-        quote(option_as_meta_str(config.input.option_as_meta)),
+        no_base || config.input.option_as_meta != b.input.option_as_meta,
+        EditOp::Set(quote(option_as_meta_str(config.input.option_as_meta))),
     );
-    push(
+    push_op(
         "input",
         "shift_enter",
-        config.input.shift_enter != b.input.shift_enter,
-        quote(shift_enter_str(config.input.shift_enter)),
+        no_base || config.input.shift_enter != b.input.shift_enter,
+        EditOp::Set(quote(shift_enter_str(config.input.shift_enter))),
     );
-    push("ai", "auto_fix", config.ai_auto_fix != b.ai_auto_fix, config.ai_auto_fix.to_string());
-    push("ai", "nl_hash", config.ai_nl_hash != b.ai_nl_hash, config.ai_nl_hash.to_string());
+    push_op("ai", "auto_fix", no_base || config.ai_auto_fix != b.ai_auto_fix, EditOp::Set(config.ai_auto_fix.to_string()));
+    push_op("ai", "nl_hash", no_base || config.ai_nl_hash != b.ai_nl_hash, EditOp::Set(config.ai_nl_hash.to_string()));
     if config.ai_consent != Consent::Unset {
-        push("ai", "consent", config.ai_consent != b.ai_consent, quote(config.ai_consent.as_str()));
+        push_op("ai", "consent", no_base || config.ai_consent != b.ai_consent, EditOp::Set(quote(config.ai_consent.as_str())));
     }
     for (key, cur, old) in [
         ("fix_provider", config.ai_routing.fix, b.ai_routing.fix),
@@ -208,21 +251,28 @@ fn managed_edits(config: &Config, base: Option<&Config>) -> Vec<Edit> {
         ("chat_provider", config.ai_routing.chat, b.ai_routing.chat),
     ] {
         if let Some(r) = cur {
-            push("ai", key, cur != old, quote(r.as_str()));
+            push_op("ai", key, no_base || cur != old, EditOp::Set(quote(r.as_str())));
         }
     }
+    let llm_endpoint_changed =
+        config.llm.provider != b.llm.provider || config.llm.api_url != b.llm.api_url;
     if config.llm_persist {
         // Endpoint choice only: `api_key` is never generated. Provider is
         // always written with the section, since it is what makes `[llm]` an
         // explicit opt-in on the next load.
         let fresh = !b.llm_explicit;
-        push("llm", "provider", fresh || config.llm.provider != b.llm.provider, quote(&config.llm.provider));
-        push("llm", "model", fresh || config.llm.model != b.llm.model, quote(&config.llm.model));
-        push("llm", "api_url", fresh || config.llm.api_url != b.llm.api_url, quote(&config.llm.api_url));
+        push_op("llm", "provider", no_base || fresh || config.llm.provider != b.llm.provider, EditOp::Set(quote(&config.llm.provider)));
+        push_op("llm", "model", no_base || fresh || config.llm.model != b.llm.model, EditOp::Set(quote(&config.llm.model)));
+        push_op("llm", "api_url", no_base || fresh || config.llm.api_url != b.llm.api_url, EditOp::Set(quote(&config.llm.api_url)));
+        if base.is_some() && llm_endpoint_changed && config.llm.api_key.is_none() {
+            push_op("llm", "api_key", true, EditOp::Remove);
+        }
+    } else if base.is_some() && llm_endpoint_changed && config.llm.api_key.is_none() {
+        push_op("llm", "api_key", true, EditOp::Remove);
     }
-    push("security", "osc52", config.osc52 != b.osc52, quote(config.osc52.as_str()));
+    push_op("security", "osc52", no_base || config.osc52 != b.osc52, EditOp::Set(quote(config.osc52.as_str())));
     if config.agents.dock_cols != 0 || b.agents.dock_cols != 0 {
-        push("agents", "dock_cols", config.agents.dock_cols != b.agents.dock_cols, config.agents.dock_cols.to_string());
+        push_op("agents", "dock_cols", no_base || config.agents.dock_cols != b.agents.dock_cols, EditOp::Set(config.agents.dock_cols.to_string()));
     }
     edits
 }
@@ -231,8 +281,23 @@ fn managed_edits(config: &Config, base: Option<&Config>) -> Vec<Edit> {
 /// existing keys in place instead of leaving a shadowed duplicate behind.
 fn fallback_sections(section: &str, key: &str) -> &'static [&'static str] {
     match (section, key) {
-        ("general", "effect" | "effect_intensity" | "startup_animation" | "scrollback_lines" | "copy_on_select" | "scroll_on_input") => &[""],
+        (
+            "general",
+            "effect"
+            | "effect_intensity"
+            | "startup_animation"
+            | "restore_session"
+            | "check_updates"
+            | "scrollback_lines"
+            | "notify_after_secs"
+            | "copy_on_select"
+            | "scroll_on_input"
+            | "bold_is_bright"
+            | "renderer"
+            | "font_ligatures",
+        ) => &[""],
         ("input", "option_as_meta" | "shift_enter") => &["general", ""],
+        ("security", "osc52") => &["general", ""],
         _ => &[],
     }
 }
@@ -258,61 +323,150 @@ fn comment_start(line: &str) -> Option<usize> {
     None
 }
 
+fn strip_comment(line: &str) -> &str {
+    match comment_start(line) {
+        Some(i) => &line[..i],
+        None => line,
+    }
+}
+
 fn header_name(line: &str) -> Option<String> {
-    let l = line.trim_start_matches('\u{feff}');
-    let l = match comment_start(l) { Some(i) => &l[..i], None => l }.trim();
+    let l = strip_comment(line.trim_start_matches('\u{feff}')).trim();
     if l.starts_with('[') && l.ends_with(']') {
-        Some(l.trim_matches(|c| c == '[' || c == ']').trim().to_string())
+        Some(l[1..l.len() - 1].trim().to_string())
     } else {
         None
     }
 }
 
-fn line_key(line: &str) -> Option<&str> {
-    let l = line.trim_start_matches('\u{feff}').trim_start();
-    if l.starts_with('#') || l.starts_with('[') { return None; }
-    let (k, _) = l.split_once('=')?;
-    Some(k.trim())
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SectionBlock {
+    name: String,
+    body_start: usize,
+    last_key_end: Option<usize>,
 }
 
-/// Line range `[start, end)` of the *body* of `section` (first occurrence;
-/// `""` = the top level before any header), and the line of `key` within it.
-fn locate(lines: &[String], section: &str, key: &str) -> Option<(usize, usize, Option<usize>)> {
-    let (start, mut cur_ok) = if section.is_empty() { (0, true) } else { (usize::MAX, false) };
-    let mut start = start;
-    let mut end = lines.len();
-    let mut hit = None;
-    for (i, l) in lines.iter().enumerate() {
-        if let Some(h) = header_name(l) {
-            if cur_ok {
-                end = i;
-                break;
-            }
-            if start == usize::MAX && h == section {
-                start = i + 1;
-                cur_ok = true;
-            }
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct KeyStmt {
+    section: String,
+    key: String,
+    written_key: String,
+    start_line: usize,
+    end_line: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SectionLoc {
+    insert_at: usize,
+    hit: Option<KeyStmt>,
+}
+
+/// Scan `lines` statement-by-statement, tracking multi-line `[ ... ]` array
+/// bracket depth so continuation lines are never mistaken for `[section]`
+/// headers or `key = value` assignments.
+fn scan_toml(lines: &[String]) -> (Vec<SectionBlock>, Vec<KeyStmt>) {
+    let mut blocks = vec![SectionBlock {
+        name: String::new(),
+        body_start: 0,
+        last_key_end: None,
+    }];
+    let mut stmts = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let raw = lines[i].trim_start_matches('\u{feff}');
+        let clean = strip_comment(raw).trim();
+        if clean.is_empty() {
+            i += 1;
             continue;
         }
-        if cur_ok && hit.is_none() && line_key(l) == Some(key) {
-            hit = Some(i);
+        if let Some(h) = header_name(raw) {
+            blocks.push(SectionBlock {
+                name: h,
+                body_start: i + 1,
+                last_key_end: None,
+            });
+            i += 1;
+            continue;
         }
+        if let Some((raw_k, raw_v)) = clean.split_once('=') {
+            let written_key = raw_k.trim().to_string();
+            let cur_sec = blocks.last().map_or("", |b| b.name.as_str());
+            let (sec, key) = if cur_sec.is_empty() {
+                if let Some((s, k)) = written_key.split_once('.') {
+                    (s.trim().to_string(), k.trim().to_string())
+                } else {
+                    (String::new(), written_key.clone())
+                }
+            } else {
+                (cur_sec.to_string(), written_key.clone())
+            };
+
+            let val_trimmed = raw_v.trim();
+            let mut end_line = i;
+            if val_trimmed.starts_with('[') {
+                let mut depth = bracket_delta(val_trimmed);
+                while depth > 0 && end_line + 1 < lines.len() {
+                    end_line += 1;
+                    let next_raw = lines[end_line].trim_start_matches('\u{feff}');
+                    let next_clean = strip_comment(next_raw).trim();
+                    if next_clean.is_empty() {
+                        continue;
+                    }
+                    depth += bracket_delta(next_clean);
+                }
+            }
+            if let Some(cur_block) = blocks.last_mut() {
+                cur_block.last_key_end = Some(end_line + 1);
+            }
+            stmts.push(KeyStmt {
+                section: sec,
+                key,
+                written_key,
+                start_line: i,
+                end_line,
+            });
+            i = end_line + 1;
+            continue;
+        }
+        i += 1;
     }
-    if start == usize::MAX { None } else { Some((start, end, hit)) }
+    (blocks, stmts)
 }
 
-/// Set `[section] key = literal` in `text`, editing the line in place when the
-/// key exists (keeping indentation and the trailing comment) and inserting it
-/// at the end of its section otherwise.
+/// Locate the effective section block (last occurrence) and key statement
+/// (last occurrence, matching `parse_toml`'s last-write-wins semantics).
+fn locate(lines: &[String], section: &str, key: &str) -> Option<SectionLoc> {
+    let (blocks, stmts) = scan_toml(lines);
+    let hit = stmts
+        .iter()
+        .rfind(|s| s.section == section && s.key == key)
+        .cloned();
+    if let Some(block) = blocks.iter().rfind(|b| b.name == section) {
+        Some(SectionLoc {
+            insert_at: block.last_key_end.unwrap_or(block.body_start),
+            hit,
+        })
+    } else {
+        hit.map(|h| SectionLoc {
+            insert_at: h.end_line + 1,
+            hit: Some(h),
+        })
+    }
+}
+
+/// Set `[section] key = literal` in `text`, replacing the full existing
+/// statement span (`start_line..=end_line`, including multi-line arrays) when
+/// the key exists (keeping indentation and any trailing comment) and inserting
+/// after the `end_line` of the section's last key otherwise.
 fn set_key(text: &str, section: &str, key: &str, literal: &str) -> String {
     let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let mut lines: Vec<String> = text.lines().map(String::from).collect();
 
     let mut loc = locate(&lines, section, key);
-    if loc.as_ref().is_none_or(|l| l.2.is_none()) {
+    if loc.as_ref().is_none_or(|l| l.hit.is_none()) {
         for &alt in fallback_sections(section, key) {
             if let Some(found) = locate(&lines, alt, key) {
-                if found.2.is_some() {
+                if found.hit.is_some() {
                     loc = Some(found);
                     break;
                 }
@@ -321,27 +475,28 @@ fn set_key(text: &str, section: &str, key: &str, literal: &str) -> String {
     }
 
     match loc {
-        Some((_, _, Some(i))) => {
-            let old = lines[i].clone();
-            let bom = if old.starts_with('\u{feff}') { "\u{feff}" } else { "" };
-            let body = old.trim_start_matches('\u{feff}');
-            let indent = &body[..body.len() - body.trim_start().len()];
-            let trailing = match comment_start(body) {
+        Some(SectionLoc { hit: Some(stmt), .. }) => {
+            let first = &lines[stmt.start_line];
+            let bom = if stmt.start_line == 0 && first.starts_with('\u{feff}') { "\u{feff}" } else { "" };
+            let first_body = first.trim_start_matches('\u{feff}');
+            let indent = first_body[..first_body.len() - first_body.trim_start().len()].to_string();
+            let last_body = lines[stmt.end_line].trim_start_matches('\u{feff}');
+            let trailing = match comment_start(last_body) {
                 Some(ci) => {
-                    let ws = body[..ci].len() - body[..ci].trim_end().len();
-                    body[ci - ws..].to_string()
+                    let ws = last_body[..ci].len() - last_body[..ci].trim_end().len();
+                    last_body[ci - ws..].to_string()
                 }
                 None => String::new(),
             };
-            lines[i] = format!("{bom}{indent}{key} = {literal}{trailing}");
+            let formatted = format!("{bom}{indent}{} = {literal}{trailing}", stmt.written_key);
+            let replacement: Vec<String> = formatted
+                .split('\n')
+                .map(|s| s.trim_end_matches('\r').to_string())
+                .collect();
+            lines.splice(stmt.start_line..=stmt.end_line, replacement);
         }
-        Some((start, end, None)) => {
-            // After the last key/value line of the section (or its header).
-            let mut at = start;
-            for (j, line) in lines.iter().enumerate().take(end).skip(start) {
-                if line_key(line).is_some() { at = j + 1; }
-            }
-            lines.insert(at, format!("{key} = {literal}"));
+        Some(SectionLoc { insert_at, hit: None, .. }) => {
+            lines.insert(insert_at, format!("{key} = {literal}"));
         }
         None => {
             if lines.last().is_some_and(|l| !l.trim().is_empty()) { lines.push(String::new()); }
@@ -351,6 +506,40 @@ fn set_key(text: &str, section: &str, key: &str, literal: &str) -> String {
     }
     let mut out = lines.join(nl);
     out.push_str(nl);
+    out
+}
+
+/// Remove every occurrence of `[section] key = ...` (including multi-line array
+/// values and top-level `section.key = ...` dotted entries) from `text`.
+fn remove_key(text: &str, section: &str, key: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let had_trailing_nl = text.ends_with('\n');
+    let had_bom = text.starts_with('\u{feff}');
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    let (_, stmts) = scan_toml(&lines);
+    let matches: Vec<KeyStmt> = stmts
+        .into_iter()
+        .filter(|s| s.section == section && s.key == key)
+        .collect();
+    if matches.is_empty() {
+        return text.to_string();
+    }
+    for stmt in matches.into_iter().rev() {
+        lines.drain(stmt.start_line..=stmt.end_line);
+    }
+    if lines.is_empty() {
+        return if had_bom { "\u{feff}".to_string() } else { String::new() };
+    }
+    if had_bom && !lines[0].starts_with('\u{feff}') {
+        lines[0].insert(0, '\u{feff}');
+    }
+    let mut out = lines.join(nl);
+    if had_trailing_nl {
+        out.push_str(nl);
+    }
     out
 }
 
@@ -561,7 +750,10 @@ fn parse_toml_config(content: &str) -> Config {
         config.ai_nl_hash = v != 0;
     }
 
-    if let Some(v) = get_str(&map, "security", "osc52") {
+    if let Some(v) = get_str(&map, "security", "osc52")
+        .or_else(|| get_str(&map, "general", "osc52"))
+        .or_else(|| get_str(&map, "", "osc52"))
+    {
         match Osc52Policy::parse(&v) {
             Some(p) => config.osc52 = p,
             None => log::warn!("Unknown [security] osc52 '{v}' (valid: write-only, allow, deny)"),
@@ -855,14 +1047,43 @@ fn unescape(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     let mut it = s.chars();
     while let Some(c) = it.next() {
-        if c != '\\' { o.push(c); continue; }
+        if c != '\\' {
+            o.push(c);
+            continue;
+        }
         match it.next() {
+            Some('b') => o.push('\u{0008}'),
+            Some('f') => o.push('\u{000c}'),
             Some('n') => o.push('\n'),
             Some('t') => o.push('\t'),
             Some('r') => o.push('\r'),
             Some('"') => o.push('"'),
             Some('\\') => o.push('\\'),
-            Some(other) => { o.push('\\'); o.push(other); }
+            Some(tag @ ('u' | 'U')) => {
+                let need = if tag == 'u' { 4 } else { 8 };
+                let mut hex = String::with_capacity(need);
+                for _ in 0..need {
+                    match it.next() {
+                        Some(h) => hex.push(h),
+                        None => break,
+                    }
+                }
+                if hex.len() == need {
+                    if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                        if let Some(ch) = char::from_u32(code) {
+                            o.push(ch);
+                            continue;
+                        }
+                    }
+                }
+                o.push('\\');
+                o.push(tag);
+                o.push_str(&hex);
+            }
+            Some(other) => {
+                o.push('\\');
+                o.push(other);
+            }
             None => o.push('\\'),
         }
     }
@@ -1386,5 +1607,155 @@ binary = "fake-agy"
         assert_eq!(back.input.option_as_meta, OptionAsMeta::Both);
         assert_eq!(back.input.shift_enter, ShiftEnter::CsiU);
         assert!(compute_saved(Some(&out), &c).is_none(), "second save must be a no-op");
+    }
+
+    #[test]
+    fn multiline_arrays_do_not_confuse_locate_set_key_or_remove_key() {
+        let src = r#"[agents]
+approval_patterns = [
+  "[general]",
+  "font_size = 99",
+  ["[security]", "osc52 = \"allow\""],
+] # keep trailing comment
+"#;
+        // 1. Appending a new key to [agents] inserts AFTER the closing `]`, never inside `[ ... ]`.
+        let with_dock = set_key(src, "agents", "dock_cols", "36");
+        assert!(
+            with_dock.contains("] # keep trailing comment\ndock_cols = 36\n"),
+            "new key must insert after multiline array end:\n{with_dock}"
+        );
+        let parsed = parse_toml_config(&with_dock);
+        assert_eq!(parsed.agents.dock_cols, 36);
+        assert_eq!(parsed.font_size, Config::default().font_size);
+
+        // 2. Setting [general] font_size does NOT match `"font_size = 99"` inside the array.
+        let with_fs = set_key(&with_dock, "general", "font_size", "20.0");
+        assert!(with_fs.contains("\"font_size = 99\","), "{with_fs}");
+        assert!(with_fs.contains("[general]\nfont_size = 20.0\n"), "{with_fs}");
+        assert_eq!(parse_toml_config(&with_fs).font_size, 20.0);
+
+        // 3. Replacing the multiline array key replaces start_line..=end_line without orphans.
+        let replaced = set_key(&with_fs, "agents", "approval_patterns", "[\"confirm?\"]");
+        assert!(
+            replaced.contains("approval_patterns = [\"confirm?\"] # keep trailing comment\n"),
+            "multiline replacement should preserve closing trailing comment and leave no orphans:\n{replaced}"
+        );
+        assert!(!replaced.contains("\"font_size = 99\""));
+        assert_eq!(
+            parse_toml_config(&replaced).agents.approval_patterns,
+            vec!["confirm?".to_string()]
+        );
+
+        // 4. remove_key deletes a multiline array span completely.
+        let removed = remove_key(src, "agents", "approval_patterns");
+        assert_eq!(removed, "[agents]\n");
+    }
+
+    #[test]
+    fn duplicate_sections_and_keys_match_last_occurrence_wins() {
+        let src = "[general]\nfont_size = 12.0\nfont_size = 14.0\n\n[custom]\nx = 1\n\n[general]\ntheme = \"nord\"\n";
+        assert_eq!(parse_toml_config(src).font_size, 14.0);
+
+        let mut c = parse_toml_config(src);
+        c.font_size = 22.0;
+        c.opacity = 0.75;
+        let out = compute_saved(Some(src), &c).expect("diff");
+        // Second `font_size` updated so reload sees 22.0; new `opacity` appended to last `[general]`.
+        let back = parse_toml_config(&out);
+        assert_eq!(back.font_size, 22.0, "last duplicate key must be updated:\n{out}");
+        assert!((back.opacity - 0.75).abs() < 1e-6);
+        assert!(
+            out.ends_with("[general]\ntheme = \"nord\"\nopacity = 0.75\n"),
+            "new key should append to the last matching section:\n{out}"
+        );
+    }
+
+    #[test]
+    fn switching_cloud_llm_to_local_without_api_key_removes_stale_api_key() {
+        let existing = "[general]\ntheme = \"rift-neon\"\n\n[llm]\nprovider = \"openai\"\nmodel = \"gpt-4o\"\napi_url = \"https://api.openai.com\"\napi_key = \"sk-cloud-secret\"\n";
+        let mut c = parse_toml_config(existing);
+        assert_eq!(c.llm.api_key.as_deref(), Some("sk-cloud-secret"));
+
+        // Simulate switching to a local server via model picker (`api_key: None`).
+        c.llm.provider = "openai-compatible-local".into();
+        c.llm.model = "qwen2.5-coder".into();
+        c.llm.api_url = "http://127.0.0.1:8080".into();
+        c.llm.api_key = None;
+        c.llm_persist = true;
+
+        let out = compute_saved(Some(existing), &c).expect("diff");
+        assert!(!out.contains("sk-cloud-secret"), "stale cloud key leaked:\n{out}");
+        assert!(!out.contains("api_key"), "stale api_key line must be removed:\n{out}");
+        assert!(out.contains("api_url = \"http://127.0.0.1:8080\""), "{out}");
+
+        let raw_map = parse_toml(&out);
+        assert!(get_str(&raw_map, "llm", "api_key").is_none());
+        let reloaded = parse_toml_config(&out);
+        assert_eq!(reloaded.llm.api_url, "http://127.0.0.1:8080");
+        assert_ne!(reloaded.llm.api_key.as_deref(), Some("sk-cloud-secret"));
+    }
+
+    #[test]
+    fn unescape_and_quote_handle_unicode_and_control_characters() {
+        assert_eq!(
+            unescape(r"a\bb\fc\u0041\u4e2d\U0001F680z"),
+            "a\u{0008}b\u{000c}cA中🚀z"
+        );
+        // Malformed / surrogate escapes never panic and preserve raw text.
+        assert_eq!(unescape(r"\u12"), r"\u12");
+        assert_eq!(unescape(r"\uZZZZ"), r"\uZZZZ");
+        assert_eq!(unescape(r"\uD800"), r"\uD800");
+        assert_eq!(unescape(r"\U00110000"), r"\U00110000");
+
+        let raw = "bell:\x07 bs:\x08 ff:\x0c esc:\x1b nul:\x00 del:\x7f nl:\n tab:\t";
+        let q = quote(raw);
+        assert!(q.contains("\\u0007") && q.contains("\\u0008") && q.contains("\\u000c"));
+        assert!(q.contains("\\u001b") && q.contains("\\u0000") && q.contains("\\u007f"));
+        assert!(!q.chars().any(|c| (c as u32) < 0x20 || c == '\u{007f}'));
+        let map = parse_toml(&format!("[general]\nfont_family = {q}\n"));
+        assert_eq!(get_str(&map, "general", "font_family").as_deref(), Some(raw));
+    }
+
+    #[test]
+    fn fallback_sections_edit_existing_keys_in_place_without_shadowing() {
+        let src = "\
+restore_session = true
+check_updates = false
+bold_is_bright = false
+renderer = \"auto\"
+font_ligatures = false
+notify_after_secs = 10.0
+
+[general]
+theme = \"rift-neon\"
+osc52 = \"write-only\"
+";
+        let mut c = parse_toml_config(src);
+        c.restore_session = false;
+        c.check_updates = true;
+        c.bold_is_bright = true;
+        c.renderer = RendererMode::Cpu;
+        c.font_ligatures = Some(true);
+        c.notify_after_secs = 25.0;
+        c.osc52 = Osc52Policy::Deny;
+
+        let out = compute_saved(Some(src), &c).expect("diff");
+        assert!(!out.contains("[security]"), "osc52 in [general] should edit in place:\n{out}");
+        assert_eq!(out.matches("restore_session").count(), 1, "{out}");
+        assert_eq!(out.matches("check_updates").count(), 1, "{out}");
+        assert_eq!(out.matches("bold_is_bright").count(), 1, "{out}");
+        assert_eq!(out.matches("renderer").count(), 1, "{out}");
+        assert_eq!(out.matches("font_ligatures").count(), 1, "{out}");
+        assert_eq!(out.matches("notify_after_secs").count(), 1, "{out}");
+        assert_eq!(out.matches("osc52").count(), 1, "{out}");
+
+        let back = parse_toml_config(&out);
+        assert!(!back.restore_session);
+        assert!(back.check_updates);
+        assert!(back.bold_is_bright);
+        assert_eq!(back.renderer, RendererMode::Cpu);
+        assert_eq!(back.font_ligatures, Some(true));
+        assert_eq!(back.notify_after_secs, 25.0);
+        assert_eq!(back.osc52, Osc52Policy::Deny);
     }
 }

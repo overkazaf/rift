@@ -155,6 +155,10 @@ impl Stage {
     pub fn new(w: usize, h: usize, font_path: &str, font_px: f32, theme: Theme) -> Self {
         let mut renderer = Renderer::new(font_path, font_px, theme);
         renderer.opacity = 1.0;
+        if font_px >= 20.0 {
+            renderer.set_scale_factor(2.0);
+            renderer.tab_bar_pad = 32;
+        }
         let (cw, ch) = (renderer.cell_width(), renderer.cell_height());
         let wm = WindowManager::headless((w / cw).max(20), (h / ch).max(5));
         Self {
@@ -193,7 +197,7 @@ impl Stage {
     }
 
     pub fn tab_bar_h(&self) -> usize {
-        self.renderer.cell_height() + 16
+        self.renderer.cell_height() + self.renderer.tab_bar_pad
     }
 
     pub fn hud_h(&self) -> usize {

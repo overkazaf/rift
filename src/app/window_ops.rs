@@ -163,10 +163,13 @@ impl App {
     /// Repaint every window (used when something global changed: theme,
     /// which window owns the global overlays, ...).
     pub fn request_redraw_all(&mut self) {
+        let now = std::time::Instant::now();
         for ws in self.all_window_states_mut() {
             ws.needs_render = true;
-            if let Some(w) = &ws.window {
-                w.request_redraw();
+            if !ws.occluded && ws.sched.unavailable_deadline(now).is_none() {
+                if let Some(w) = &ws.window {
+                    w.request_redraw();
+                }
             }
         }
     }
@@ -198,6 +201,17 @@ pub fn wm_in<'a>(active: &'a WindowState, parked: &'a std::collections::HashMap<
 pub fn note_focused(app: &mut App, id: WinId) {
     let changed = app.windows.focused() != Some(id);
     app.windows.focus(id);
+    for ws in app.all_window_states_mut() {
+        let is_focused = ws.id == id;
+        if ws.window_focused != is_focused {
+            ws.window_focused = is_focused;
+            ws.renderer.set_window_focused(is_focused);
+            ws.needs_render = true;
+        }
+        if !is_focused {
+            ws.modifiers = winit::keyboard::ModifiersState::empty();
+        }
+    }
     if changed {
         // Global overlays (review, MCP activity, workflows ...) follow the focus.
         app.request_redraw_all();
@@ -264,6 +278,22 @@ pub fn close_prompt(n: usize) -> String {
 
 // ── closing ─────────────────────────────────────────────────────────────
 
+pub(crate) fn has_close_window_confirm(
+    confirm: &crate::ui::confirm::ConfirmModal,
+    id: WinId,
+) -> bool {
+    confirm.has_action(|a| {
+        matches!(
+            a,
+            crate::ui::confirm::ConfirmAction::CloseWindow { win, .. } if *win == id
+        ) || matches!(a, crate::ui::confirm::ConfirmAction::Quit)
+    })
+}
+
+pub(crate) fn has_quit_confirm(confirm: &crate::ui::confirm::ConfirmModal) -> bool {
+    confirm.has_action(|a| matches!(a, crate::ui::confirm::ConfirmAction::Quit))
+}
+
 /// Ask for window `id` to be closed. With `confirm`, a window that still has
 /// running processes first shows a confirmation in that window. Closing is
 /// deferred until the current event handler returns (see [`flush_closes`]).
@@ -277,8 +307,15 @@ pub fn request_close(app: &mut App, id: WinId, confirm: bool, save_if_last: bool
     if confirm {
         let n = app.wm_of_win(id).map_or(0, |wm| window_running_processes(wm, &app.agents));
         if n > 0 {
+            if app.all_window_states().any(|ws| has_quit_confirm(&ws.confirm)) {
+                app.activate_focused();
+                app.request_redraw();
+                return;
+            }
             app.with_window(id, |app| {
-                crate::ui::confirm::show_close_window(app, id, n, save_if_last);
+                if !has_close_window_confirm(&app.win.confirm, id) {
+                    crate::ui::confirm::show_close_window(app, id, n, save_if_last);
+                }
             });
             app.focus_window(id);
             return;
@@ -291,6 +328,10 @@ pub fn request_close(app: &mut App, id: WinId, confirm: bool, save_if_last: bool
 
 /// The close button of the active window.
 pub fn request_close_active(app: &mut App, event_loop: &ActiveEventLoop) {
+    if super::overlays::active_strict_blocking(app).is_some() {
+        app.request_redraw();
+        return;
+    }
     request_close(app, app.win.id, true, true);
     flush_closes(app, event_loop);
 }
@@ -311,7 +352,15 @@ pub fn close_active_pane(app: &mut App) {
     }
     let running = pane_has_running_process(app.win.wm.active_pane(), &app.agents);
     if running {
-        crate::ui::confirm::show_close_pane(app, tab_idx, pane_idx);
+        if !app.win.confirm.has_action(|a| {
+            matches!(
+                a,
+                crate::ui::confirm::ConfirmAction::ClosePane { tab, pane }
+                    if *tab == tab_idx && *pane == pane_idx
+            )
+        }) {
+            crate::ui::confirm::show_close_pane(app, tab_idx, pane_idx);
+        }
         app.request_redraw();
     } else {
         force_close_pane(app, tab_idx, pane_idx);
@@ -382,9 +431,17 @@ fn close_now(app: &mut App, event_loop: &ActiveEventLoop, id: WinId, save_if_las
 /// Quit requested via Cmd+Q or "Quit rift" menu item: check running processes
 /// across all windows first and confirm before tearing down active jobs.
 pub fn request_quit(app: &mut App, event_loop: &ActiveEventLoop) {
+    app.activate_focused();
+    if super::overlays::active_strict_blocking(app).is_some() {
+        app.request_redraw();
+        return;
+    }
+    if app.all_window_states().any(|ws| has_quit_confirm(&ws.confirm)) {
+        app.request_redraw();
+        return;
+    }
     let running = all_running_processes(app);
     if running > 0 {
-        app.activate_focused();
         crate::ui::confirm::show_quit(app, running, app.windows.len());
         app.request_redraw();
     } else {
@@ -628,5 +685,38 @@ mod tests {
     fn inert_panes_are_not_running_processes() {
         let wm = WindowManager::headless(80, 24);
         assert_eq!(running_processes(&wm), 0);
+    }
+
+    #[test]
+    fn confirm_deduplication_matches_close_window_and_quit() {
+        use crate::ui::confirm::{ConfirmAction, ConfirmModal, ConfirmRequest};
+        use crate::ui::kit::Tone;
+
+        let make_req = |action: ConfirmAction| ConfirmRequest {
+            title: "Confirm".into(),
+            badge: None,
+            lines: vec!["line".into()],
+            buttons: vec!["OK".into(), "Cancel".into()],
+            default_sel: 1,
+            esc_choice: Some(1),
+            tone: Tone::Warning,
+            action,
+        };
+
+        let mut modal = ConfirmModal::new();
+        assert!(!has_close_window_confirm(&modal, 1));
+        assert!(!has_quit_confirm(&modal));
+
+        modal.push(make_req(ConfirmAction::CloseWindow { win: 1, save_if_last: true }));
+        assert!(has_close_window_confirm(&modal, 1));
+        assert!(!has_close_window_confirm(&modal, 2));
+        assert!(!has_quit_confirm(&modal));
+
+        let mut quit_modal = ConfirmModal::new();
+        quit_modal.push(make_req(ConfirmAction::Quit));
+        assert!(has_quit_confirm(&quit_modal));
+        // An active Quit prompt also suppresses per-window CloseWindow prompts.
+        assert!(has_close_window_confirm(&quit_modal, 1));
+        assert!(has_close_window_confirm(&quit_modal, 2));
     }
 }

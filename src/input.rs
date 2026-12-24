@@ -910,22 +910,34 @@ fn encode_kitty(i: &KeyInput, o: &EncodeOpts) -> Option<Vec<u8>> {
         }
     }
 
-    // Text-producing keys (including Space).
+    // Text-producing keys (including Space, dead-key compositions, and multi-char IME commits).
     let mods = Mods { alt: meta, ..i.mods };
     let bits = mods.bits();
-    let code_char = base_char(i)?;
 
-    if !all {
-        // Disambiguate only: plain / shifted / composed text stays text.
-        if mods.ctrl || mods.sup || mods.alt {
-            // fallthrough to CSI u
-        } else {
-            if release {
-                return None;
-            }
-            return text_of(i).map(|t| t.into_bytes());
+    if !all && !(mods.ctrl || mods.sup || mods.alt) {
+        // Disambiguate only: plain / shifted / composed text stays text,
+        // even when `base_char(i)` is `None` (multi-char or dead-key commit).
+        if release {
+            return None;
         }
+        return text_of(i).map(|t| t.into_bytes());
     }
+
+    let Some(code_char) = base_char(i) else {
+        if let Some(kp) = kitty_keypad_code(i) {
+            return Some(csi_u(kp, None, bits, ev, None));
+        }
+        if all && !release && !(mods.ctrl || mods.sup || mods.alt) {
+            let t = text_of(i)?;
+            if text_on {
+                // Kitty spec ("Text as code points"): keycode 0 carries
+                // associated text codepoints for synthetic/composed text events.
+                return Some(csi_u(0, None, bits, ev, Some(&t)));
+            }
+            return Some(t.into_bytes());
+        }
+        return None;
+    };
 
     // Keypad keys have their own code points when everything is reported.
     let code = if all { kitty_keypad_code(i).unwrap_or(code_char as u32) } else { code_char as u32 };
@@ -1408,5 +1420,32 @@ mod tests {
             Some(b"\x1b[<4;3;2m".to_vec())
         );
         assert_eq!(tr.pressed(), None);
+    }
+
+    #[test]
+    fn kitty_preserves_multichar_and_dead_key_text_events() {
+        // Composed dead-key / IME event with multiple codepoints and `base: None`.
+        let composed = KeyInput {
+            key: Key::Character("e\u{0301}".into()),
+            base: None,
+            base_layout: None,
+            text: Some("e\u{0301}".into()),
+            location: KeyLocation::Standard,
+            state: EventType::Press,
+            mods: Mods::default(),
+            alt_side: AltSide::Unknown,
+        };
+
+        // Flag 1 (disambiguate): plain text bytes must be emitted, not dropped.
+        assert_eq!(encode(&composed, &kopts(1)), Some("e\u{0301}".as_bytes().to_vec()));
+        // Release in disambiguate+events mode emits nothing for plain text.
+        assert_eq!(encode(&ev(composed.clone(), EventType::Release), &kopts(1 | 2)), None);
+
+        // Flag 1 | 8 (report_all_keys without associated text): falls back to raw UTF-8 text.
+        assert_eq!(encode(&composed, &kopts(1 | 8)), Some("e\u{0301}".as_bytes().to_vec()));
+        assert_eq!(encode(&ev(composed.clone(), EventType::Release), &kopts(1 | 2 | 8)), None);
+
+        // Flag 1 | 8 | 16 (report_all_keys + associated text): keycode 0 + codepoints ('e'=101, '\u{0301}'=769).
+        assert_eq!(enc(&composed, &kopts(1 | 8 | 16)), "\\e[0;;101:769u");
     }
 }

@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 
 use crate::ai::chat::json::{quote, Json};
-use crate::tools::session::{rift_dir, write_atomic};
+#[cfg(test)]
+use crate::tools::session::write_atomic;
+use crate::tools::session::{rift_dir, write_atomic_mode};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snippet {
@@ -76,7 +78,7 @@ impl SnippetManager {
 
     fn save(&self) {
         let json = encode_snippets_json(&self.snippets);
-        if let Err(e) = write_atomic(&self.file_path, json.as_bytes()) {
+        if let Err(e) = write_atomic_mode(&self.file_path, json.as_bytes(), 0o600) {
             log::warn!("Failed to save snippets {}: {e}", self.file_path.display());
         }
     }
@@ -193,6 +195,12 @@ mod tests {
             description: String::new(),
         });
         assert!(primary.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&primary).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "snippets.json must always be 0600, got {mode:o}");
+        }
 
         let reloaded = SnippetManager::with_paths(primary, None);
         assert_eq!(reloaded.list().len(), 2);

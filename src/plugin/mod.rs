@@ -259,6 +259,14 @@ impl PluginManager {
         let version = read_plugin_string(&instance, &mut store, "plugin_version")
             .unwrap_or_else(|| "0.0.0".into());
 
+        // Flush any logs emitted inside `plugin_name()` / `plugin_version()` and
+        // clear both buffers so metadata queries cannot leak bytes into hooks.
+        for msg in store.data().log_buffer.iter() {
+            log::info!("[plugin] {msg}");
+        }
+        store.data_mut().log_buffer.clear();
+        store.data_mut().output_buffer.clear();
+
         log::info!("Loaded plugin: {name} v{version} ({})", path.display());
 
         self.plugins.push(LoadedPlugin {
@@ -320,39 +328,79 @@ impl PluginManager {
 
 #[cfg(feature = "plugins")]
 fn call_data_hook(plugin: &mut LoadedPlugin, func_name: &str, data: &[u8]) -> Option<Vec<u8>> {
-    let hook = plugin.instance
+    plugin.store.data_mut().log_buffer.clear();
+    plugin.store.data_mut().output_buffer.clear();
+    if data.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let hook = plugin
+        .instance
         .get_typed_func::<(i32, i32), ()>(&mut plugin.store, func_name)
         .ok()?;
 
     // Allocate guest memory via exported malloc
-    let malloc = plugin.instance
+    let malloc = plugin
+        .instance
         .get_typed_func::<i32, i32>(&mut plugin.store, "malloc")
         .ok()?;
 
     let len = i32::try_from(data.len()).ok()?;
     let _ = plugin.store.set_fuel(DEFAULT_CALL_FUEL);
-    let ptr = malloc.call(&mut plugin.store, len).ok()?;
-    if ptr <= 0 {
+    let ptr = match malloc.call(&mut plugin.store, len) {
+        Ok(p) if p > 0 => p,
+        _ => {
+            plugin.store.data_mut().log_buffer.clear();
+            plugin.store.data_mut().output_buffer.clear();
+            return None;
+        }
+    };
+    // Discard any unexpected host writes performed inside `malloc`.
+    plugin.store.data_mut().log_buffer.clear();
+    plugin.store.data_mut().output_buffer.clear();
+
+    // Write data to guest memory (checked bounds; never panic on bogus guest ptr)
+    let copied = (|| -> Option<()> {
+        let memory = plugin.instance.get_memory(&mut plugin.store, "memory")?;
+        let mem_bytes = memory.data_mut(&mut plugin.store);
+        let range = checked_guest_range(ptr, len, mem_bytes.len())?;
+        mem_bytes.get_mut(range)?.copy_from_slice(data);
+        Some(())
+    })();
+    if copied.is_none() {
+        if let Ok(free) = plugin.instance.get_typed_func::<(i32, i32), ()>(&mut plugin.store, "free") {
+            let _ = plugin.store.set_fuel(DEFAULT_CALL_FUEL);
+            let _ = free.call(&mut plugin.store, (ptr, len));
+        }
+        plugin.store.data_mut().log_buffer.clear();
+        plugin.store.data_mut().output_buffer.clear();
         return None;
     }
 
-    // Write data to guest memory (checked bounds; never panic on bogus guest ptr)
-    let memory = plugin.instance.get_memory(&mut plugin.store, "memory")?;
-    let mem_bytes = memory.data_mut(&mut plugin.store);
-    let range = checked_guest_range(ptr, len, mem_bytes.len())?;
-    mem_bytes.get_mut(range)?.copy_from_slice(data);
-
     // Call the hook with a fresh fuel budget
     let _ = plugin.store.set_fuel(DEFAULT_CALL_FUEL);
-    if let Err(e) = hook.call(&mut plugin.store, (ptr, len)) {
-        log::warn!("[plugin] {func_name} error: {e}");
-    }
+    let hook_ok = match hook.call(&mut plugin.store, (ptr, len)) {
+        Ok(()) => true,
+        Err(e) => {
+            log::warn!("[plugin] {func_name} error: {e}");
+            false
+        }
+    };
+
+    // Drain output buffer before calling `free` (discarding partial output if the hook trapped).
+    let output = if hook_ok {
+        std::mem::take(&mut plugin.store.data_mut().output_buffer)
+    } else {
+        plugin.store.data_mut().output_buffer.clear();
+        Vec::new()
+    };
 
     // Free guest memory
     if let Ok(free) = plugin.instance.get_typed_func::<(i32, i32), ()>(&mut plugin.store, "free") {
         let _ = plugin.store.set_fuel(DEFAULT_CALL_FUEL);
         let _ = free.call(&mut plugin.store, (ptr, len));
     }
+    plugin.store.data_mut().output_buffer.clear();
 
     // Flush logs
     for msg in plugin.store.data().log_buffer.iter() {
@@ -360,8 +408,6 @@ fn call_data_hook(plugin: &mut LoadedPlugin, func_name: &str, data: &[u8]) -> Op
     }
     plugin.store.data_mut().log_buffer.clear();
 
-    // Drain output buffer
-    let output = std::mem::take(&mut plugin.store.data_mut().output_buffer);
     Some(output)
 }
 
@@ -427,5 +473,117 @@ mod tests {
         assert_eq!(clamp_guest_range(10..10_000_000, MAX_OUTPUT_BYTES), 10..10 + MAX_OUTPUT_BYTES);
         assert_eq!(clamp_guest_range(10..20, MAX_OUTPUT_BYTES), 10..20);
         assert_eq!(clamp_guest_range(10..100, 0), 10..10);
+    }
+
+    #[cfg(feature = "plugins")]
+    #[test]
+    fn wat_plugin_lifecycle_host_imports_fuel_metering_and_buffer_isolation() {
+        let dir = std::env::temp_dir().join(format!("rift-plugin-wat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let wat = r#"(module
+          (import "rift" "term_cols" (func $term_cols (result i32)))
+          (import "rift" "term_rows" (func $term_rows (result i32)))
+          (import "rift" "term_write" (func $term_write (param i32 i32)))
+          (import "rift" "term_log" (func $term_log (param i32 i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 16) "wat-test-plugin\00")
+          (data (i32.const 48) "1.2.3\00")
+          (data (i32.const 64) "init-ok")
+          (data (i32.const 80) "leaked-write")
+          (data (i32.const 112) "pong")
+          (func (export "init") (result i32)
+            (call $term_log (i32.const 64) (i32.const 7))
+            (call $term_write (i32.const 80) (i32.const 12))
+            (drop (call $term_rows))
+            (i32.sub (call $term_cols) (call $term_cols))
+          )
+          (func (export "plugin_name") (result i32)
+            (call $term_log (i32.const 64) (i32.const 7))
+            (call $term_write (i32.const 80) (i32.const 12))
+            (i32.const 16)
+          )
+          (func (export "plugin_version") (result i32)
+            (call $term_write (i32.const 80) (i32.const 12))
+            (i32.const 48)
+          )
+          (func (export "malloc") (param $sz i32) (result i32)
+            (if (result i32) (i32.le_s (local.get $sz) (i32.const 0))
+              (then (i32.const 0))
+              (else (i32.const 256))
+            )
+          )
+          (func (export "free") (param i32 i32))
+          (func (export "on_output") (param $ptr i32) (param $len i32)
+            (call $term_log (local.get $ptr) (local.get $len))
+            (if (i32.gt_s (local.get $len) (i32.const 0))
+              (then
+                (if (i32.eq (i32.load8_u (local.get $ptr)) (i32.const 33))
+                  (then
+                    (call $term_write (i32.const 80) (i32.const 12))
+                    (loop $inf
+                      (br $inf)
+                    )
+                  )
+                  (else
+                    (call $term_write (i32.const 112) (i32.const 4))
+                  )
+                )
+              )
+            )
+          )
+        )"#;
+        let plugin_path = dir.join("good.wat");
+        std::fs::write(&plugin_path, wat).unwrap();
+
+        let mut mgr = PluginManager::try_new().expect("fuel-metered engine");
+        mgr.load(plugin_path).expect("WAT plugin loads cleanly");
+        assert_eq!(mgr.plugin_count(), 1);
+        assert_eq!(mgr.list()[0].name, "wat-test-plugin");
+        assert_eq!(mgr.list()[0].version, "1.2.3");
+
+        mgr.update_term_state(120, 40, 5, 10);
+
+        // Empty slice short-circuits without invoking malloc(0) or leaking init/plugin_name writes.
+        assert!(mgr.on_output(b"").is_empty());
+
+        // Normal hook call echoes "pong" cleanly with zero leaked bytes from init/plugin_name.
+        assert_eq!(mgr.on_output(b"ping"), vec![b"pong".to_vec()]);
+
+        // Fuel exhaustion traps infinite loop in on_output ("!spin") and discards partial term_write.
+        assert!(mgr.on_output(b"!spin").is_empty());
+
+        // Subsequent hook call still works with fresh fuel and clean buffers.
+        assert_eq!(mgr.on_output(b"again"), vec![b"pong".to_vec()]);
+
+        // OOB malloc plugin does not panic or leak buffers.
+        let oob_wat = r#"(module
+          (memory (export "memory") 1)
+          (func (export "malloc") (param i32) (result i32) (i32.const 65530))
+          (func (export "free") (param i32 i32))
+          (func (export "on_output") (param i32 i32))
+        )"#;
+        let oob_path = dir.join("oob.wat");
+        std::fs::write(&oob_path, oob_wat).unwrap();
+        let mut oob_mgr = PluginManager::try_new().unwrap();
+        oob_mgr.load(oob_path).unwrap();
+        assert!(oob_mgr.on_output(b"0123456789abcdef").is_empty());
+
+        // Infinite loop in init() fails load with InitFailed via fuel metering.
+        let inf_init_wat = r#"(module
+          (func (export "init") (result i32)
+            (loop $inf (br $inf))
+            (i32.const 0)
+          )
+        )"#;
+        let inf_path = dir.join("inf_init.wat");
+        std::fs::write(&inf_path, inf_init_wat).unwrap();
+        assert!(matches!(
+            mgr.load(inf_path),
+            Err(PluginError::InitFailed(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

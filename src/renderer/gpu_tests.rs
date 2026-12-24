@@ -340,6 +340,32 @@ fn deleted_kitty_image_does_not_ghost_in_terminal_only_fast_path() {
 }
 
 #[test]
+fn kitty_image_clears_across_all_rows_on_scrollback_without_ghosting() {
+    let Some(mut r) = Rig::new(40, 10, &font_path(), false) else { return };
+    for i in 0..30 {
+        r.feed(format!("history line {i:02} with live text underneath\r\n").as_bytes());
+    }
+    // Place a multi-row bright magenta Kitty image over rows 2..5, cols 2..6.
+    let rgba = [255u8, 0, 255, 255].repeat(16);
+    let id = r.wm.active_pane_mut().terminal.image_store.add_image(0, 4, 4, rgba);
+    r.wm.active_pane_mut().terminal.image_store.place_image(id, 2, 2, 4, 3);
+
+    r.assert_match("kitty_live_before_scroll", TOL, FRAC);
+    assert!(r.gpu.gpu.as_ref().unwrap().pane_had_images(0));
+
+    // Scrolling back hides live-grid Kitty placements; scroll-shift reuse must
+    // not leave any image band ghosted over non-dirty/shifted UI rows.
+    r.wm.active_pane_mut().terminal.scroll_view_up(2);
+    r.assert_match("kitty_scrolled_back_no_ghost", TOL, FRAC);
+    assert!(!r.gpu.gpu.as_ref().unwrap().pane_had_images(0));
+
+    // Returning to live bottom restores the Kitty image cleanly.
+    r.wm.active_pane_mut().terminal.scroll_view_down(2);
+    r.assert_match("kitty_restored_at_live_bottom", TOL, FRAC);
+    assert!(r.gpu.gpu.as_ref().unwrap().pane_had_images(0));
+}
+
+#[test]
 fn split_panes_dim_unfocused() {
     use crate::window::tab::SplitDir;
     let Some(mut r) = Rig::new(80, 10, &font_path(), false) else { return };
@@ -493,7 +519,7 @@ fn atlas_eviction_keeps_output_correct() {
         }
         text
     };
-    for (i, base) in [0x4e00u32, 0x4f00, 0x5000, 0x4e00, 0x5000].into_iter().enumerate() {
+    for (i, base) in [0x4e00u32, 0x4f00, 0x5000, 0x5100, 0x5200, 0x4e00].into_iter().enumerate() {
         r.feed(set(base).as_bytes());
         // An eviction mid-frame asks for an immediate second frame; the pair converges.
         let _ = r.gpu_frame();

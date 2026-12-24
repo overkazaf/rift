@@ -164,8 +164,10 @@ impl SharedGpuDevice {
 
     fn build(instance: wgpu::Instance, adapter: wgpu::Adapter) -> Result<Arc<Self>, String> {
         let adapter_name = adapter.get_info().name;
+        let limits = wgpu::Limits::default().using_resolution(adapter.limits());
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("rift"),
+            required_limits: limits,
             ..Default::default()
         }))
         .map_err(|e| format!("request_device: {e}"))?;
@@ -331,6 +333,8 @@ impl SharedGpuDevice {
         width: u32,
         height: u32,
     ) -> Option<(wgpu::SurfaceConfiguration, Vec<wgpu::CompositeAlphaMode>)> {
+        let max_dim = adapter.limits().max_texture_dimension_2d.max(1);
+        let (width, height) = clamp_texture_dims(width, height, max_dim);
         let mut cfg = surface.get_default_config(adapter, width, height)?;
         let caps = surface.get_capabilities(adapter);
         // Prefer an sRGB swapchain format so Vulkan/DX12/Wayland adapters never
@@ -490,28 +494,34 @@ impl GpuCore {
         }
     }
 
+    #[inline]
+    fn max_texture_dim(&self) -> u32 {
+        self.device.limits().max_texture_dimension_2d.max(1)
+    }
+
     /// (Re)create the window-sized layer textures and the composite bind group.
     fn resize(&mut self, w: u32, h: u32) {
+        let (w, h) = clamp_texture_dims(w, h, self.max_texture_dim());
+        if (w, h) == self.size && self.term_tex.is_some() && self.ui_tex.is_some() {
+            return;
+        }
         let term = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("terminal_layer"),
             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: TEX_FORMAT,
+            format: TERM_RENDER_FORMAT,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[TERM_RENDER_FORMAT],
+            view_formats: &[],
         });
         // The composite shader blends in gamma space (like the CPU renderer),
-        // so both layers are sampled raw through their `Rgba8Unorm` views.
-        let raw_view = wgpu::TextureViewDescriptor { format: Some(TERM_RENDER_FORMAT), ..Default::default() };
-        let term_sample = term.create_view(&raw_view);
-        self.term_render_view = Some(term.create_view(&wgpu::TextureViewDescriptor {
-            format: Some(TERM_RENDER_FORMAT),
-            ..Default::default()
-        }));
+        // so both intermediate layers live directly in `Rgba8Unorm` (no
+        // cross-format view reinterpretation, keeping OpenGL/GLES happy too).
+        let term_sample = term.create_view(&Default::default());
+        self.term_render_view = Some(term.create_view(&Default::default()));
         let ui = create_texture(&self.device, w, h);
-        let ui_view = ui.create_view(&raw_view);
+        let ui_view = ui.create_view(&Default::default());
         self.comp_bg = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("comp_bg"),
             layout: &self.comp_bgl,
@@ -689,13 +699,28 @@ impl GpuCore {
 
     /// Make the UI texture match `ui` by uploading only the rows that differ
     /// from what the GPU already holds.
-    fn sync_ui(&mut self, ui: &[u32], keyed: bool, stats: &mut FrameStats) {
+    fn sync_ui(&mut self, ui: &[u32], ui_stride: usize, keyed: bool, stats: &mut FrameStats) {
         let (w, h) = (self.size.0 as usize, self.size.1 as usize);
         let Some(tex) = self.ui_tex.as_ref() else { return };
-        if ui.len() < w * h {
+        if w == 0 || h == 0 {
             return;
         }
-        let ui = &ui[..w * h];
+        let cow_ui: std::borrow::Cow<'_, [u32]> = if ui_stride == w {
+            if ui.len() < w * h {
+                return;
+            }
+            std::borrow::Cow::Borrowed(&ui[..w * h])
+        } else {
+            if ui_stride < w || ui.len() < (h - 1) * ui_stride + w {
+                return;
+            }
+            let mut packed = Vec::with_capacity(w * h);
+            for y in 0..h {
+                packed.extend_from_slice(&ui[y * ui_stride..y * ui_stride + w]);
+            }
+            std::borrow::Cow::Owned(packed)
+        };
+        let ui = cow_ui.as_ref();
         let full = !self.ui_valid || self.ui_prev.len() != w * h || self.ui_keyed != keyed;
         let mut rects: Vec<(usize, usize, usize, usize)> = Vec::new(); // x0, x1, y0, y1 (exclusive)
         if full {
@@ -767,7 +792,7 @@ impl GpuCore {
     #[allow(clippy::too_many_arguments)]
     fn render(
         &mut self,
-        mut text: Option<&mut GpuText>,
+        text: Option<&mut GpuText>,
         ui: Option<&[u32]>,
         keyed: bool,
         width: u32,
@@ -778,7 +803,38 @@ impl GpuCore {
         alpha_mode: u32,
         target: &wgpu::TextureView,
     ) -> FrameStats {
+        self.render_strided(
+            text,
+            ui,
+            width as usize,
+            keyed,
+            width,
+            height,
+            effect,
+            time,
+            opacity,
+            alpha_mode,
+            target,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_strided(
+        &mut self,
+        mut text: Option<&mut GpuText>,
+        ui: Option<&[u32]>,
+        ui_stride: usize,
+        keyed: bool,
+        width: u32,
+        height: u32,
+        effect: Option<&ActiveEffect>,
+        time: f32,
+        opacity: f32,
+        alpha_mode: u32,
+        target: &wgpu::TextureView,
+    ) -> FrameStats {
         let mut stats = FrameStats::default();
+        let (width, height) = clamp_texture_dims(width, height, self.max_texture_dim());
         if (width, height) != self.size {
             self.resize(width, height);
         }
@@ -797,7 +853,7 @@ impl GpuCore {
 
         let t1 = Instant::now();
         if let Some(pixels) = ui {
-            self.sync_ui(pixels, keyed, &mut stats);
+            self.sync_ui(pixels, ui_stride, keyed, &mut stats);
         }
         stats.t_ui = t1.elapsed();
 
@@ -969,6 +1025,19 @@ fn row_diff(a: &[u32], b: &[u32]) -> Option<(usize, usize)> {
 
 // ── Window pipeline ──
 
+#[inline]
+fn clamp_texture_dims(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
+    let lim = max_dim.max(1);
+    (w.clamp(1, lim), h.clamp(1, lim))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresentOutcome {
+    Presented,
+    Reconfigured,
+    Unavailable,
+}
+
 pub struct GpuPipeline {
     core: GpuCore,
     surface: wgpu::Surface<'static>,
@@ -1024,13 +1093,35 @@ impl GpuPipeline {
     /// opaque frame (splash / tutorial / time warp) can never be reused over
     /// the live terminal layer.
     pub fn ui_valid_for(&self, width: u32, height: u32) -> bool {
-        self.core.ui_valid && self.core.ui_keyed && self.core.size == (width, height)
+        if width == 0 || height == 0 {
+            return false;
+        }
+        let target = clamp_texture_dims(width, height, self.core.max_texture_dim());
+        self.core.ui_valid && self.core.ui_keyed && self.core.size == target
+    }
+
+    /// Legacy frame: the whole CPU buffer is the (opaque) UI layer. Used for
+    /// the startup splash and time warp. Returns the presentation outcome.
+    #[allow(dead_code)]
+    pub fn render_frame_status(
+        &mut self,
+        pixels: &[u32],
+        width: u32,
+        height: u32,
+        effect: Option<ActiveEffect>,
+        time: f32,
+    ) -> PresentOutcome {
+        self.render_scene_status(None, Some(pixels), false, width, height, effect, time, 1.0)
     }
 
     /// Legacy frame: the whole CPU buffer is the (opaque) UI layer. Used for
     /// the startup splash and time warp. Returns `true` when presented.
+    #[allow(dead_code)]
     pub fn render_frame(&mut self, pixels: &[u32], width: u32, height: u32, effect: Option<ActiveEffect>, time: f32) -> bool {
-        self.render_scene_opt(None, Some(pixels), false, width, height, effect, time, 1.0)
+        matches!(
+            self.render_frame_status(pixels, width, height, effect, time),
+            PresentOutcome::Presented
+        )
     }
 
     /// Render a frame: terminal layer from `text` (if any) under the UI layer
@@ -1050,15 +1141,11 @@ impl GpuPipeline {
         let _ = self.render_scene_opt(text, Some(ui), keyed, width, height, effect, time, opacity);
     }
 
-    /// Like [`Self::render_scene`], except `ui: None` skips UI diff/upload
-    /// completely and composites the previously uploaded UI texture over the
-    /// updated terminal layer (zero CPU scan/copy on terminal-only frames).
-    ///
-    /// Returns `true` when the frame was rendered and presented, or `false` if
-    /// skipped (e.g. `Outdated`/`Lost`/`Timeout`/`Occluded` surface) so callers
-    /// know whether `ui` was actually uploaded to the GPU texture.
-    #[allow(clippy::too_many_arguments)]
-    pub fn render_scene_opt(
+    /// Like [`Self::render_scene_opt`], returning a [`PresentOutcome`] that
+    /// distinguishes surface reconfiguration (`Outdated`/`Lost`) from temporary
+    /// unavailability (`Timeout`/`Occluded`/zero-size).
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub fn render_scene_status(
         &mut self,
         text: Option<&mut GpuText>,
         ui: Option<&[u32]>,
@@ -1068,10 +1155,14 @@ impl GpuPipeline {
         effect: Option<ActiveEffect>,
         time: f32,
         opacity: f32,
-    ) -> bool {
+    ) -> PresentOutcome {
         if width == 0 || height == 0 {
-            return false;
+            return PresentOutcome::Unavailable;
         }
+        let ui_stride = width as usize;
+        let max_dim = self.core.max_texture_dim();
+        let width = width.min(max_dim);
+        let height = height.min(max_dim);
         let (desired_alpha, alpha_kind) = self.desired_alpha_mode(opacity);
         if width != self.surface_config.width
             || height != self.surface_config.height
@@ -1087,18 +1178,20 @@ impl GpuPipeline {
             wgpu::CurrentSurfaceTexture::Suboptimal(t) => (t, true),
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&self.core.device, &self.surface_config);
-                return false;
+                return PresentOutcome::Reconfigured;
             }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return false,
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                return PresentOutcome::Unavailable;
+            }
             _ => {
                 log::error!("wgpu surface: unexpected status");
-                return false;
+                return PresentOutcome::Unavailable;
             }
         };
         let view = output.texture.create_view(&Default::default());
         let frame_start = Instant::now();
-        self.last = self.core.render(
-            text, ui, keyed, width, height, effect.as_ref(), time, opacity, alpha_kind, &view,
+        self.last = self.core.render_strided(
+            text, ui, ui_stride, keyed, width, height, effect.as_ref(), time, opacity, alpha_kind, &view,
         );
         self.core.queue.present(output);
         if suboptimal {
@@ -1108,7 +1201,32 @@ impl GpuPipeline {
         if frame_ms > 16.0 {
             log::debug!("GPU frame slow: {:.1}ms", frame_ms);
         }
-        true
+        PresentOutcome::Presented
+    }
+
+    /// Like [`Self::render_scene`], except `ui: None` skips UI diff/upload
+    /// completely and composites the previously uploaded UI texture over the
+    /// updated terminal layer (zero CPU scan/copy on terminal-only frames).
+    ///
+    /// Returns `true` when the frame was rendered and presented, or `false` if
+    /// skipped (e.g. `Outdated`/`Lost`/`Timeout`/`Occluded` surface) so callers
+    /// know whether `ui` was actually uploaded to the GPU texture.
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub fn render_scene_opt(
+        &mut self,
+        text: Option<&mut GpuText>,
+        ui: Option<&[u32]>,
+        keyed: bool,
+        width: u32,
+        height: u32,
+        effect: Option<ActiveEffect>,
+        time: f32,
+        opacity: f32,
+    ) -> bool {
+        matches!(
+            self.render_scene_status(text, ui, keyed, width, height, effect, time, opacity),
+            PresentOutcome::Presented
+        )
     }
 }
 
@@ -1196,7 +1314,13 @@ impl OffscreenGpu {
         effect: Option<ActiveEffect>,
         time: f32,
     ) -> Result<FrameStats, String> {
-        if width == 0 || height == 0 || ui.is_some_and(|u| u.len() < (width * height) as usize) {
+        let max_dim = self.core.max_texture_dim();
+        if width == 0
+            || height == 0
+            || width > max_dim
+            || height > max_dim
+            || ui.is_some_and(|u| u.len() < (width as usize).saturating_mul(height as usize))
+        {
             return Err("bad frame size".into());
         }
         self.ensure_target(width, height);
@@ -1312,9 +1436,9 @@ fn create_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Textu
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: TEX_FORMAT,
+        format: TERM_RENDER_FORMAT,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[TERM_RENDER_FORMAT],
+        view_formats: &[],
     })
 }
 
@@ -1838,4 +1962,14 @@ mod tests {
         assert!(FX_WGSL.contains("% 100u < 12u"));
         assert!(FX_WGSL.contains("0x7feb352du") && FX_WGSL.contains("0x846ca68bu"));
     }
+
+    #[test]
+    fn clamp_texture_dims_guards_zero_and_device_limit() {
+        assert_eq!(clamp_texture_dims(0, 0, 8192), (1, 1));
+        assert_eq!(clamp_texture_dims(1600, 1000, 8192), (1600, 1000));
+        assert_eq!(clamp_texture_dims(16384, 9000, 8192), (8192, 8192));
+        assert_ne!(PresentOutcome::Presented, PresentOutcome::Reconfigured);
+        assert_ne!(PresentOutcome::Reconfigured, PresentOutcome::Unavailable);
+    }
 }
+

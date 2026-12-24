@@ -459,7 +459,15 @@ impl Selection {
 fn content_end(cells: &[Cell]) -> usize {
     cells
         .iter()
-        .rposition(|c| (c.c != ' ' && !c.is_spacer()) || c.bg != crate::terminal::Color::Default || c.reverse())
+        .rposition(|c| {
+            (c.c != ' ' && !c.is_spacer())
+                || c.has_cluster()
+                || c.bg != crate::terminal::Color::Default
+                || c.reverse()
+                || c.ul_style() != crate::terminal::grid::UnderlineStyle::None
+                || c.strikethrough()
+                || c.overline()
+        })
         .map_or(0, |i| i + 1)
 }
 
@@ -543,8 +551,10 @@ pub fn word_range(cells: &[Cell], col: usize) -> (usize, usize) {
     if cells[col].c == '\0' && !cells[col].is_spacer() && col > 0 {
         col -= 1;
     }
-    // '\0' (wide-glyph continuation) stays in the line: detect_urls keeps it inside a URL.
-    let line: String = cells.iter().map(|c| c.c).collect();
+    // '\0' (wide-glyph continuation) stays in the line so detect_urls keeps it
+    // inside a URL; end-of-row spacers ('\0' with `is_spacer()`) map to `' '`
+    // so they terminate any URL touching the right margin.
+    let line: String = cells.iter().map(|c| if c.is_spacer() { ' ' } else { c.c }).collect();
     if let Some((s, e, _)) = crate::tools::url_detect::detect_urls(&line)
         .into_iter()
         .find(|(s, e, _)| col >= *s && col < *e)
@@ -756,8 +766,18 @@ fn macos_paste_native() -> Option<String> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+const CLIPBOARD_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn pipe_to_cmd(program: &str, args: &[&str], text: &str) -> bool {
+    pipe_to_cmd_timeout(program, args, text, CLIPBOARD_TIMEOUT)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn pipe_to_cmd_timeout(program: &str, args: &[&str], text: &str, timeout: std::time::Duration) -> bool {
     use std::io::Write;
+    use std::time::{Duration, Instant};
+
     let Ok(mut child) = std::process::Command::new(program)
         .args(args)
         .stdin(std::process::Stdio::piped())
@@ -767,19 +787,107 @@ fn pipe_to_cmd(program: &str, args: &[&str], text: &str) -> bool {
     else {
         return false;
     };
+
+    let deadline = Instant::now() + timeout;
+    let mut write_ok = true;
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(text.as_bytes());
+        if !text.is_empty() {
+            let bytes = text.as_bytes().to_vec();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _ = std::thread::Builder::new()
+                .name("clipboard-in".into())
+                .spawn(move || {
+                    let ok = stdin.write_all(&bytes).is_ok();
+                    drop(stdin);
+                    let _ = tx.send(ok);
+                });
+            match rx.recv_timeout(timeout) {
+                Ok(ok) => write_ok = ok,
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+            }
+        }
     }
-    child.wait().is_ok_and(|s| s.success())
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return write_ok && status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn read_from_cmd(program: &str, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new(program).args(args).output().ok()?;
-    if output.status.success() {
-        Some(String::from_utf8_lossy(&output.stdout).to_string())
-    } else {
-        None
+    read_from_cmd_timeout(program, args, CLIPBOARD_TIMEOUT)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn read_from_cmd_timeout(program: &str, args: &[&str], timeout: std::time::Duration) -> Option<String> {
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+
+    let deadline = Instant::now() + timeout;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("clipboard-out".into())
+        .spawn(move || {
+            let mut buf = Vec::new();
+            let ok = stdout.read_to_end(&mut buf).is_ok();
+            let _ = tx.send(ok.then_some(buf));
+        });
+
+    let Ok(Some(buf)) = rx.recv_timeout(timeout) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return status
+                    .success()
+                    .then(|| String::from_utf8_lossy(&buf).into_owned());
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
     }
 }
 
@@ -1377,5 +1485,63 @@ mod tests {
         sel.start_range(SelMode::Word, (a, b));
         sel.finish();
         assert_eq!(sel.extract_text(|r| t.abs_line(r)), "https://example.com/very/long/path");
+    }
+
+    #[test]
+    fn content_end_includes_clusters_underlines_strikethrough_and_overline() {
+        let mut r = vec![Cell::default(); 10];
+        assert_eq!(content_end(&r), 0);
+
+        // Space carrying a combining cluster at col 3 is non-blank.
+        r[3].set_cluster("\u{0301}");
+        assert_eq!(content_end(&r), 4);
+        r[3] = Cell::default();
+
+        // Underlined space at col 5 is non-blank.
+        r[5].update_attrs(|a| a.underline = true);
+        assert_eq!(content_end(&r), 6);
+        r[5] = Cell::default();
+
+        // Strikethrough space at col 6 and overline space at col 8 are non-blank.
+        r[6].update_attrs(|a| a.strikethrough = true);
+        assert_eq!(content_end(&r), 7);
+        r[8].update_attrs(|a| a.overline = true);
+        assert_eq!(content_end(&r), 9);
+    }
+
+    #[test]
+    fn word_range_maps_end_of_row_spacer_to_space_before_url_detection() {
+        // URL ending right before an end-of-row spacer ('\0' with `is_spacer() == true`):
+        // spacer must NOT be included in the URL span.
+        let mut r = cells("https://rift.dev ");
+        let last = r.len() - 1;
+        r[last].c = '\0';
+        r[last].set_spacer(true);
+        assert_eq!(word_range(&r, 4), (0, last - 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clipboard_helpers_enforce_timeout_and_reap_hung_subprocesses() {
+        use std::time::{Duration, Instant};
+
+        // Fast normal execution succeeds.
+        assert_eq!(
+            read_from_cmd_timeout("/bin/sh", &["-c", "printf 'clip-ok'"], Duration::from_millis(300)),
+            Some("clip-ok".to_string())
+        );
+        assert!(pipe_to_cmd_timeout("/bin/sh", &["-c", "cat >/dev/null"], "hello", Duration::from_millis(300)));
+
+        // Hung subprocesses (`sleep 10`) time out within ~60ms without freezing.
+        let t0 = Instant::now();
+        assert_eq!(
+            read_from_cmd_timeout("/bin/sh", &["-c", "exec sleep 10"], Duration::from_millis(60)),
+            None
+        );
+        assert!(t0.elapsed() < Duration::from_secs(1), "read_from_cmd_timeout hung: {:?}", t0.elapsed());
+
+        let t1 = Instant::now();
+        assert!(!pipe_to_cmd_timeout("/bin/sh", &["-c", "exec sleep 10"], "payload", Duration::from_millis(60)));
+        assert!(t1.elapsed() < Duration::from_secs(1), "pipe_to_cmd_timeout hung: {:?}", t1.elapsed());
     }
 }

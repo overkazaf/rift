@@ -252,35 +252,74 @@ fn child_scenario() {
     println!("CHILD_DONE placements={imgs}");
 }
 
+fn sample_rss_kb(pid: u32) -> u64 {
+    if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
+        let mut hwm = None;
+        let mut rss = None;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmHWM:") {
+                hwm = rest.split_whitespace().next().and_then(|n| n.parse::<u64>().ok());
+            } else if let Some(rest) = line.strip_prefix("VmRSS:") {
+                rss = rest.split_whitespace().next().and_then(|n| n.parse::<u64>().ok());
+            }
+        }
+        if let Some(kb) = hwm.or(rss) {
+            return kb;
+        }
+    }
+    std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid.to_string()])
+        .output()
+        .ok()
+        .and_then(|r| String::from_utf8_lossy(&r.stdout).trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
 fn run_child(name: &str, cap_mb: u64) -> (String, Option<u64>, bool, f64) {
     let exe = std::env::current_exe().unwrap();
-    let mut child = std::process::Command::new("/usr/bin/time")
-        .arg("-l").arg(exe).args(["audit::escapes::child_scenario", "--exact", "--nocapture", "--test-threads=1"])
+    let mut child = std::process::Command::new(exe)
+        .args(["audit::escapes::child_scenario", "--exact", "--nocapture", "--test-threads=1"])
         .env("AUDIT_CHILD", name)
-        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
     let t0 = Instant::now();
     let mut killed = false;
     let mut peak = 0u64;
     loop {
-        if let Ok(Some(_)) = child.try_wait() { break; }
-        // child of /usr/bin/time: find the real pid via pgrep -P
-        let out = std::process::Command::new("pgrep").args(["-P", &child.id().to_string()]).output().unwrap();
-        for pid in String::from_utf8_lossy(&out.stdout).split_whitespace() {
-            let r = std::process::Command::new("ps").args(["-o", "rss=", "-p", pid]).output().unwrap();
-            let kb: u64 = String::from_utf8_lossy(&r.stdout).trim().parse().unwrap_or(0);
-            peak = peak.max(kb / 1024);
-            if kb / 1024 > cap_mb { let _ = std::process::Command::new("kill").args(["-9", pid]).output(); killed = true; }
+        let kb = sample_rss_kb(pid);
+        peak = peak.max(kb / 1024);
+        if kb / 1024 > cap_mb {
+            let _ = child.kill();
+            killed = true;
+            break;
         }
-        if t0.elapsed() > Duration::from_secs(90) { let _ = child.kill(); killed = true; }
-        std::thread::sleep(Duration::from_millis(100));
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        if t0.elapsed() > Duration::from_secs(90) {
+            let _ = child.kill();
+            killed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
     }
     let o = child.wait_with_output().unwrap();
     let err = String::from_utf8_lossy(&o.stderr).to_string();
     let stdout = String::from_utf8_lossy(&o.stdout).to_string();
-    let maxrss = err.lines().find(|l| l.contains("maximum resident set size")).and_then(|l| l.split_whitespace().next()).and_then(|n| n.parse::<u64>().ok()).map(|b| b / (1 << 20));
     let ok_done = stdout.contains("CHILD_DONE");
     let sig = o.status.code().map_or(format!("signal/abort ({:?})", o.status), |c| format!("exit {c}"));
-    (format!("{sig}; done_marker={ok_done}; peak sampled {peak} MB; stderr_tail={:?}", err.lines().rfind(|l| !l.contains("  ")).unwrap_or("").chars().take(120).collect::<String>()), maxrss.or(Some(peak)), killed, t0.elapsed().as_secs_f64())
+    (
+        format!(
+            "{sig}; done_marker={ok_done}; peak sampled {peak} MB; stderr_tail={:?}",
+            err.lines().rfind(|l| !l.contains("  ")).unwrap_or("").chars().take(120).collect::<String>()
+        ),
+        Some(peak),
+        killed,
+        t0.elapsed().as_secs_f64(),
+    )
 }
 
 #[test]

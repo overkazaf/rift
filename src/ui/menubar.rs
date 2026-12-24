@@ -93,6 +93,7 @@ pub enum MenuBarEvent {
 }
 
 pub struct AppMenuBar {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     menu: Menu,
     actions: HashMap<MenuId, MenuAction>,
     quit_id: MenuId,

@@ -8,7 +8,6 @@
 //! that is just enough to round-trip `SessionState`.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::terminal::{Cell, Terminal};
 use crate::workflow::queue::TaskQueue;
@@ -363,14 +362,14 @@ fn detect_working_dir(terminal: &Terminal) -> String {
         return cwd;
     }
     for row in terminal.grid.iter().rev() {
-        let line = row_to_string(row);
+        let line = crate::terminal::grid::cells_text(row);
         if line.trim().is_empty() { continue; }
         if let Some(path) = extract_path_from_line(&line) {
             return path;
         }
     }
     for row in terminal.scrollback.iter().rev().take(CWD_SCROLLBACK_SCAN) {
-        let line = row_to_string(row);
+        let line = crate::terminal::grid::cells_text(row);
         if line.trim().is_empty() { continue; }
         if let Some(path) = extract_path_from_line(&line) {
             return path;
@@ -423,21 +422,11 @@ fn shell_quote(s: &str) -> String {
 
 // ── Scrollback <-> text conversion ──
 
-fn row_to_string(row: &[Cell]) -> String {
-    row.iter()
-        .map(|cell| if cell.c == '\0' { ' ' } else { cell.c })
-        .collect::<String>()
-        .trim_end()
-        .to_string()
-}
-
 fn extract_scrollback(terminal: &Terminal, max_lines: usize) -> Vec<String> {
     let mut lines = Vec::with_capacity(max_lines.min(terminal.scrollback.len() + terminal.grid.len()));
-    for row in &terminal.scrollback {
-        lines.push(crate::tools::secret_mask::redact(&row_to_string(row)).0);
-    }
-    for row in &terminal.grid {
-        lines.push(crate::tools::secret_mask::redact(&row_to_string(row)).0);
+    for row in terminal.scrollback.iter().chain(terminal.grid.iter()) {
+        let text = crate::terminal::grid::cells_text(row);
+        lines.push(crate::tools::secret_mask::redact(text.trim_end()).0);
     }
     if lines.len() > max_lines {
         let skip = lines.len() - max_lines;
@@ -446,9 +435,47 @@ fn extract_scrollback(terminal: &Terminal, max_lines: usize) -> Vec<String> {
     lines
 }
 
-fn text_to_row(line: &str, cols: usize) -> Vec<Cell> {
-    // Scrollback rows are stored trimmed (no trailing default cells).
-    let mut row: Vec<Cell> = line.chars().take(cols).map(Cell::plain).collect();
+fn text_to_row(line: &str, min_cols: usize) -> Vec<Cell> {
+    use unicode_width::UnicodeWidthChar;
+
+    let display_width: usize = line
+        .chars()
+        .filter(|&c| c != '\0' && !c.is_control())
+        .map(|c| UnicodeWidthChar::width(c).unwrap_or(0))
+        .sum();
+    let max_cols = display_width.max(min_cols).min(crate::terminal::MAX_COLS);
+
+    // Scrollback rows are stored trimmed (no trailing default cells) with
+    // `'\0'` continuation cells after width-2 CJK/emoji clusters.
+    let mut row: Vec<Cell> = Vec::with_capacity(display_width.min(max_cols));
+    for c in line.chars() {
+        if c == '\0' || c.is_control() {
+            continue;
+        }
+        let Some(w) = UnicodeWidthChar::width(c) else {
+            continue;
+        };
+        if w == 0 {
+            let base_idx = if row.last().is_some_and(Cell::is_continuation) {
+                row.len().checked_sub(2)
+            } else {
+                row.len().checked_sub(1)
+            };
+            if let Some(bi) = base_idx {
+                let mut extra = row[bi].extra();
+                extra.push(c);
+                row[bi].set_cluster(&extra);
+            }
+            continue;
+        }
+        if row.len() + w > max_cols {
+            break;
+        }
+        row.push(Cell::plain(c));
+        if w == 2 {
+            row.push(Cell::plain('\0'));
+        }
+    }
     while row.last().is_some_and(Cell::is_default_blank) {
         row.pop();
     }
@@ -457,67 +484,22 @@ fn text_to_row(line: &str, cols: usize) -> Vec<Cell> {
 
 // ── Shared config directory & atomic persistence helpers ──
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
 /// Canonical Rift configuration/state directory (`~/.config/rift`), falling
 /// back to `dirs::config_dir()/rift` only when `$HOME` is unavailable.
 pub(crate) fn rift_dir() -> Option<PathBuf> {
-    if let Some(home) = dirs::home_dir() {
-        return Some(home.join(".config").join("rift"));
-    }
-    dirs::config_dir().map(|d| d.join("rift"))
+    crate::config::rift_dir()
 }
 
-/// Write `bytes` to `path` atomically via a PID+counter-unique sibling temp
-/// file followed by `rename`. Creates parent directories if missing and cleans
-/// up the temp file on failure so a crash or concurrent write never truncates
-/// the destination file.
+/// Write `bytes` to `path` atomically, preserving dotfile symlinks and existing
+/// Unix file permissions via [`crate::config::write_atomic`].
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    write_atomic_inner(path, bytes, None)
+    crate::config::write_atomic(path, bytes)
 }
 
 /// Like [`write_atomic`], setting Unix file permissions (`mode`, e.g. `0o600`)
-/// before renaming into place.
+/// before renaming into place via [`crate::config::write_atomic_mode`].
 pub(crate) fn write_atomic_mode(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
-    write_atomic_inner(path, bytes, Some(mode))
-}
-
-fn write_atomic_inner(path: &Path, bytes: &[u8], mode: Option<u32>) -> std::io::Result<()> {
-    use std::io::Write;
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
-
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("rift");
-    let tmp = parent.join(format!(".{base}.tmp.{}.{seq}", std::process::id()));
-
-    let write_res = (|| -> std::io::Result<()> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        if let Some(m) = mode {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(m);
-        }
-        #[cfg(not(unix))]
-        let _ = mode;
-
-        let mut f = opts.open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        #[cfg(unix)]
-        if let Some(m) = mode {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(m));
-        }
-        std::fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-
-    if write_res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    write_res
+    crate::config::write_atomic_mode(path, bytes, mode)
 }
 
 fn session_path() -> PathBuf {
@@ -912,6 +894,15 @@ impl JsonParser {
         Some(JsonValue::Array(items))
     }
 
+    fn parse_hex4(&mut self) -> Option<u32> {
+        let mut code = 0u32;
+        for _ in 0..4 {
+            let h = self.bump()?;
+            code = code * 16 + h.to_digit(16)?;
+        }
+        Some(code)
+    }
+
     fn parse_string(&mut self) -> Option<String> {
         self.skip_ws();
         self.expect('"')?;
@@ -932,12 +923,34 @@ impl JsonParser {
                         'b' => s.push('\u{0008}'),
                         'f' => s.push('\u{000C}'),
                         'u' => {
-                            let mut code = 0u32;
-                            for _ in 0..4 {
-                                let h = self.bump()?;
-                                code = code * 16 + h.to_digit(16)?;
+                            let code = self.parse_hex4()?;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                let saved_pos = self.pos;
+                                let paired = if self.peek() == Some('\\')
+                                    && self.chars.get(self.pos + 1) == Some(&'u')
+                                {
+                                    self.pos += 2;
+                                    match self.parse_hex4() {
+                                        Some(lo) if (0xDC00..=0xDFFF).contains(&lo) => {
+                                            let scalar = 0x10000
+                                                + (((code - 0xD800) << 10) | (lo - 0xDC00));
+                                            char::from_u32(scalar)
+                                        }
+                                        Some(_) => {
+                                            self.pos = saved_pos;
+                                            None
+                                        }
+                                        None => return None,
+                                    }
+                                } else {
+                                    None
+                                };
+                                s.push(paired.unwrap_or('\u{FFFD}'));
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                s.push('\u{FFFD}');
+                            } else {
+                                s.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
                             }
-                            s.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
                         }
                         _ => return None,
                     }
@@ -989,11 +1002,11 @@ mod tests {
         // Restoring produces trimmed rows that read back identically.
         for l in &lines {
             let row = text_to_row(l, 20);
-            assert_eq!(row_to_string(&row), *l);
+            assert_eq!(crate::terminal::grid::cells_text(&row), *l);
             assert!(row.last().is_none_or(|c| !c.is_default_blank()));
         }
         assert!(text_to_row("", 20).is_empty());
-        assert_eq!(text_to_row("abcdefghijklmnopqrstuvwxyz", 20).len(), 20);
+        assert_eq!(text_to_row("abcdefghijklmnopqrstuvwxyz", 20).len(), 26);
     }
 
     #[test]
@@ -1326,5 +1339,61 @@ mod tests {
             !lines.iter().any(|l| l.contains("sk-1234567890")),
             "scrollback must redact secrets before saving: {lines:?}"
         );
+    }
+
+    #[test]
+    fn cjk_wide_glyph_scrollback_round_trips_without_extra_spaces() {
+        let mut t = Terminal::new(40, 2);
+        let mut p = vte::Parser::new();
+        let mut h = crate::terminal::AnsiHandler::new(&mut t);
+        for b in "中文测试 hello\r\n第二行 🚀 end\r\n第三行".as_bytes() {
+            p.advance(&mut h, *b);
+        }
+        let lines = extract_scrollback(&t, 100);
+        assert_eq!(lines[0], "中文测试 hello", "wide glyph continuation must not become spaces");
+        assert_eq!(lines[1], "第二行 🚀 end");
+        assert_eq!(lines[2], "第三行");
+
+        let row0 = text_to_row(&lines[0], 40);
+        // 4 CJK chars * 2 cells + " hello" (6 cells) = 14 cells, with '\0' continuations.
+        assert_eq!(row0.len(), 14);
+        assert_eq!(row0[0].c, '中');
+        assert_eq!(row0[1].c, '\0');
+        assert_eq!(row0[2].c, '文');
+        assert_eq!(row0[3].c, '\0');
+        assert_eq!(crate::terminal::grid::cells_text(&row0), "中文测试 hello");
+
+        // Decomposed combining mark attaches to the base cell without extra width.
+        let comb = text_to_row("cafe\u{0301}", 20);
+        assert_eq!(comb.len(), 4);
+        assert_eq!(crate::terminal::grid::cells_text(&comb), "cafe\u{0301}");
+    }
+
+    #[test]
+    fn split_pane_scrollback_preserves_full_width_up_to_max_cols() {
+        // Before window attach, split panes may start at 60 cols; restored scrollback
+        // lines wider than 60 cols must NOT be truncated at 60.
+        let wide_line = "x".repeat(140);
+        let row = text_to_row(&wide_line, 60);
+        assert_eq!(row.len(), 140);
+        assert_eq!(crate::terminal::grid::cells_text(&row), wide_line);
+
+        // Pathological lines wider than MAX_COLS cap cleanly at MAX_COLS (and never split a width-2 char).
+        let huge_cjk = "中".repeat(crate::terminal::MAX_COLS);
+        let capped = text_to_row(&huge_cjk, 60);
+        assert!(capped.len() <= crate::terminal::MAX_COLS);
+        assert_eq!(capped.len() % 2, 0);
+        assert_eq!(capped.last().map(|c| c.c), Some('\0'));
+    }
+
+    #[test]
+    fn json_parser_decodes_utf16_surrogate_pairs_and_lone_surrogates() {
+        let json = r#"{"active_tab":0,"timestamp":1,"tabs":[{"title":"\uD83D\uDE80-\uD835\uDD38","working_dir":"~","scrollback":["\uD83D\u0041","\uD83Dx","\uDE80ok","\uD83D\uD83D\uDE80"]}]}"#;
+        let s = SessionState::from_json(json).expect("surrogate json parses");
+        assert_eq!(s.tabs[0].title, "🚀-𝔸");
+        assert_eq!(s.tabs[0].scrollback[0], "\u{FFFD}A");
+        assert_eq!(s.tabs[0].scrollback[1], "\u{FFFD}x");
+        assert_eq!(s.tabs[0].scrollback[2], "\u{FFFD}ok");
+        assert_eq!(s.tabs[0].scrollback[3], "\u{FFFD}🚀");
     }
 }

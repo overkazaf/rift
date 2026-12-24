@@ -560,11 +560,23 @@ pub fn json_str(s: &str) -> String {
 
 // ───────────────────────────── cast ─────────────────────────────
 
+/// Maximum `.cast` file size accepted from disk (100 MiB).
+pub const MAX_CAST_FILE_BYTES: u64 = 100 * 1024 * 1024;
+/// Maximum parsed events retained in memory for a single `.cast`.
+pub const MAX_CAST_EVENTS: usize = 500_000;
+
 impl Cast {
     /// Parse an asciicast v2 document. Lines that are not events (blank
     /// lines, unknown event codes) are skipped; a malformed event line or a
     /// missing / non-v2 header is an error.
     pub fn parse(src: &str) -> Result<Cast, String> {
+        Self::parse_with_limits(src, MAX_CAST_FILE_BYTES, MAX_CAST_EVENTS)
+    }
+
+    pub fn parse_with_limits(src: &str, max_bytes: u64, max_events: usize) -> Result<Cast, String> {
+        if src.len() as u64 > max_bytes {
+            return Err(format!("cast exceeds maximum size ({max_bytes} bytes)"));
+        }
         let mut lines = src.lines().enumerate().filter(|(_, l)| !l.trim().is_empty());
         let (_, header) = lines.next().ok_or("empty cast")?;
         let Json::Obj(h) = parse_json(header.trim()).map_err(|e| format!("header: {e}"))? else {
@@ -590,7 +602,15 @@ impl Cast {
             _ => String::new(),
         };
         let mut events = Vec::new();
-        for (n, line) in lines {
+        let max_scanned_lines = max_events.saturating_mul(4).max(1);
+        for (scanned, (n, line)) in lines.enumerate() {
+            if events.len() >= max_events || scanned >= max_scanned_lines {
+                log::warn!(
+                    "Cast reached event limit ({} events); ignoring trailing events",
+                    max_events
+                );
+                break;
+            }
             let v = parse_json(line.trim()).map_err(|e| format!("line {}: {e}", n + 1))?;
             let Json::Arr(a) = v else { return Err(format!("line {}: event is not an array", n + 1)) };
             let (Some(Json::Num(t)), Some(Json::Str(code)), Some(Json::Str(data))) = (a.first(), a.get(1), a.get(2)) else {

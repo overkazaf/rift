@@ -144,7 +144,7 @@ pub fn active_modal(app: &App) -> Option<OverlayId> {
         Some(OverlayId::Workflow)
     } else if app.win.timewarp_browser.active {
         Some(OverlayId::TimeWarp)
-    } else if crate::ui::kit::gallery::visible() {
+    } else if global && crate::ui::kit::gallery::visible() {
         Some(OverlayId::UiGallery)
     } else if app.win.observer_summary.is_some() {
         Some(OverlayId::ObserverSummary)
@@ -196,11 +196,49 @@ pub fn any_modal_open(app: &App) -> bool {
     active_blocking(app).is_some() || active_modal(app).is_some()
 }
 
-/// Clear any in-progress IME composition and cached cursor area.
+/// Clear any in-progress IME composition and cached cursor area, resetting the
+/// platform IME session when preedit was active so dead preedit strings cannot
+/// leak into the next focused target.
 pub fn clear_ime(app: &mut App) {
+    let had_preedit = !app.win.ime_preedit.is_empty();
     app.win.ime_preedit.clear();
     app.win.ime_preedit_cursor = None;
     app.win.ime_area = None;
+    if had_preedit {
+        if let Some(w) = &app.win.window {
+            w.set_ime_allowed(false);
+            w.set_ime_allowed(true);
+        }
+    }
+}
+
+/// Snapshot of non-modal UI text targets that own IME (`InlineAi`, `browser.editing`,
+/// `chat.focused`, `agents_ui.composing()`).
+pub(crate) fn ime_ui_targets(app: &App) -> (bool, bool, bool, bool) {
+    (
+        app.win.inline_ai.popover.is_some(),
+        app.win.browser.editing,
+        app.win.chat.focused,
+        app.win.agents_ui.composing(),
+    )
+}
+
+/// True when any active UI IME target transitioned from open/focused (`true`)
+/// to closed/unfocused (`false`).
+pub(crate) fn ime_target_lost(
+    before: (bool, bool, bool, bool),
+    after: (bool, bool, bool, bool),
+) -> bool {
+    (before.0 && !after.0)
+        || (before.1 && !after.1)
+        || (before.2 && !after.2)
+        || (before.3 && !after.3)
+}
+
+pub(crate) fn clear_ime_if_target_lost(app: &mut App, before: (bool, bool, bool, bool)) {
+    if ime_target_lost(before, ime_ui_targets(app)) {
+        clear_ime(app);
+    }
 }
 
 /// Close all non-strict-blocking modals & transient popovers so opening a new
@@ -208,6 +246,10 @@ pub fn clear_ime(app: &mut App) {
 /// or orphaned background task underneath.
 pub fn close_active_modals(app: &mut App) {
     let was_fullscreen_view = app.win.tutorial.playing() || app.win.timewarp_browser.active;
+    let was_global_overlay = crate::ui::kit::gallery::visible()
+        || app.workflows.overlay_visible()
+        || app.mcp.overlay.visible
+        || app.review.ui.visible;
     app.clear_all_drags();
     app.win.mui.menu.close();
     app.win.tab_menu.close();
@@ -274,6 +316,9 @@ pub fn close_active_modals(app: &mut App) {
     clear_ime(app);
     if was_fullscreen_view {
         app.win.renderer.invalidate_all();
+    }
+    if was_global_overlay {
+        app.request_redraw_all();
     }
 }
 
@@ -853,7 +898,7 @@ pub fn try_intercept(app: &mut App, event: &KeyEvent, event_loop: &ActiveEventLo
             OverlayId::UiGallery => {
                 if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
                     crate::ui::kit::gallery::set_visible(false);
-                    app.request_redraw();
+                    app.request_redraw_all();
                 }
                 true
             }
@@ -891,7 +936,9 @@ pub fn try_intercept(app: &mut App, event: &KeyEvent, event_loop: &ActiveEventLo
     if app.win.mui.tabs.editor.is_some() {
         return super::tabs::handle_key(app, event);
     }
+    let ime_before = ime_ui_targets(app);
     if app.win.inline_ai.popover.is_some() && crate::ai::inline::on_key_modal(app, event) {
+        clear_ime_if_target_lost(app, ime_before);
         return true;
     }
 
@@ -906,16 +953,21 @@ pub fn try_intercept(app: &mut App, event: &KeyEvent, event_loop: &ActiveEventLo
 
     // 4. Browser address bar editing (strictly below modals and transient popovers).
     if app.win.browser.editing {
-        return crate::network::browser::handle_key(app, event);
+        let handled = crate::network::browser::handle_key(app, event);
+        clear_ime_if_target_lost(app, ime_before);
+        return handled;
     }
 
     // 5. Docked sidebars (agents dock, AI chat) and inline autocomplete.
     if app.win.agents_ui.focused && crate::agents::runtime::handle_key(app, event) {
+        clear_ime_if_target_lost(app, ime_before);
         return true;
     }
     if app.win.chat.focused && crate::ai::chat::handle_key(app, event) {
+        clear_ime_if_target_lost(app, ime_before);
         return true;
     }
+    clear_ime_if_target_lost(app, ime_before);
     if app.win.autocomplete.visible {
         return handle_autocomplete(app, event);
     }
@@ -1020,13 +1072,38 @@ fn write_panel_command_now(app: &mut App, cmd: &str) {
     }
 }
 
+/// Sanitize a command for non-executing insertion into a pane: when the active
+/// shell does not have bracketed paste enabled, `\r` and `\n` are flattened to
+/// spaces so `Tab` in History can never execute a multi-line command.
+pub(crate) fn sanitize_panel_insert(raw_cmd: &str, bracketed: bool) -> String {
+    let clean = crate::window::selection::sanitize_paste(raw_cmd, bracketed);
+    if bracketed {
+        clean
+    } else {
+        let mut out = String::with_capacity(clean.len());
+        let mut prev_space = false;
+        for line in clean.split(['\r', '\n']) {
+            let seg = line.trim_matches(['\r', '\n']);
+            if seg.is_empty() {
+                continue;
+            }
+            if !out.is_empty() && !prev_space && !seg.starts_with(char::is_whitespace) {
+                out.push(' ');
+            }
+            out.push_str(seg);
+            prev_space = out.ends_with(char::is_whitespace);
+        }
+        out
+    }
+}
+
 /// Insert a command from History without executing it.
 pub(super) fn insert_panel_command(app: &mut App, raw_cmd: &str) {
     if app.win.wm.active_pane().exited.is_some() {
         return;
     }
     let bracketed = app.win.wm.active_pane().terminal.bracketed_paste;
-    let cmd = crate::window::selection::sanitize_paste(raw_cmd, bracketed);
+    let cmd = sanitize_panel_insert(raw_cmd, bracketed);
     if cmd.is_empty() {
         return;
     }
@@ -1628,14 +1705,91 @@ fn handle_search(app: &mut App, event: &KeyEvent) -> bool {
     true
 }
 
+/// Strip a primary shell prompt prefix (`$ `, `% `, `# `, `❯ `, ...) when
+/// OSC 133 `typed_input()` is unavailable, preserving trailing whitespace so
+/// `"$ cd "` keeps its trailing space for path completion.
+fn strip_prompt_prefix_keep_tail(line: &str) -> &str {
+    const TERMS: &[&str] = &[
+        "$ ", "% ", "# ", "❯ ", "➜ ", "› ", "» ", "λ ", "→ ", "▶ ", "➤ ", "⟩ ",
+    ];
+    if let Some(end) = TERMS.iter().filter_map(|t| line.find(t).map(|i| i + t.len())).min() {
+        line[end..].trim_start()
+    } else {
+        line.trim_start()
+    }
+}
+
+/// Extract the command text before the cursor for autocomplete: prefers
+/// [`crate::terminal::Terminal::typed_input`] (authoritative OSC 133 prompt
+/// boundary) while preserving a trailing space immediately before the cursor,
+/// falling back to a prompt-stripped screen line only when `typed_input()` is `None`.
+pub(crate) fn autocomplete_line_before_cursor(terminal: &crate::terminal::Terminal) -> String {
+    let raw_before = if terminal.grid.is_empty() {
+        String::new()
+    } else {
+        let row = terminal.cursor_row.min(terminal.grid.len() - 1);
+        let row_cells = &terminal.grid[row];
+        let col = terminal.cursor_col.min(row_cells.len());
+        crate::terminal::grid::cells_text(&row_cells[..col])
+    };
+    if let Some(typed) = terminal.typed_input() {
+        let mut line = typed.rsplit('\n').next().unwrap_or("").to_string();
+        if !line.is_empty()
+            && raw_before.ends_with(char::is_whitespace)
+            && !line.ends_with(char::is_whitespace)
+        {
+            line.push(' ');
+        }
+        line
+    } else {
+        strip_prompt_prefix_keep_tail(&raw_before).to_string()
+    }
+}
+
+fn quote_path_exact(path: &str) -> String {
+    if path.starts_with(char::is_whitespace) || path.ends_with(char::is_whitespace) || path == "-" {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    } else {
+        shell_quote_path(path)
+    }
+}
+
+/// Sanitize an accepted autocomplete candidate before writing to the PTY:
+/// strips control characters and single-quotes path completions that contain
+/// whitespace, shell metacharacters, or a leading `-` (keeping plain ASCII/CJK
+/// paths and leading `~/` unquoted).
+pub(crate) fn format_autocomplete_completion(accepted: &str, is_path: bool) -> String {
+    let clean: String = accepted.chars().filter(|c| !c.is_control()).collect();
+    if !is_path || clean.is_empty() {
+        return clean;
+    }
+    let is_plain_char = |c: char| c.is_alphanumeric() || "_./+-:@%,".contains(c);
+    if clean == "~/"
+        || (!clean.starts_with('-') && clean.chars().all(is_plain_char))
+        || (clean.starts_with("~/") && clean[2..].chars().all(is_plain_char))
+    {
+        return clean;
+    }
+    quote_path_exact(&clean)
+}
+
 /// Build the PTY byte sequence that erases the word prefix immediately before
-/// the cursor (using Unicode character count, NEVER UTF-8 byte length) and
-/// writes the accepted completion.
+/// the cursor (using Unicode character count, NEVER UTF-8 byte length; `0` when
+/// `line_before_cursor` ends with whitespace) and writes the sanitized completion.
 pub(crate) fn autocomplete_replacement_bytes(line_before_cursor: &str, accepted: &str) -> Vec<u8> {
-    let current_word = line_before_cursor.split_whitespace().last().unwrap_or("");
-    let del_chars = current_word.chars().count();
+    let del_chars = if line_before_cursor.ends_with(char::is_whitespace) {
+        0
+    } else {
+        line_before_cursor
+            .split_whitespace()
+            .last()
+            .unwrap_or("")
+            .chars()
+            .count()
+    };
+    let clean: String = accepted.chars().filter(|c| !c.is_control()).collect();
     let mut out = vec![0x7fu8; del_chars];
-    out.extend_from_slice(accepted.as_bytes());
+    out.extend_from_slice(clean.as_bytes());
     out
 }
 
@@ -1658,18 +1812,21 @@ fn handle_autocomplete(app: &mut App, event: &KeyEvent) -> bool {
             true
         }
         Key::Named(NamedKey::Enter) => {
-            if let Some(text) = app.win.autocomplete.accept() {
-                let line = {
-                    let terminal = &app.win.wm.active_pane().terminal;
-                    if terminal.grid.is_empty() {
-                        String::new()
-                    } else {
-                        let row = terminal.cursor_row.min(terminal.grid.len() - 1);
-                        let row_cells = &terminal.grid[row];
-                        let col = terminal.cursor_col.min(row_cells.len());
-                        crate::terminal::grid::cells_text(&row_cells[..col])
-                    }
-                };
+            let is_path = app
+                .win
+                .autocomplete
+                .suggestions()
+                .get(app.win.autocomplete.selected_index())
+                .is_some_and(|s| {
+                    matches!(
+                        s.kind,
+                        crate::ai::autocomplete::SuggestionKind::File
+                            | crate::ai::autocomplete::SuggestionKind::Directory
+                    )
+                });
+            if let Some(raw_text) = app.win.autocomplete.accept() {
+                let text = format_autocomplete_completion(&raw_text, is_path);
+                let line = autocomplete_line_before_cursor(&app.win.wm.active_pane().terminal);
                 let out = autocomplete_replacement_bytes(&line, &text);
                 app.win.wm.active_pane_mut().write(&out);
             }
@@ -1683,7 +1840,7 @@ fn handle_autocomplete(app: &mut App, event: &KeyEvent) -> bool {
         }
         _ => {
             app.win.autocomplete.dismiss();
-            false// fall through to normal handling
+            false // fall through to normal handling
         }
     }
 }
@@ -2030,9 +2187,29 @@ fn dispatch_palette_action(app: &mut App, action: PaletteAction, event_loop: &Ac
 
 // ── Tool overlay handlers ──
 
+/// Build a safe `cat -- <quoted_path>` command for [`FileManagerAction::OpenFile`],
+/// rejecting empty paths or filenames containing control characters.
+pub(crate) fn file_manager_open_command(path: &str) -> Result<String, &'static str> {
+    if path.is_empty() || path.chars().any(char::is_control) {
+        return Err("Refusing to open file whose path contains control characters");
+    }
+    Ok(format!("cat -- {}", quote_path_exact(path)))
+}
+
 fn handle_file_manager(app: &mut App, event: &KeyEvent) -> bool {
     let m = app.win.modifiers;
     let plain = !m.super_key() && !m.control_key() && !m.alt_key();
+    if let Key::Character(ref s) = event.logical_key {
+        if plain && s.eq_ignore_ascii_case("r") {
+            if let Some(cwd) = active_cwd_path(app) {
+                app.win.file_manager.open_in_dir(cwd);
+            } else {
+                let _ = app.win.file_manager.handle_key(FileManagerKey::Char('r'));
+            }
+            app.request_redraw();
+            return true;
+        }
+    }
     let fk = match event.logical_key {
         Key::Named(NamedKey::Escape) => Some(FileManagerKey::Escape),
         Key::Named(NamedKey::ArrowUp) => Some(FileManagerKey::Up),
@@ -2045,9 +2222,16 @@ fn handle_file_manager(app: &mut App, event: &KeyEvent) -> bool {
         if let Some(action) = app.win.file_manager.handle_key(k) {
             match action {
                 crate::tools::file_manager::FileManagerAction::OpenFile(path) => {
-                    let cmd = format!("cat {}\n", shell_quote_path(&path));
-                    app.win.wm.active_pane_mut().write(cmd.as_bytes());
-                    app.win.file_manager.visible = false;
+                    match file_manager_open_command(&path) {
+                        Ok(cmd) => {
+                            app.win.file_manager.visible = false;
+                            app.win.file_manager.cancel();
+                            execute_panel_command(app, &cmd);
+                        }
+                        Err(msg) => {
+                            app.toast(msg, ToastSeverity::Warning);
+                        }
+                    }
                 }
             }
         }
@@ -2521,5 +2705,85 @@ mod tests {
         let hist = modal_panel_rect_for(OverlayId::History, 1200, 800, &tk, 0, 0, 0, None, 0).unwrap();
         assert!(!hist.contains(600, 50));
         assert!(hist.contains(600, 750));
+    }
+
+    #[test]
+    fn ime_target_lost_detects_closing_or_unfocusing_any_ui_ime_target() {
+        assert!(!ime_target_lost((false, false, false, false), (true, false, false, false)));
+        assert!(!ime_target_lost((true, false, false, false), (true, false, false, false)));
+        assert!(ime_target_lost((true, false, false, false), (false, false, false, false)));
+        assert!(ime_target_lost((false, true, false, false), (false, false, false, false)));
+        assert!(ime_target_lost((false, false, true, false), (false, false, false, false)));
+        assert!(ime_target_lost((false, false, false, true), (false, false, false, false)));
+    }
+
+    #[test]
+    fn sanitize_panel_insert_flattens_newlines_when_not_bracketed() {
+        assert_eq!(
+            sanitize_panel_insert("echo one\necho two\r\necho three", false),
+            "echo one echo two echo three"
+        );
+        assert!(!sanitize_panel_insert("rm -rf /\nwhoami\r", false).contains(['\r', '\n']));
+        assert_eq!(
+            sanitize_panel_insert("echo one\necho two", true),
+            "echo one\necho two"
+        );
+    }
+
+    #[test]
+    fn autocomplete_uses_osc133_typed_input_and_preserves_trailing_space() {
+        // 1. With OSC 133 shell integration: prompt text is excluded, trailing space kept.
+        let mut p = crate::window::Pane::scripted(0, 60, 4);
+        p.feed(b"\x1b]133;A\x07user@host ~/rift % \x1b]133;B\x07cd ");
+        let line = autocomplete_line_before_cursor(&p.terminal);
+        assert_eq!(line, "cd ");
+        assert_eq!(autocomplete_replacement_bytes(&line, "src/"), b"src/");
+
+        p.feed(b"sr");
+        let line2 = autocomplete_line_before_cursor(&p.terminal);
+        assert_eq!(line2, "cd sr");
+        assert_eq!(autocomplete_replacement_bytes(&line2, "src/"), b"\x7f\x7fsrc/");
+
+        // 2. Without OSC 133: prompt prefix is stripped on fallback instead of deleted.
+        let mut plain = crate::window::Pane::scripted(1, 60, 4);
+        plain.feed(b"user@host:~/rift$ gi");
+        assert_eq!(autocomplete_line_before_cursor(&plain.terminal), "gi");
+        let mut plain_sp = crate::window::Pane::scripted(2, 60, 4);
+        plain_sp.feed(b"user@host:~/rift$ cd ");
+        assert_eq!(autocomplete_line_before_cursor(&plain_sp.terminal), "cd ");
+    }
+
+    #[test]
+    fn autocomplete_strips_control_chars_and_quotes_unsafe_paths() {
+        assert_eq!(autocomplete_replacement_bytes("ls ", "ok\n\x03.txt"), b"ok.txt");
+        assert_eq!(format_autocomplete_completion("src/main.rs", true), "src/main.rs");
+        assert_eq!(format_autocomplete_completion("测试目录/", true), "测试目录/");
+        assert_eq!(format_autocomplete_completion("~/projects/", true), "~/projects/");
+        assert_eq!(format_autocomplete_completion("my folder/", true), "'my folder/'");
+        assert_eq!(format_autocomplete_completion("~/My Docs/a'b.txt", true), "~/'My Docs/a'\\''b.txt'");
+        assert_eq!(format_autocomplete_completion("-rf", true), "'-rf'");
+        assert_eq!(format_autocomplete_completion("a;id\n", true), "'a;id'");
+    }
+
+    #[test]
+    fn file_manager_open_command_rejects_control_chars_and_uses_cat_double_dash() {
+        assert!(file_manager_open_command("").is_err());
+        assert!(file_manager_open_command("/tmp/bad\nrm -rf /").is_err());
+        assert!(file_manager_open_command("/tmp/bad\rfile").is_err());
+        assert!(file_manager_open_command("/tmp/bad\x03file").is_err());
+        assert!(file_manager_open_command("/tmp/bad\x1bfile").is_err());
+
+        assert_eq!(
+            file_manager_open_command("/tmp/notes.txt").unwrap(),
+            "cat -- /tmp/notes.txt"
+        );
+        assert_eq!(
+            file_manager_open_command("/tmp/my notes (1).txt").unwrap(),
+            "cat -- '/tmp/my notes (1).txt'"
+        );
+        assert_eq!(
+            file_manager_open_command("-n").unwrap(),
+            "cat -- '-n'"
+        );
     }
 }

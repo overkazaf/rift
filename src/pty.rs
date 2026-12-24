@@ -80,26 +80,40 @@ const POOL_MIN_CAP: usize = 4 * 1024;
 #[cfg(unix)]
 fn make_shutdown_pipe() -> Result<(File, File), String> {
     let mut fds = [-1i32; 2];
-    // SAFETY: `fds` is a valid 2-element i32 array; on success both descriptors
-    // are owned exclusively by this function and immediately wrapped in `File`.
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(format!("pipe: {}", std::io::Error::last_os_error()));
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `fds` is a valid 2-element i32 array; `pipe2` atomically sets
+        // `O_CLOEXEC | O_NONBLOCK` so concurrent child spawns cannot leak fds.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+            return Err(format!("pipe2: {}", std::io::Error::last_os_error()));
+        }
+        let rx = unsafe { File::from_raw_fd(fds[0]) };
+        let tx = unsafe { File::from_raw_fd(fds[1]) };
+        Ok((rx, tx))
     }
-    for fd in fds {
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFD);
-            if flags >= 0 {
-                let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
-            }
-            let status = libc::fcntl(fd, libc::F_GETFL);
-            if status >= 0 {
-                let _ = libc::fcntl(fd, libc::F_SETFL, status | libc::O_NONBLOCK);
+    #[cfg(not(target_os = "linux"))]
+    {
+        // SAFETY: `fds` is a valid 2-element i32 array; on success both descriptors
+        // are owned exclusively by this function and immediately wrapped in `File`.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(format!("pipe: {}", std::io::Error::last_os_error()));
+        }
+        let rx = unsafe { File::from_raw_fd(fds[0]) };
+        let tx = unsafe { File::from_raw_fd(fds[1]) };
+        for fd in [rx.as_raw_fd(), tx.as_raw_fd()] {
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) != 0 {
+                    return Err(format!("fcntl(FD_CLOEXEC): {}", std::io::Error::last_os_error()));
+                }
+                let status = libc::fcntl(fd, libc::F_GETFL);
+                if status < 0 || libc::fcntl(fd, libc::F_SETFL, status | libc::O_NONBLOCK) != 0 {
+                    return Err(format!("fcntl(O_NONBLOCK): {}", std::io::Error::last_os_error()));
+                }
             }
         }
+        Ok((rx, tx))
     }
-    let rx = unsafe { File::from_raw_fd(fds[0]) };
-    let tx = unsafe { File::from_raw_fd(fds[1]) };
-    Ok((rx, tx))
 }
 
 /// Duplicate `fd` with `FD_CLOEXEC` set atomically so child spawns cannot
@@ -141,6 +155,76 @@ struct ChildState {
     code: AtomicI64,
     /// Set the instant `wait()` returns (the child is reaped; its pid is free).
     reaped: AtomicBool,
+    /// Synchronizes `pty-reaper` and `pty-killer` so delayed `SIGKILL` can
+    /// never race post-reap and signal a recycled PID.
+    reap_lock: Mutex<bool>,
+    /// Wakes `pty-killer` early as soon as `pty-reaper` reaps the child.
+    reap_cvar: std::sync::Condvar,
+}
+
+impl ChildState {
+    fn new() -> Self {
+        Self {
+            code: AtomicI64::new(RUNNING),
+            reaped: AtomicBool::new(false),
+            reap_lock: Mutex::new(false),
+            reap_cvar: std::sync::Condvar::new(),
+        }
+    }
+}
+
+/// Kills and reaps a newly spawned child if `Pty::spawn_cmd` fails before
+/// `pty-reaper` takes ownership, preventing leaked orphan/zombie processes.
+struct SpawnChildGuard {
+    child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
+    pid: Option<u32>,
+}
+
+impl SpawnChildGuard {
+    fn new(child: Box<dyn portable_pty::Child + Send + Sync>, pid: Option<u32>) -> Self {
+        Self { child: Some(child), pid }
+    }
+
+    fn disarm(&mut self) -> Box<dyn portable_pty::Child + Send + Sync> {
+        self.child.take().expect("SpawnChildGuard disarmed twice")
+    }
+}
+
+impl Drop for SpawnChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            #[cfg(unix)]
+            if let Some(pid) = self.pid.filter(|p| *p > 1) {
+                // SAFETY: `child` is still owned and unreaped here.
+                unsafe {
+                    libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+                    libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Signals already-spawned I/O threads to exit if `Pty::spawn_cmd` fails
+/// mid-way through thread creation.
+struct SpawnShutdownGuard {
+    shutdown: Arc<AtomicBool>,
+    #[cfg(unix)]
+    tx: Option<File>,
+}
+
+impl Drop for SpawnShutdownGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(mut tx) = self.tx.take() {
+            self.shutdown.store(true, Ordering::Release);
+            let _ = tx.write(&[1u8]);
+        }
+        #[cfg(not(unix))]
+        self.shutdown.store(true, Ordering::Release);
+    }
 }
 
 pub struct Pty {
@@ -265,15 +349,11 @@ impl Pty {
         let pair = native_pty_system()
             .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
             .map_err(|e| format!("openpty: {e}"))?;
-        let mut child = pair.slave.spawn_command(cmd).map_err(|e| format!("spawn: {e}"))?;
-        let pid = child.process_id();
-        drop(pair.slave);
 
-        // The reader and writer each need their own raw fd (dupped with
-        // FD_CLOEXEC) so polling them stays valid until each thread exits, and
-        // O_NONBLOCK lets the writer poll(POLLOUT | shutdown_fd) and exit
-        // cleanly on Drop even under Ctrl+S/XOFF or a full canonical queue
-        // without leaking the master fd or foreground jobs.
+        // Prepare all duplicated master descriptors and close-on-exec shutdown
+        // pipes *before* `spawn_command` forks the child so (a) fd exhaustion
+        // fails cleanly without forking, and (b) every descriptor already
+        // carries FD_CLOEXEC atomically when the child execs.
         let master_fd = pair.master.as_raw_fd().ok_or("master pty has no raw fd")?;
         set_nonblocking(master_fd)?;
         let mut reader = dup_cloexec(master_fd)?;
@@ -283,10 +363,20 @@ impl Pty {
         #[cfg(unix)]
         let writer_shutdown_rx = dup_cloexec(shutdown_rx.as_raw_fd())?;
 
+        let child = pair.slave.spawn_command(cmd).map_err(|e| format!("spawn: {e}"))?;
+        let pid = child.process_id();
+        drop(pair.slave);
+        let mut child_guard = SpawnChildGuard::new(child, pid);
+
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(CHANNEL_CHUNKS);
         let (pool_tx, pool_rx) = mpsc::sync_channel::<Vec<u8>>(CHANNEL_CHUNKS);
         let wake_pending = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
+        let mut shutdown_guard = SpawnShutdownGuard {
+            shutdown: shutdown.clone(),
+            #[cfg(unix)]
+            tx: Some(shutdown_tx),
+        };
         // Clones for the reader thread: the originals stay with the reaper
         // thread below and the `Pty` struct.
         let (reader_wake, reader_shutdown) = (wake_pending.clone(), shutdown.clone());
@@ -461,23 +551,37 @@ impl Pty {
             })
             .map_err(|e| format!("writer thread: {e}"))?;
 
-        let state = Arc::new(ChildState { code: AtomicI64::new(RUNNING), reaped: AtomicBool::new(false) });
+        let state = Arc::new(ChildState::new());
         {
             let state = state.clone();
+            // Move `child_guard` into the closure so even if `spawn()` itself
+            // returns `Err` (e.g. `EAGAIN`), dropping the unspawned closure
+            // kills and reaps `child` with zero zombie leak.
             thread::Builder::new()
                 .name("pty-reaper".into())
                 .spawn(move || {
+                    let mut child = child_guard.disarm();
                     let code = match child.wait() {
                         Ok(status) => status.exit_code() as i64,
                         Err(_) => 255,
                     };
-                    state.reaped.store(true, Ordering::Release);
+                    {
+                        let mut reaped = state.reap_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        *reaped = true;
+                        state.reaped.store(true, Ordering::Release);
+                        state.reap_cvar.notify_all();
+                    }
                     thread::sleep(EXIT_PUBLISH_DELAY);
                     state.code.store(code, Ordering::Release);
                     waker();
                 })
                 .map_err(|e| format!("reaper thread: {e}"))?;
         }
+
+        #[cfg(unix)]
+        let shutdown_tx = shutdown_guard.tx.take();
+        #[cfg(not(unix))]
+        let _ = &mut shutdown_guard;
 
         Ok(Self {
             tx: input_tx,
@@ -491,7 +595,7 @@ impl Pty {
             shutdown,
             hung_up: AtomicBool::new(false),
             #[cfg(unix)]
-            shutdown_tx: Some(shutdown_tx),
+            shutdown_tx,
             pid,
             state,
             reader_thread: Some(reader_thread),
@@ -553,25 +657,35 @@ impl Pty {
                 return;
             }
             let fg_pgid = self.foreground_pgid().filter(|&fg| fg > 1 && fg != pid);
-            // SAFETY: plain signal syscalls on pid/pgid owned by this PTY;
-            // failures (ESRCH) are ignored. The shell is a session leader
-            // (portable-pty setsid), so its pgid == pid; a job-control child
-            // may occupy a separate foreground pgid (`tcgetpgrp`).
-            unsafe {
-                if let Some(fg) = fg_pgid {
-                    libc::killpg(fg as libc::pid_t, libc::SIGHUP);
+            {
+                let reaped = self.state.reap_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if *reaped {
+                    return;
                 }
-                libc::killpg(pid as libc::pid_t, libc::SIGHUP);
+                // SAFETY: plain signal syscalls on pid/pgid owned by this PTY
+                // while `reap_lock` proves `pid` is unreaped and the master fd
+                // is still open. Failures (ESRCH) are ignored.
+                unsafe {
+                    if let Some(fg) = fg_pgid {
+                        libc::killpg(fg as libc::pid_t, libc::SIGHUP);
+                    }
+                    libc::killpg(pid as libc::pid_t, libc::SIGHUP);
+                }
             }
             let state = self.state.clone();
             let _ = thread::Builder::new().name("pty-killer".into()).spawn(move || {
-                thread::sleep(KILL_GRACE);
-                if !state.reaped.load(Ordering::Acquire) {
-                    // SAFETY: as above; guarded by `reaped` so a recycled pid is not targeted.
+                let guard = state.reap_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let (guard, _) = state
+                    .reap_cvar
+                    .wait_timeout_while(guard, KILL_GRACE, |reaped| !*reaped)
+                    .unwrap_or_else(|e| e.into_inner());
+                if !*guard {
+                    // SAFETY: `reap_lock` is held across the `!*guard` check
+                    // and signal delivery so a recycled pid cannot be targeted.
+                    // Delayed SIGKILL deliberately omits the t=0 `fg_pgid`
+                    // snapshot because `fg_pgid` is not tracked by `reaped` and
+                    // could have exited and been recycled during `KILL_GRACE`.
                     unsafe {
-                        if let Some(fg) = fg_pgid {
-                            libc::killpg(fg as libc::pid_t, libc::SIGKILL);
-                        }
                         libc::killpg(pid as libc::pid_t, libc::SIGKILL);
                         libc::kill(pid as libc::pid_t, libc::SIGKILL);
                     }
@@ -941,5 +1055,83 @@ mod tests {
         assert!(pty.hung_up.load(Ordering::Acquire));
         pty.hangup(); // second call must be a no-op
         drop(pty);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_pipe_sets_cloexec_and_nonblock() {
+        let (rx, tx) = make_shutdown_pipe().expect("make_shutdown_pipe");
+        for fd in [rx.as_raw_fd(), tx.as_raw_fd()] {
+            // SAFETY: querying fd flags on valid File descriptors owned in scope.
+            let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert!(fd_flags >= 0, "F_GETFD failed");
+            assert_ne!(fd_flags & libc::FD_CLOEXEC, 0, "missing FD_CLOEXEC on shutdown pipe");
+            let fl_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            assert!(fl_flags >= 0, "F_GETFL failed");
+            assert_ne!(fl_flags & libc::O_NONBLOCK, 0, "missing O_NONBLOCK on shutdown pipe");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_child_guard_kills_and_reaps_without_zombie() {
+        let pair = native_pty_system()
+            .openpty(PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 })
+            .expect("openpty");
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg("exec sleep 30");
+        let child = pair.slave.spawn_command(cmd).expect("spawn");
+        let pid = child.process_id().expect("child pid");
+        drop(pair.slave);
+
+        let guard = SpawnChildGuard::new(child, Some(pid));
+        // Dropping `guard` simulates an error mid-way through `spawn_cmd`.
+        drop(guard);
+        drop(pair.master);
+
+        // If `child` were still running or left as an unreaped zombie, `kill(pid, 0)`
+        // would return 0; after reap it must return -1 with ESRCH.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        let err = std::io::Error::last_os_error().raw_os_error();
+        assert_eq!(rc, -1, "expected reaped child pid to be gone");
+        assert_eq!(err, Some(libc::ESRCH));
+    }
+
+    #[test]
+    fn reap_lock_prevents_post_reap_sigkill_and_wakes_killer() {
+        let state = Arc::new(ChildState::new());
+        let signaled = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+
+        let killer_state = state.clone();
+        let killer_signaled = signaled.clone();
+        let killer = thread::spawn(move || {
+            let guard = killer_state.reap_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = entered_tx.send(());
+            let (guard, _) = killer_state
+                .reap_cvar
+                .wait_timeout_while(guard, KILL_GRACE, |reaped| !*reaped)
+                .unwrap_or_else(|e| e.into_inner());
+            if !*guard {
+                killer_signaled.store(true, Ordering::Release);
+            }
+        });
+
+        entered_rx.recv_timeout(Duration::from_secs(1)).expect("killer entered wait");
+        let t0 = Instant::now();
+        {
+            let mut reaped = state.reap_lock.lock().unwrap_or_else(|e| e.into_inner());
+            *reaped = true;
+            state.reaped.store(true, Ordering::Release);
+            state.reap_cvar.notify_all();
+        }
+        killer.join().expect("killer join");
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "killer did not wake promptly on reap_cvar ({:?})",
+            t0.elapsed()
+        );
+        assert!(!signaled.load(Ordering::Acquire), "killer must never signal once reaped");
     }
 }

@@ -870,7 +870,7 @@ pub fn evaluate_all(app: &mut App, now: Instant) {
             continue;
         };
         let Some(sev) = severity_of(&info.risk) else { continue }; // still being checked
-        let root = s.root.clone().or_else(|| s.cwd.clone());
+        let root = s.root.clone();
         let loaded = app.agents_rt.auto_host.policy_for(root.as_deref(), now);
         if let Some(msg) = app.agents_rt.auto_host.take_errors(&loaded.policy) {
             toast(app, msg);
@@ -892,7 +892,8 @@ pub fn evaluate_all(app: &mut App, now: Instant) {
         if let Some((_, p)) = started.last() {
             let verb = if p.verdict == Verdict::Deny { "denying" } else { "approving" };
             let secs = fmt_remaining(p.deadline.saturating_duration_since(now));
-            toast(app, format!("Autopilot {verb} `{}` in {secs} \u{2014} type in the pane to stop", cut(&one_line(&p.subject), 50)));
+            let shown = redact_subject(&p.subject);
+            toast(app, format!("Autopilot {verb} `{}` in {secs} \u{2014} type in the pane to stop", cut(&one_line(&shown), 50)));
         }
     }
 }
@@ -931,7 +932,7 @@ fn fire(app: &mut App, uid: usize, pend: Pending, now: Instant) {
             return None;
         }
         let sev = severity_of(&info.risk)?;
-        let root = s.root.clone().or_else(|| s.cwd.clone());
+        let root = s.root.clone();
         let loaded = app.agents_rt.auto_host.policy_for(root.as_deref(), now);
         let env = PathEnv::new(root.as_deref(), s.cwd.as_deref(), home());
         Some(policy::decide(&loaded.policy, p, &env, sev))
@@ -949,8 +950,13 @@ fn fire(app: &mut App, uid: usize, pend: Pending, now: Instant) {
     }
 }
 
+fn redact_subject(s: &str) -> String {
+    crate::tools::secret_mask::redact(s).0
+}
+
 fn request_text(pend: &Pending) -> String {
-    format!("{}: {}", pend.tool.map_or("request", |t| t.label()), one_line(&pend.subject))
+    let clean = redact_subject(&pend.subject);
+    format!("{}: {}", pend.tool.map_or("request", |t| t.label()), one_line(&clean))
 }
 
 fn finish(app: &mut App, s: &Sess, pend: &Pending) {
@@ -961,15 +967,17 @@ fn finish(app: &mut App, s: &Sess, pend: &Pending) {
         request: request_text(pend),
         decision: pend.verdict.label().to_string(),
         rule: pend.rule.clone(),
-        reason: pend.reason.clone(),
+        reason: redact_subject(&pend.reason),
     };
     app.agents_rt.auto_host.log(&e);
     app.win.agents_ui.policy_log.push(e);
     app.win.agents_ui.auto.record(s.uid, pend.verdict);
     if pend.verdict == Verdict::Deny {
-        let body = format!("{} was denied automatically: {} ({})", s.kind.name(), cut(&one_line(&pend.subject), 60), pend.reason);
+        let shown = redact_subject(&pend.subject);
+        let reason = redact_subject(&pend.reason);
+        let body = format!("{} was denied automatically: {} ({})", s.kind.name(), cut(&one_line(&shown), 60), reason);
         super::notify::post("Rift autopilot", &body, app.config.agents.sound);
-        toast(app, format!("Autopilot denied `{}`: {}", cut(&one_line(&pend.subject), 50), pend.reason));
+        toast(app, format!("Autopilot denied `{}`: {}", cut(&one_line(&shown), 50), reason));
     }
     app.request_redraw();
 }
@@ -1011,7 +1019,7 @@ pub fn always_allow(app: &mut App, uid: usize) {
         Some(s) => s,
         None => return toast(app, "Still checking the command, try again in a moment"),
     };
-    let root = s.root.clone().or_else(|| s.cwd.clone());
+    let root = s.root.clone();
     let env = PathEnv::new(root.as_deref(), s.cwd.as_deref(), home());
     let loaded = app.agents_rt.auto_host.policy_for(root.as_deref(), Instant::now());
     // Already allowed by policy: nothing to add.
@@ -1091,10 +1099,7 @@ pub(crate) fn editor_command(path: &Path, editor_env: Option<&str>, visual_env: 
 pub fn edit_policy(app: &mut App) {
     let path = app.agents_rt.auto_host.paths.policy.clone();
     if !path.exists() {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Err(e) = std::fs::write(&path, STARTER) {
+        if let Err(e) = policy::write_private_atomic(&path, "toml.tmp", STARTER.as_bytes()) {
             return toast(app, format!("Could not create {}: {e}", path.display()));
         }
     }
@@ -1120,8 +1125,7 @@ pub fn mcp_decision(app: &mut App, pane_id: usize, command: &str, cwd: Option<&s
     let root = owner
         .as_ref()
         .and_then(|o| o.2.clone())
-        .or_else(|| cwd.and_then(|c| super::git::repo_info(Path::new(c)).map(|g| g.root.to_string_lossy().into_owned())))
-        .or_else(|| cwd.map(str::to_string));
+        .or_else(|| cwd.and_then(|c| super::git::repo_info(Path::new(c)).map(|g| g.root.to_string_lossy().into_owned())));
     let loaded = app.agents_rt.auto_host.policy_for(root.as_deref(), Instant::now());
     if let Some(msg) = app.agents_rt.auto_host.take_errors(&loaded.policy) {
         toast(app, msg);
@@ -1136,14 +1140,15 @@ pub fn mcp_decision(app: &mut App, pane_id: usize, command: &str, cwd: Option<&s
 /// Log an automatic MCP decision and count it for the owning agent.
 pub fn mcp_record(app: &mut App, pane_id: usize, command: &str, verdict: Verdict, d: &Decision) {
     let owner = app.agents.session(pane_id).map(|s| s.pane_uid);
+    let clean = redact_subject(command);
     let e = LogEntry {
         ts: now_unix(),
         agent: "mcp".into(),
         pane: pane_id,
-        request: format!("bash: {}", one_line(command)),
+        request: format!("bash: {}", one_line(&clean)),
         decision: verdict.label().to_string(),
         rule: d.rule.clone(),
-        reason: d.reason.clone(),
+        reason: redact_subject(&d.reason),
     };
     app.agents_rt.auto_host.log(&e);
     app.win.agents_ui.policy_log.push(e);
@@ -1687,5 +1692,32 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
         assert!(read_limited(&fifo).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn request_text_and_non_git_env_fail_closed_and_redact_secrets() {
+        let secret = "sk-ant-api03-1234567890abcdefghijklmnop";
+        let pend = Pending {
+            sig: "s".into(),
+            verdict: Verdict::Approve,
+            option: 0,
+            rule: "r".into(),
+            reason: format!("denied {secret}"),
+            subject: format!("curl -H 'x-api-key: {secret}' https://example.com"),
+            tool: Some(Tool::Bash),
+            started: Instant::now(),
+            deadline: Instant::now(),
+        };
+        let req = request_text(&pend);
+        assert!(!req.contains(secret), "request_text leaked secret: {req}");
+
+        // Outside a git repository (`root = None`, `cwd = Some("/Users/test")`), `{repo}/**` rules must Ask.
+        let non_git_env = PathEnv::new(None, Some("/Users/test"), Some(PathBuf::from("/Users/test")));
+        assert!(non_git_env.root.is_none());
+        assert_eq!(
+            mcp_verdict(&policy::default_policy(), &non_git_env, "ls", None, true, None),
+            McpAuto::Ask,
+            "outside a git repo, {{repo}}/** rules must fail closed to Ask"
+        );
     }
 }

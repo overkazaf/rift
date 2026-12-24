@@ -34,12 +34,27 @@ pub fn offline_reply(line: &str, message: &str) -> Option<String> {
     Some(error_response(&id, NOT_RUNNING, message))
 }
 
+/// Connect to `path` and verify the listening peer has our effective UID.
+#[cfg(unix)]
+fn connect_verified(
+    path: &Path,
+    check_peer: impl FnOnce(&std::os::unix::net::UnixStream) -> bool,
+) -> io::Result<std::os::unix::net::UnixStream> {
+    let sock = std::os::unix::net::UnixStream::connect(path)?;
+    if !check_peer(&sock) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing to connect to an MCP socket owned by another user",
+        ));
+    }
+    Ok(sock)
+}
+
 /// Entry point for `rift mcp`; returns the process exit code.
 #[cfg(unix)]
 pub fn run() -> i32 {
-    use std::os::unix::net::UnixStream;
     let path = super::socket_path();
-    match UnixStream::connect(&path) {
+    match connect_verified(&path, super::server::peer_is_us) {
         Ok(sock) => pipe(sock),
         Err(e) => {
             let msg = not_running_message(&path, &e.to_string());
@@ -202,5 +217,23 @@ mod tests {
         assert_eq!(pipe_down(&mut empty, &mut ok_out, &stdin_eof), 1, "unexpected socket EOF before stdin EOF");
         stdin_eof.store(true, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(pipe_down(&mut empty, &mut ok_out, &stdin_eof), 0, "clean EOF after stdin EOF");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn connect_verified_rejects_foreign_peer_and_accepts_same_uid() {
+        use std::os::unix::net::UnixListener;
+        let dir = std::env::temp_dir().join(format!("rift-bridge-peer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mcp.sock");
+        let _listener = UnixListener::bind(&path).unwrap();
+
+        let err = connect_verified(&path, |_| false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        let sock = connect_verified(&path, super::super::server::peer_is_us).unwrap();
+        drop(sock);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

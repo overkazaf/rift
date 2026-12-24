@@ -145,11 +145,15 @@ impl TimeWarp {
         if let Some(m) = snap.materialized.get() {
             let cell_sz = std::mem::size_of::<Cell>();
             let m_bytes: usize = m.iter().map(|r| r.len() * cell_sz + 24).sum();
-            let _ = self.materialized_bytes.fetch_update(
+            let mut cur = self.materialized_bytes.load(Ordering::Relaxed);
+            while let Err(actual) = self.materialized_bytes.compare_exchange_weak(
+                cur,
+                cur.saturating_sub(m_bytes),
                 Ordering::Relaxed,
                 Ordering::Relaxed,
-                |cur| Some(cur.saturating_sub(m_bytes)),
-            );
+            ) {
+                cur = actual;
+            }
         }
         // Drop each Arc one by one so that even rows repeated multiple times
         // within the same snapshot accurately trigger `strong_count == 1` on
@@ -411,5 +415,24 @@ mod tests {
             }
         }
         assert_eq!(tw.unique_row_bytes, expected_unique);
+    }
+
+    #[test]
+    fn materialized_bytes_decrement_cleanly_on_eviction() {
+        let mut tw = TimeWarp::new(2);
+        tw.min_interval = Duration::ZERO;
+        tw.capture(&make_grid(4, 10, 'a'), 0, 0);
+        tw.capture(&make_grid(4, 10, 'b'), 0, 0);
+
+        let before = tw.memory_bytes();
+        // Materialize the oldest snapshot (steps_back = 1).
+        let _ = tw.get(1).unwrap();
+        let after_materialize = tw.memory_bytes();
+        assert!(after_materialize > before);
+        assert!(tw.materialized_bytes.load(Ordering::Relaxed) > 0);
+
+        // Capturing a third snapshot evicts the materialized oldest snapshot.
+        tw.capture(&make_grid(4, 10, 'c'), 0, 0);
+        assert_eq!(tw.materialized_bytes.load(Ordering::Relaxed), 0);
     }
 }

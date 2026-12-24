@@ -60,7 +60,13 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--width" => width = next(&mut i, a)?.parse().map_err(|_| "bad --width".to_string())?,
             "--height" => height = next(&mut i, a)?.parse().map_err(|_| "bad --height".to_string())?,
             "--theme" => theme = next(&mut i, a)?,
-            "--font-size" => font_px = Some(next(&mut i, a)?.parse().map_err(|_| "bad --font-size".to_string())?),
+            "--font-size" => {
+                let px: f32 = next(&mut i, a)?.parse().map_err(|_| "bad --font-size".to_string())?;
+                if !px.is_finite() || !(6.0..=128.0).contains(&px) {
+                    return Err("--font-size out of range (6 .. 128)".into());
+                }
+                font_px = Some(px);
+            }
             other => return Err(format!("unknown option for --screenshot: {other}")),
         }
         i += 1;
@@ -134,6 +140,11 @@ fn font_path() -> String {
 }
 
 pub fn render_scene(name: &str, opts: &Options) -> Result<PathBuf, String> {
+    if let Some(px) = opts.font_px {
+        if !px.is_finite() || !(6.0..=128.0).contains(&px) {
+            return Err("--font-size out of range (6 .. 128)".into());
+        }
+    }
     let geom = frame::FrameGeom::new(opts.width, opts.height);
     let (aw, ah) = geom.app_size();
     let spec = scenes::spec(name).ok_or("unknown scene")?;
@@ -182,6 +193,42 @@ mod tests {
         assert!(parse(&args(&["--screenshot", "hero", "--out", "x", "--width", "10"])).is_err());
         assert!(parse(&args(&["--screenshot", "hero", "--out", "x", "--theme", "nope"])).is_err());
         assert!(parse(&args(&["--screenshot", "hero", "--out", "x", "--bogus"])).is_err());
+    }
+
+    #[test]
+    fn validates_font_size_bounds_and_rejects_non_finite() {
+        for bad in ["0", "5.9", "128.5", "NaN", "inf", "-12"] {
+            assert!(
+                parse(&args(&["--screenshot", "hero", "--out", "x", "--font-size", bad])).is_err(),
+                "must reject --font-size {bad}"
+            );
+        }
+        for good in ["6", "24", "128"] {
+            let o = parse(&args(&["--screenshot", "hero", "--out", "x", "--font-size", good])).unwrap();
+            assert!(o.font_px.is_some());
+        }
+        let mut o = parse(&args(&["--screenshot", "hero", "--out", "x"])).unwrap();
+        o.font_px = Some(f32::NAN);
+        assert!(render_scene("hero", &o).is_err());
+        o.font_px = Some(250.0);
+        assert!(render_scene("hero", &o).is_err());
+    }
+
+    #[test]
+    fn stage_enables_retina_scale_and_tab_bar_pad_for_large_fonts() {
+        if !Path::new(&font_path()).exists() {
+            return;
+        }
+        let theme = crate::config::Config::default().theme;
+        let hi = scenes::Stage::new(800, 500, &font_path(), 20.0, theme.clone());
+        assert!((hi.renderer.effective_scale() - 2.0).abs() < 0.01);
+        assert_eq!(hi.renderer.tab_bar_pad, 32);
+        assert_eq!(hi.tab_bar_h(), hi.renderer.cell_height() + 32);
+
+        let lo = scenes::Stage::new(800, 500, &font_path(), 18.0, theme);
+        assert!((lo.renderer.effective_scale() - 1.0).abs() < 0.01);
+        assert_eq!(lo.renderer.tab_bar_pad, 16);
+        assert_eq!(lo.tab_bar_h(), lo.renderer.cell_height() + 16);
     }
 
     #[test]

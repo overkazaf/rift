@@ -92,6 +92,12 @@ pub const UI_TRANSPARENT: u32 = 0xFF00_0000;
 /// Composite color `c` at `a` (0..=255) over UI-layer pixel `dst`.
 #[inline]
 pub fn blend_ui(dst: u32, c: Rgb, a: u32) -> u32 {
+    if a == 0 {
+        return dst;
+    }
+    if a >= 255 {
+        return pack(c.0, c.1, c.2);
+    }
     let t = dst >> 24;
     if t == 0 {
         // Opaque destination: classic blend, result opaque.
@@ -145,11 +151,12 @@ pub fn dim(c: Rgb, f: f32) -> Rgb {
 
 #[allow(dead_code)]
 pub fn dim_backdrop(buffer: &mut [u32], factor: u32) {
+    if factor <= 1 {
+        return;
+    }
+    let a = 255 - 255 / factor;
     for px in buffer.iter_mut() {
-        let r = ((*px >> 16) & 0xff) / factor;
-        let g = ((*px >> 8) & 0xff) / factor;
-        let b = (*px & 0xff) / factor;
-        *px = (r << 16) | (g << 8) | b;
+        *px = blend_ui(*px, (0, 0, 0), a);
     }
 }
 
@@ -271,4 +278,36 @@ mod ui_blend_tests {
         assert_eq!(buf[10], 0);
         assert_eq!(buf[12], 0);
     }
+
+    #[test]
+    fn blend_ui_clamps_alpha_at_or_above_255_without_underflow() {
+        let expected = pack(200, 100, 50);
+        for a in [255, 256, 512, u32::MAX] {
+            assert_eq!(blend_ui(pack(10, 20, 30), (200, 100, 50), a), expected);
+            assert_eq!(blend_ui(UI_TRANSPARENT, (200, 100, 50), a), expected);
+        }
+    }
+
+    #[test]
+    fn dim_backdrop_preserves_gpu_translucency_and_guards_factor() {
+        let orig = [UI_TRANSPARENT, pack(180, 90, 30)];
+        for factor in [0, 1] {
+            let mut buf = orig;
+            dim_backdrop(&mut buf, factor);
+            assert_eq!(buf, orig, "factor {factor} must be a no-op");
+        }
+        let mut buf = orig;
+        dim_backdrop(&mut buf, 3);
+        // Transparent GPU UI pixel becomes translucent black (NOT opaque black 0x0000_0000).
+        let top = buf[0] >> 24;
+        assert!(top > 0 && top < 0xff, "expected translucent top byte, got {top:#x}");
+        assert_eq!(255 - top, 170);
+        assert_eq!(buf[0] & 0x00ff_ffff, 0);
+        // Opaque CPU pixel stays opaque and dims RGB to ~1/3.
+        assert_eq!(buf[1] >> 24, 0);
+        assert!((59..=61).contains(&((buf[1] >> 16) & 0xff)));
+        assert!((29..=31).contains(&((buf[1] >> 8) & 0xff)));
+        assert!((9..=11).contains(&(buf[1] & 0xff)));
+    }
 }
+

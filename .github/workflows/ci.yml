@@ -37,6 +37,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: wasm32-unknown-unknown
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -45,22 +46,33 @@ jobs:
       - name: Build (default features)
         run: cargo build --locked
 
-      - name: Build (--features gpu)
-        run: cargo build --locked --features gpu
+      - name: Check & Clippy (--no-default-features)
+        run: |
+          cargo check --locked --no-default-features --all-targets
+          cargo clippy --locked --no-default-features --all-targets -- -D warnings
+
+      - name: Clippy (default features, -D warnings)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Clippy (--features gpu,plugins, -D warnings)
+        run: cargo clippy --locked --features gpu,plugins --all-targets -- -D warnings
 
       # The wry/WebView embed is a macOS feature (WKWebView); skip elsewhere.
-      - name: Build (--features gpu,webview)
+      - name: Build & Clippy (--features gpu,webview)
         if: runner.os == 'macOS'
-        run: cargo build --locked --features gpu,webview
+        run: |
+          cargo build --locked --features gpu,webview
+          cargo clippy --locked --features gpu,webview --all-targets -- -D warnings
+
+      - name: Build WASM plugin example (examples/hello_plugin)
+        run: |
+          cargo clippy --manifest-path examples/hello_plugin/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+          cargo build --manifest-path examples/hello_plugin/Cargo.toml --target wasm32-unknown-unknown --release
 
       # Audit modules (src/audit) are adversarial/perf harnesses that spawn real
       # shells and take minutes; they run via the manual `audit` job below.
-      - name: Test (unit tests, audit suites excluded)
-        run: 'cargo test --locked --bin rift -- --skip audit::'
-
-      - name: Clippy (warnings allowed for now)
-        # TODO: tighten to `-D warnings` once the existing backlog is cleared.
-        run: cargo clippy --locked --all-targets -- -W clippy::all || true
+      - name: Test (unit tests, default + plugins, audit suites excluded)
+        run: 'cargo test --locked --features gpu,plugins --bin rift -- --skip audit::'
 
   audit:
     # Opt-in: Actions tab -> CI -> Run workflow. Real shells + timing-sensitive checks.
@@ -71,5 +83,5 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked --release --bin rift audit::robust audit::textops audit::splits audit::escapes -- --nocapture --test-threads=1
+      - run: cargo test --locked --release --bin rift -- --nocapture --test-threads=1 audit::robust audit::textops audit::splits audit::escapes
       - run: cargo test --locked --release --bin rift audit::perf -- --ignored --nocapture --test-threads=1

@@ -673,20 +673,35 @@ fn dot(cx: &mut Ctx, x: usize, y: usize, d: usize, c: Rgb, alpha: u8) {
 }
 
 /// Badges on the tab bar: an accent dot + count, amber and pulsing when any
-/// agent in the tab needs you. Drawn into the left padding of each tab.
+/// agent in the tab needs you. Drawn into the left padding of each visible tab,
+/// aligned with horizontal tab scrolling and the right-side MCP indicator reserve.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_tab_badges(buf: &mut [u32], w: usize, h: usize, font: &mut FontManager, theme: &Theme, tab_bar_h: usize, reg: &AgentRegistry, win: u64, tab_count: usize, t: f32) {
+pub fn draw_tab_badges(
+    buf: &mut [u32],
+    w: usize,
+    h: usize,
+    font: &mut FontManager,
+    theme: &Theme,
+    tab_bar_h: usize,
+    reg: &AgentRegistry,
+    win: u64,
+    tab_count: usize,
+    mcp_clients: u16,
+    tab_scroll: usize,
+    t: f32,
+) {
     let badges = tab_badges_in(reg, win, tab_count);
     if badges.iter().all(|b| b.count == 0) {
         return;
     }
     let (cw, ch) = (font.cell_width, font.cell_height);
+    let mcp_reserve = crate::ui::tabbar::mcp_reserve_width(mcp_clients, cw);
+    let slots = crate::ui::tabbar::layout_scrolled_with_reserve(w, tab_count, tab_bar_h, mcp_reserve, cw, tab_scroll).tabs;
     let tk = Tokens::new(theme, cw, ch);
     let mut cx = Ctx::new(buf, w, h, font, &tk);
     let tk = cx.tk;
-    let slots = crate::ui::tabbar::layout(w, tab_count, tab_bar_h).tabs;
-    for (i, b) in badges.iter().enumerate() {
-        let Some(&(x0, x1)) = slots.get(i) else { break };
+    for (i, (x0, x1)) in slots {
+        let Some(b) = badges.get(i) else { continue };
         if b.count == 0 || x1.saturating_sub(x0) < 10 * cw {
             continue;
         }
@@ -1046,5 +1061,34 @@ pub(crate) mod tests {
     #[test]
     fn ellipsize_used_for_titles() {
         assert_eq!(crate::ui::kit::ellipsize("Claude Code", 5), "Clau\u{2026}");
+    }
+
+    #[test]
+    fn draw_tab_badges_aligns_with_tab_scroll_and_mcp_reserve() {
+        let mut font = FontManager::new(&crate::config::find_font_path(), 14.0);
+        let cw = font.cell_width;
+        let theme = Theme::catppuccin_mocha();
+        let tab_bar_h = 36usize;
+        // Narrow bar (50 cells wide) with 8 tabs forces horizontal tab overflow.
+        let w = 50 * cw;
+        let h = tab_bar_h;
+        // Agent lives ONLY on tab index 5 (`uid = 1`, window 0).
+        let reg = registry_with(&[(1, 5, "wait")]);
+
+        // Scroll = 0: tab 5 is offscreen to the right -> buffer stays untouched!
+        let mut buf0 = vec![0u32; w * h];
+        draw_tab_badges(&mut buf0, w, h, &mut font, &theme, tab_bar_h, &reg, 0, 8, 2, 0, 0.25);
+        assert!(buf0.iter().all(|&px| px == 0), "offscreen tab 5 must not paint its badge onto visible tab 0..N");
+
+        // Scroll = 5 with 2 MCP clients connected: tab 5 is visible and painted inside its scrolled/MCP-reserved slot!
+        let mcp_reserve = crate::ui::tabbar::mcp_reserve_width(2, cw);
+        let vp = crate::ui::tabbar::layout_scrolled_with_reserve(w, 8, tab_bar_h, mcp_reserve, cw, 5);
+        let &(x0, x1) = &vp.tabs.iter().find(|(idx, _)| *idx == 5).expect("tab 5 visible").1;
+        let mut buf5 = vec![0u32; w * h];
+        draw_tab_badges(&mut buf5, w, h, &mut font, &theme, tab_bar_h, &reg, 0, 8, 2, 5, 0.25);
+        let painted_in_slot = (0..h).any(|y| (x0..x1.min(w)).any(|x| buf5[y * w + x] != 0));
+        assert!(painted_in_slot, "tab 5 badge must be painted inside scrolled/MCP-reserved slot ({x0}..{x1})");
+        let painted_outside_slot = (0..h).any(|y| (0..w).filter(|x| *x < x0 || *x >= x1).any(|x| buf5[y * w + x] != 0));
+        assert!(!painted_outside_slot, "tab 5 badge must not bleed outside its slot ({x0}..{x1})");
     }
 }

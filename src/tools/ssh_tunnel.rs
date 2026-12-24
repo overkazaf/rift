@@ -13,9 +13,9 @@ pub struct SshTunnelView {
 
 #[derive(Debug, PartialEq, Eq)]
 struct TunnelInfo {
+    bind_addr: String,
     local_port: u16,
-    remote_host: String,
-    remote_port: u16,
+    remote_target: Option<String>,
     status: String,
 }
 
@@ -122,7 +122,7 @@ impl SshTunnelView {
                 if ty + ch >= content_limit {
                     break;
                 }
-                let line = format!(":{} -> {}:{} [{}]", t.local_port, t.remote_host, t.remote_port, t.status);
+                let line = t.display_line();
                 crate::ui::render_text(buffer, width, font, &line, px + 16, ty, (166, 227, 161));
                 ty += ch + 4;
             }
@@ -130,6 +130,18 @@ impl SshTunnelView {
 
         let footer_y = (py + ph).saturating_sub(ch + 10);
         crate::ui::render_text(buffer, width, font, "r: refresh  Esc: close", px + 16, footer_y, crate::ui::dim(theme.fg, 0.3));
+    }
+}
+
+impl TunnelInfo {
+    fn display_line(&self) -> String {
+        match &self.remote_target {
+            Some(target) => format!(
+                "{}:{} -> {} [{}]",
+                self.bind_addr, self.local_port, target, self.status
+            ),
+            None => format!("{}:{} [{}]", self.bind_addr, self.local_port, self.status),
+        }
     }
 }
 
@@ -151,20 +163,19 @@ fn fetch_tunnels(cancel: &AtomicBool) -> Vec<TunnelInfo> {
 fn parse_lsof_tunnels(text: &str) -> Vec<TunnelInfo> {
     let mut tunnels = Vec::new();
     for line in text.lines() {
-        if line.contains("ssh") && line.contains("LISTEN") {
-            let cols: Vec<&str> = line.split_whitespace().collect();
-            if cols.len() >= 9 {
-                let addr = cols[8];
-                if let Some(port_str) = addr.rsplit(':').next() {
-                    if let Ok(port) = port_str.parse::<u16>() {
-                        tunnels.push(TunnelInfo {
-                            local_port: port,
-                            remote_host: "localhost".into(),
-                            remote_port: port,
-                            status: "LISTENING".into(),
-                        });
-                    }
-                }
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 10 && cols[0].starts_with("ssh") && cols[9..].contains(&"(LISTEN)") {
+            if let Some((bind_host, port)) = cols[8]
+                .rsplit_once(':')
+                .filter(|(h, _)| !h.is_empty())
+                .and_then(|(h, p)| p.parse::<u16>().ok().map(|port| (h, port)))
+            {
+                tunnels.push(TunnelInfo {
+                    bind_addr: bind_host.to_string(),
+                    local_port: port,
+                    remote_target: None,
+                    status: "LISTENING".into(),
+                });
             }
         }
     }
@@ -176,18 +187,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_ssh_listen_lines() {
+    fn parses_ssh_listen_lines_by_command_column_without_fabricating_localhost() {
         let sample = "\
-COMMAND   PID USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME
-ssh      1234 user    5u  IPv4 0x1234567890abcdef      0t0  TCP 127.0.0.1:5432 (LISTEN)
-ssh      1234 user    6u  IPv6 0x1234567890abcdef      0t0  TCP [::1]:8080 (LISTEN)
-node     9999 user    7u  IPv4 0x1234567890abcdef      0t0  TCP *:3000 (LISTEN)
-ssh      1234 user    8u  IPv4 0x1234567890abcdef      0t0  TCP 10.0.0.2:50000->10.0.0.1:22 (ESTABLISHED)
+COMMAND   PID USER     FD   TYPE             DEVICE SIZE/OFF NODE NAME
+ssh      1234 user      5u  IPv4 0x1234567890abcdef      0t0  TCP 127.0.0.1:5432 (LISTEN)
+ssh      1234 user      6u  IPv6 0x1234567890abcdef      0t0  TCP [::1]:8080 (LISTEN)
+node     9999 sshadmin  7u  IPv4 0x1234567890abcdef      0t0  TCP *:3000 (LISTEN)
+postgres 4444 mysshusr  9u  IPv4 0x1234567890abcdef      0t0  TCP 127.0.0.1:5433 (LISTEN)
+ssh      1234 user      8u  IPv4 0x1234567890abcdef      0t0  TCP 10.0.0.2:50000->10.0.0.1:22 (ESTABLISHED)
 ";
         let tunnels = parse_lsof_tunnels(sample);
         assert_eq!(tunnels.len(), 2);
+        assert_eq!(tunnels[0].bind_addr, "127.0.0.1");
         assert_eq!(tunnels[0].local_port, 5432);
+        assert_eq!(tunnels[0].remote_target, None);
+        assert!(!tunnels[0].display_line().contains("localhost"));
+
+        assert_eq!(tunnels[1].bind_addr, "[::1]");
         assert_eq!(tunnels[1].local_port, 8080);
+        assert_eq!(tunnels[1].remote_target, None);
+        assert_eq!(tunnels[1].display_line(), "[::1]:8080 [LISTENING]");
     }
 
     #[test]
@@ -195,9 +214,9 @@ ssh      1234 user    8u  IPv4 0x1234567890abcdef      0t0  TCP 10.0.0.2:50000->
         let mut view = SshTunnelView::new();
         view.visible = true;
         view.tunnels.push(TunnelInfo {
+            bind_addr: "127.0.0.1".into(),
             local_port: 5432,
-            remote_host: "localhost".into(),
-            remote_port: 5432,
+            remote_target: None,
             status: "LISTENING".into(),
         });
         let theme = crate::config::Theme::rift_neon();

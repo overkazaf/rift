@@ -11,6 +11,8 @@
 [[ -t 1 ]] || return 0
 typeset -g _RIFT_INTEGRATION_LOADED=1
 typeset -g _rift_cmd_ran=0
+typeset -gi _rift_cols=0
+typeset -ga _rift_pipestatus=()
 
 # Percent-encode $1 into $REPLY (RFC 3986 unreserved chars + '/').
 _rift_urlencode() {
@@ -39,8 +41,12 @@ _rift_osc7() {
 }
 
 # precmd: command finished (D), then new prompt (A) + cwd.
+# Appended after user `.zshrc` precmd hooks (p10k, starship, ...) so those
+# hooks observe `$pipestatus` untouched; Zsh's `callhookfunc` (`noreturnval=1`)
+# automatically restores `$?` before each `precmd_functions` entry.
 _rift_precmd() {
-  builtin local s=$?
+  builtin local s=$? p="${pipestatus[*]}"
+  _rift_pipestatus=(${=p})
   if (( _rift_cmd_ran )); then
     builtin printf '\e]133;D;%d\a' "$s"
     _rift_cmd_ran=0
@@ -54,7 +60,7 @@ _rift_precmd() {
 # -> `\xNN` (so the payload never contains a raw terminator or separator).
 _rift_escape() {
   emulate -L zsh
-  local s=${1[1,8192]} out= c h
+  local LC_ALL=C s=${1[1,8192]} out= c h
   if [[ $s != *[[:cntrl:]]* && $s != *'\'* && $s != *';'* ]]; then
     REPLY=$s
     return
@@ -83,21 +89,51 @@ _rift_preexec() {
 
 # zle-line-init: prompt fully drawn, cursor sits where input starts (B).
 _rift_line_init() {
+  _rift_cols=$COLUMNS
   builtin printf '\e]133;B\a'
+}
+
+# Re-emit `133;B` if `$COLUMNS` changed while ZLE is active at the prompt start
+# (after `clear_prompt_for_resize` wiped the old prompt and Zsh redrew it).
+_rift_sync_cols_mark() {
+  if zle && (( _rift_cols != COLUMNS )); then
+    _rift_cols=$COLUMNS
+    if (( CURSOR == 0 )); then
+      builtin printf '\e]133;B\a'
+    fi
+  fi
+}
+
+_rift_line_pre_redraw() {
+  _rift_sync_cols_mark
 }
 
 # One-shot: runs before the first prompt, after all of .zshrc has loaded.
 _rift_bootstrap() {
-  builtin local s=$?
+  builtin local s=$? p="${pipestatus[*]}"
+  _rift_pipestatus=(${=p})
   add-zsh-hook -d precmd _rift_bootstrap
   unfunction _rift_bootstrap 2>/dev/null
-  # Run first so $? is still the user's command status, and so the marks
-  # bracket whatever other precmd hooks (p10k, starship) print.
-  precmd_functions=(_rift_precmd ${precmd_functions:#_rift_precmd})
+  # Append via `add-zsh-hook` so `.zshrc` precmd hooks (starship, p10k, omz)
+  # run first and read untouched `$pipestatus` while Zsh still restores `$?`
+  # for `_rift_precmd` before `$PROMPT` is rendered.
+  add-zsh-hook precmd _rift_precmd
   add-zsh-hook preexec _rift_preexec
   add-zsh-hook chpwd _rift_osc7
   if (( $+functions[add-zle-hook-widget] )); then
     add-zle-hook-widget line-init _rift_line_init
+    add-zle-hook-widget line-pre-redraw _rift_line_pre_redraw
+  fi
+  if (( $+functions[TRAPWINCH] )); then
+    functions -c TRAPWINCH _rift_orig_trapwinch
+    TRAPWINCH() {
+      _rift_orig_trapwinch "$@"
+      _rift_sync_cols_mark
+    }
+  else
+    TRAPWINCH() {
+      _rift_sync_cols_mark
+    }
   fi
   # This first prompt: precmd_functions was already snapshotted, so emit A here.
   builtin printf '\e]133;A\a'

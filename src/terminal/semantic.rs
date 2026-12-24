@@ -155,12 +155,17 @@ impl Terminal {
             return None;
         }
         let text = if self.blocks.osc_seen() {
-            if !self.at_shell_prompt() {
+            if self.at_shell_prompt() {
+                let mut t = self.typed_input()?;
+                t.push_str(&self.cursor_tail());
+                t
+            } else if self.blocks.prompt_start_line().is_some() {
+                // `clear_prompt_for_resize` cleared stale `cmd_start`/`cont_starts`
+                // and the shell redrew its prompt without a fresh `133;B` yet.
+                self.scrape_command_line()?
+            } else {
                 return None;
             }
-            let mut t = self.typed_input()?;
-            t.push_str(&self.cursor_tail());
-            t
         } else {
             self.scrape_command_line()?
         };
@@ -243,6 +248,9 @@ impl Terminal {
             b'A' => {
                 self.push_mark(MarkKind::PromptStart, None);
                 self.blocks.on_prompt_start(line);
+                // Any interrupted multi-chunk Kitty image stream from the prior
+                // command must not swallow or corrupt transfers at the new prompt.
+                self.image_store.reset_pending();
                 // The shell owns the tty again, so the previous command's
                 // mouse-tracking mode - if it never got reset because the
                 // program was killed - must not leak click reports into the

@@ -96,6 +96,12 @@ impl ConfirmModal {
         !self.queue.is_empty()
     }
 
+    /// Whether the currently active or any queued confirmation request matches `pred`.
+    #[allow(dead_code)]
+    pub fn has_action(&self, pred: impl Fn(&ConfirmAction) -> bool) -> bool {
+        self.queue.iter().any(|r| pred(&r.action))
+    }
+
     pub fn push(&mut self, req: ConfirmRequest) {
         let first = self.queue.is_empty();
         self.queue.push_back(req);
@@ -834,4 +840,23 @@ mod tests {
         assert_eq!(m.handle_mouse_up(46, 12).unwrap().1, Some(1));
         assert!(!m.visible());
     }
+
+    #[test]
+    fn has_action_checks_active_and_queued_requests() {
+        let mut m = ConfirmModal::new();
+        assert!(!m.has_action(|_| true));
+        let mut r1 = req(2, 1, Some(1));
+        r1.action = ConfirmAction::CloseTab { idx: 2 };
+        let mut r2 = req(2, 1, Some(1));
+        r2.action = ConfirmAction::Quit;
+        m.push(r1);
+        m.push(r2);
+        assert!(m.has_action(|a| matches!(a, ConfirmAction::CloseTab { idx: 2 })));
+        assert!(m.has_action(|a| matches!(a, ConfirmAction::Quit)));
+        assert!(!m.has_action(|a| matches!(a, ConfirmAction::CloseTab { idx: 9 })));
+        let _ = m.handle_key(ConfirmKey::Escape);
+        assert!(!m.has_action(|a| matches!(a, ConfirmAction::CloseTab { .. })));
+        assert!(m.has_action(|a| matches!(a, ConfirmAction::Quit)));
+    }
 }
+

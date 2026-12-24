@@ -53,13 +53,14 @@ impl FileManager {
     }
 
     /// Update the directory shown by the file manager (typically the active
-    /// pane's CWD). Directory validation and listing run off the UI thread;
-    /// invalid directories are ignored without blocking.
+    /// pane's CWD). When hidden, records `self.cwd = dir` without synchronous
+    /// `is_dir()` disk I/O on the UI thread; directory validation runs
+    /// asynchronously in [`refresh_async`].
     pub fn set_cwd(&mut self, cwd: Option<PathBuf>) {
         let Some(dir) = cwd else { return };
         if self.visible {
             self.refresh_dir(dir, false);
-        } else if dir.is_dir() {
+        } else {
             self.cwd = dir;
         }
     }
@@ -73,17 +74,21 @@ impl FileManager {
     pub fn toggle(&mut self) {
         self.visible = !self.visible;
         if self.visible {
-            self.refresh();
+            self.refresh_async();
         } else {
             self.task.cancel();
         }
     }
 
-    /// Kick off an asynchronous directory listing for `self.cwd`. Never blocks
-    /// the UI thread; call [`poll_async`] to adopt finished results.
-    pub fn refresh(&mut self) {
+    /// Kick off an asynchronous directory validation and listing for `self.cwd`.
+    /// Never blocks the UI thread; call [`poll_async`] to adopt finished results.
+    pub fn refresh_async(&mut self) {
         let dir = self.cwd.clone();
         self.refresh_dir(dir, true);
+    }
+
+    pub fn refresh(&mut self) {
+        self.refresh_async();
     }
 
     fn refresh_dir(&mut self, dir: PathBuf, show_err: bool) {
@@ -368,5 +373,32 @@ mod tests {
         assert!(fm.error.is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_cwd_when_hidden_does_not_stat_synchronously_and_validates_in_refresh_async() {
+        let mut fm = FileManager::new();
+        assert!(!fm.visible);
+        let unvalidated = std::env::temp_dir().join(format!(
+            "rift-fm-hidden-unvalidated-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&unvalidated);
+
+        // Must store `cwd` directly without calling `is_dir()` (which would reject a non-existent path)
+        // and without spawning background work while hidden.
+        fm.set_cwd(Some(unvalidated.clone()));
+        assert_eq!(fm.cwd(), unvalidated.as_path());
+        assert!(!fm.is_loading());
+
+        // Async validation runs only when `refresh_async` / `toggle` is triggered.
+        fm.visible = true;
+        fm.refresh_async();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !fm.poll_async() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(fm.error.is_some());
     }
 }

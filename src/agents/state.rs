@@ -424,13 +424,20 @@ impl Machine {
     /// Result of scanning the screen: the label of an approval prompt, or `None`.
     pub fn on_screen(&mut self, now: Instant, prompt: Option<String>) {
         match prompt {
-            Some(label) => match &mut self.prompt {
-                Some((_, l)) => *l = label,
-                None => self.prompt = Some((now, label)),
-            },
+            Some(label) => {
+                self.prompt_gone_at = None;
+                match &mut self.prompt {
+                    Some((_, l)) => *l = label,
+                    None => self.prompt = Some((now, label)),
+                }
+            }
             None => {
-                if self.prompt.take().is_some() && self.state == AgentState::WaitingForUser && self.waiting_from_screen {
-                    self.prompt_gone_at = Some(now);
+                let had_prompt = self.prompt.take().is_some();
+                if self.state == AgentState::WaitingForUser && self.prompt_gone_at.is_none() {
+                    let user_answered = self.last_input.is_some_and(|t| t > self.since);
+                    if (self.waiting_from_screen && had_prompt) || (!self.waiting_from_screen && (had_prompt || user_answered)) {
+                        self.prompt_gone_at = Some(now);
+                    }
                 }
             }
         }
@@ -1088,5 +1095,35 @@ mod tests {
         assert!(m.next_deadline().is_some());
         m.on_title_hint(t0 + ms(70), Some(true));
         assert_eq!(m.next_deadline(), None);
+    }
+
+    #[test]
+    fn hook_and_osc_waiting_clears_after_prompt_dismissed_or_user_input() {
+        let t0 = Instant::now();
+        // 1. Hook-initiated WaitingForUser with an approval prompt seen on screen, then dismissed silently.
+        let mut m = Machine::new(t0);
+        m.on_hook(t0, HookKind::Working, None);
+        m.on_hook(t0 + ms(100), HookKind::Waiting, Some("approve bash"));
+        assert_eq!(m.state, AgentState::WaitingForUser);
+        // Without a prompt seen or user input yet, empty screen does NOT clear hook wait prematurely.
+        m.on_screen(t0 + ms(150), None);
+        m.tick(t0 + ms(5000));
+        assert_eq!(m.state, AgentState::WaitingForUser);
+
+        // Prompt appears on screen, then user dismisses it (prompt -> None).
+        m.on_screen(t0 + ms(5100), Some("approve tool use".into()));
+        m.on_screen(t0 + ms(5200), None);
+        assert!(m.next_deadline().is_some(), "prompt_gone_at must arm deadline for hook-initiated wait");
+        m.tick(t0 + ms(5200) + m.timing.waiting_clear);
+        assert_eq!(m.state, AgentState::Idle);
+
+        // 2. OSC-initiated WaitingForUser where user presses Esc inside echo window (no prompt match, no post-echo bytes).
+        let mut m2 = Machine::new(t0);
+        m2.on_notification(t0, NoteClass::Approval("permission needed".into()));
+        assert_eq!(m2.state, AgentState::WaitingForUser);
+        m2.on_user_input(t0 + ms(200), false);
+        m2.on_screen(t0 + ms(250), None);
+        m2.tick(t0 + ms(250) + m2.timing.waiting_clear);
+        assert_eq!(m2.state, AgentState::Idle);
     }
 }

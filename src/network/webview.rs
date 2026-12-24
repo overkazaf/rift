@@ -51,7 +51,18 @@ pub(crate) fn is_safe_new_window_url(url: &str) -> bool {
     } else {
         return false;
     };
-    !rest.is_empty() && !rest.starts_with('/')
+    !rest.is_empty() && !rest.starts_with(['/', '?', '#'])
+}
+
+/// Strict URL scheme allowlist for WebView navigations (`http://`, `https://`, `about:blank`).
+pub(crate) fn is_allowed_navigation_url(url: &str) -> bool {
+    if url.chars().any(char::is_control) {
+        return false;
+    }
+    if url.eq_ignore_ascii_case("about:blank") {
+        return true;
+    }
+    is_safe_new_window_url(url)
 }
 
 #[allow(dead_code)]
@@ -83,6 +94,10 @@ impl WebViewPane {
     ) -> Result<Self, String> {
         use std::sync::mpsc::channel;
         use wry::{NewWindowResponse, PageLoadEvent, WebViewBuilder};
+
+        if !is_allowed_navigation_url(url) {
+            return Err(format!("Disallowed WebView URL scheme: {url}"));
+        }
 
         let (tx, rx) = channel::<WvEvent>();
         // Each handler gets its own sender; every send also wakes the event loop.
@@ -118,9 +133,14 @@ impl WebViewPane {
                 sender(&t1, &w1, e);
             })
             .with_document_title_changed_handler(move |title| sender(&t2, &w2, WvEvent::Title(title)))
-            .with_navigation_handler(move |_url| {
-                sender(&t3, &w3, WvEvent::Navigated);
-                true
+            .with_navigation_handler(move |nav_url| {
+                if is_allowed_navigation_url(&nav_url) {
+                    sender(&t3, &w3, WvEvent::Navigated);
+                    true
+                } else {
+                    log::warn!("WebView blocked navigation with disallowed scheme: {nav_url}");
+                    false
+                }
             })
             .with_new_window_req_handler(move |url, _features| {
                 if is_safe_new_window_url(&url) {
@@ -227,6 +247,10 @@ impl WebViewPane {
     }
 
     pub fn navigate(&mut self, url: &str) {
+        if !is_allowed_navigation_url(url) {
+            log::warn!("WebView refused navigate() to disallowed URL: {url}");
+            return;
+        }
         #[cfg(feature = "webview")]
         {
             let _ = self.webview.load_url(url);
@@ -328,18 +352,46 @@ fn logical_rect((x, y, w, h): LogicalBounds) -> wry::Rect {
 
 #[cfg(test)]
 mod tests {
-    use super::is_safe_new_window_url;
+    use super::{is_allowed_navigation_url, is_safe_new_window_url};
 
     #[test]
     fn new_window_allows_only_http_and_https() {
         assert!(is_safe_new_window_url("https://example.com/path"));
         assert!(is_safe_new_window_url("http://localhost:3000"));
         assert!(is_safe_new_window_url("HTTPS://EXAMPLE.COM"));
+        assert!(!is_safe_new_window_url("about:blank"));
         assert!(!is_safe_new_window_url("file:///etc/passwd"));
         assert!(!is_safe_new_window_url("javascript:alert(1)"));
         assert!(!is_safe_new_window_url("ssh://evil.example"));
         assert!(!is_safe_new_window_url("custom-app://open"));
         assert!(!is_safe_new_window_url("https:///etc/passwd"));
         assert!(!is_safe_new_window_url("https://example.com/\nfoo"));
+    }
+
+    #[test]
+    fn navigation_allowlist_permits_only_http_https_and_about_blank() {
+        assert!(is_allowed_navigation_url("https://example.com/path"));
+        assert!(is_allowed_navigation_url("http://localhost:8080"));
+        assert!(is_allowed_navigation_url("about:blank"));
+        assert!(is_allowed_navigation_url("ABOUT:BLANK"));
+
+        for blocked in [
+            "file:///etc/passwd",
+            "ssh://evil.example",
+            "javascript:alert(1)",
+            "vscode://file/etc/passwd",
+            "data:text/html,<script>alert(1)</script>",
+            "blob:https://example.com/uuid",
+            "view-source:https://example.com",
+            "about:srcdoc",
+            "https:///etc/passwd",
+            "http://?q=1",
+            "https://example.com/\r\ninjected",
+        ] {
+            assert!(
+                !is_allowed_navigation_url(blocked),
+                "expected {blocked:?} to be blocked"
+            );
+        }
     }
 }

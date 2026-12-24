@@ -34,7 +34,7 @@ _rift_osc7() {
 
 # Escape $1 into $REPLY for OSC 633;E: `\` -> `\\`, `;` and control chars -> `\xNN`.
 _rift_escape() {
-  local s=${1:0:8192} out= c h i
+  local LC_ALL=C s=${1:0:8192} out= c h i
   if [[ $s != *[[:cntrl:]]* && $s != *\\* && $s != *\;* ]]; then
     REPLY=$s
     return
@@ -55,7 +55,9 @@ _rift_escape() {
 # Before D, the exact command text (from history) goes out as OSC 633;E, so the
 # block never depends on screen contents (PS2 "> " prompts, right prompts, ...).
 _rift_precmd_first() {
-  local s=$?
+  local s=$? ps=("${PIPESTATUS[@]}")
+  _rift_pipestatus=("${ps[@]}")
+  local ran=${_rift_cmd_started-0}
   _rift_in_prompt=1
   _rift_cmd_started=0
   # (HISTCMD is useless here: bash 3.2 reports 1 inside functions.) A new
@@ -66,7 +68,12 @@ _rift_precmd_first() {
     num=${BASH_REMATCH[1]}
     cmd=${BASH_REMATCH[2]}
   fi
-  if [[ -n ${_rift_prompted-} ]]; then
+  # If `promptvars` was disabled so PS0 could not arm `_rift_cmd_started`, fall
+  # back to history advancement to detect that a command executed.
+  if [[ $ran != 1 && ${_rift_has_ps0-0} == 1 ]] && ! shopt -q promptvars && [[ -n $num && $num != "${_rift_histnum-}" ]]; then
+    ran=1
+  fi
+  if [[ -n ${_rift_prompted-} && $ran == 1 ]]; then
     if [[ -n $num && $num != "${_rift_histnum-}" ]]; then
       _rift_escape "$cmd"
       printf '\e]633;E;%s\a' "$REPLY"
@@ -83,7 +90,7 @@ _rift_precmd_first() {
 # Runs LAST in PROMPT_COMMAND (after starship & co. rebuilt PS1): append B to
 # PS1, and to the continuation prompt PS2 so multi-line input is tracked.
 _rift_precmd_last() {
-  local s=$?
+  local s=$? ps=("${PIPESTATUS[@]}")
   case $PS1 in
     *'133;B'*) ;;
     *) PS1=$PS1'\[\e]133;B\a\]' ;;
@@ -92,20 +99,41 @@ _rift_precmd_last() {
     *'133;B'*) ;;
     *) PS2=${PS2-> }'\[\e]133;B\a\]' ;;
   esac
+  # Re-sync `_rift_histnum` after user `PROMPT_COMMAND` hooks (which may run
+  # `history -c; history -r` and renumber history entries).
+  local h re='^[[:space:]]*([0-9]+)\*?[[:space:]]+'
+  h=$(HISTTIMEFORMAT= builtin history 1 2>/dev/null)
+  if [[ $h =~ $re ]]; then
+    _rift_histnum=${BASH_REMATCH[1]}
+  else
+    _rift_histnum=
+  fi
   _rift_in_prompt=0
   return $s
 }
 
-# Hand-rolled PROMPT_COMMAND install (string form on bash < 5.1, array after).
-if [[ $(declare -p PROMPT_COMMAND 2>/dev/null) == "declare -a"* ]]; then
+# Install PROMPT_COMMAND: always use the array form on bash >= 5.1 so bash
+# natively saves and restores both `$?` and `PIPESTATUS` across elements.
+if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+  if [[ $(declare -p PROMPT_COMMAND 2>/dev/null) == "declare -a"* ]]; then
+    PROMPT_COMMAND=(_rift_precmd_first "${PROMPT_COMMAND[@]}" _rift_precmd_last)
+  elif [[ -n ${PROMPT_COMMAND-} ]]; then
+    PROMPT_COMMAND=(_rift_precmd_first "$PROMPT_COMMAND" _rift_precmd_last)
+  else
+    PROMPT_COMMAND=(_rift_precmd_first _rift_precmd_last)
+  fi
+elif [[ $(declare -p PROMPT_COMMAND 2>/dev/null) == "declare -a"* ]]; then
   PROMPT_COMMAND=(_rift_precmd_first "${PROMPT_COMMAND[@]}" _rift_precmd_last)
 else
   PROMPT_COMMAND="_rift_precmd_first"$'\n'"${PROMPT_COMMAND-}"$'\n'"_rift_precmd_last"
 fi
 
-# C (output starts): PS0 is printed after Enter, before execution (bash >= 4.4).
+# C (output starts): PS0 is printed after Enter on a real command, before
+# execution (bash >= 4.4). Arm `_rift_cmd_started=1` in-process via zero-fork
+# parameter expansion so empty Enter / ^C never emit a phantom `133;D`.
 if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) )); then
-  PS0=${PS0-}'\e]133;C\a'
+  _rift_has_ps0=1
+  PS0=${PS0-}'${PS0:$((_rift_cmd_started=1,0)):0}\e]133;C\a'
 elif [[ -z $(trap -p DEBUG) ]]; then
   # bash < 4.4 has no PS0: mark C from a DEBUG trap. functrace makes the trap
   # fire inside subshells too, so `(exit 42)` / `(cd x; ls)` still get a C.

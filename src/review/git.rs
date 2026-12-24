@@ -306,13 +306,23 @@ pub fn safe_target(repo_root: &Path, rel: &str) -> Result<PathBuf, PathError> {
     }
     let root = repo_root.canonicalize().map_err(|e| PathError::Io(format!("{}: {e}", repo_root.display())))?;
     let target = root.join(p);
-    // Resolve the parent chain: the nearest existing ancestor must stay inside the root.
+    // Resolve the parent chain: the nearest existing ancestor must stay inside the root
+    // and must never resolve into `.git` internals through an intra-repo symlink.
     let mut anc = target.parent().map(Path::to_path_buf).unwrap_or_else(|| root.clone());
     loop {
         match anc.canonicalize() {
             Ok(c) => {
                 if !c.starts_with(&root) {
                     return Err(PathError::Symlink);
+                }
+                if let Ok(rel_c) = c.strip_prefix(&root) {
+                    for comp in rel_c.components() {
+                        if let Component::Normal(n) = comp {
+                            if n.to_string_lossy().eq_ignore_ascii_case(".git") {
+                                return Err(PathError::Escapes);
+                            }
+                        }
+                    }
                 }
                 break;
             }
@@ -324,6 +334,16 @@ pub fn safe_target(repo_root: &Path, rel: &str) -> Result<PathBuf, PathError> {
         }
     }
     Ok(target)
+}
+
+fn normal_components(rel: &str) -> Vec<&std::ffi::OsStr> {
+    Path::new(rel)
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(n) => Some(n),
+            _ => None,
+        })
+        .collect()
 }
 
 /// What to do to one path to bring it back to the base tree.
@@ -367,48 +387,93 @@ pub fn revert(repo_root: &Path, base_tree: &str, ops: &[RevertOp]) -> Result<usi
     let mut targets = Vec::with_capacity(ops.len());
     for op in ops {
         let t = safe_target(repo_root, op.path()).map_err(|e| format!("{}: {e}", op.path()))?;
-        targets.push(t);
+        let comps = normal_components(op.path());
+        if let RevertOp::Delete(p) = op {
+            let mut cur = canonical_root.clone();
+            for comp in &comps[..comps.len().saturating_sub(1)] {
+                cur.push(comp);
+                if let Ok(m) = std::fs::symlink_metadata(&cur) {
+                    if m.file_type().is_symlink() {
+                        return Err(format!("{p}: parent path is a symlink; refusing to delete"));
+                    }
+                }
+            }
+        }
+        targets.push((t, comps));
     }
     // Deletions first so files inside a conflicting directory (or case-only
     // renames on case-insensitive filesystems) are removed before restoring.
     let mut n = 0;
-    for (op, t) in ops.iter().zip(&targets) {
-        if let RevertOp::Delete(_) = op {
+    for (op, (t, comps)) in ops.iter().zip(&targets) {
+        if let RevertOp::Delete(p) = op {
+            let mut cur = canonical_root.clone();
+            let mut parent_missing = false;
+            for comp in &comps[..comps.len().saturating_sub(1)] {
+                cur.push(comp);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(m) if m.file_type().is_symlink() => {
+                        return Err(format!("{p}: parent path is a symlink; refusing to delete"));
+                    }
+                    Ok(m) if !m.is_dir() => {
+                        return Err(format!("{p}: parent path is not a directory; refusing to delete"));
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        parent_missing = true;
+                        break;
+                    }
+                    Err(e) => return Err(format!("{p}: {e}")),
+                }
+            }
+            if parent_missing {
+                continue;
+            }
             match std::fs::symlink_metadata(t) {
-                Ok(m) if m.is_dir() => return Err(format!("{}: is a directory now; not deleting", op.path())),
+                Ok(m) if m.is_dir() => return Err(format!("{p}: is a directory now; not deleting")),
                 Ok(_) => {
-                    std::fs::remove_file(t).map_err(|e| format!("{}: {e}", op.path()))?;
+                    std::fs::remove_file(t).map_err(|e| format!("{p}: {e}"))?;
                     n += 1;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("{}: {e}", op.path())),
+                Err(e) => return Err(format!("{p}: {e}")),
             }
         }
     }
     let mut restores: Vec<&str> = Vec::new();
-    for (op, t) in ops.iter().zip(&targets) {
+    for (op, (t, comps)) in ops.iter().zip(&targets) {
         if let RevertOp::Restore(p) = op {
-            // If a file in `base_tree` was replaced by a directory on disk, remove
-            // the conflicting directory before `checkout-index` restores the file.
-            if let Ok(m) = std::fs::symlink_metadata(t) {
-                if m.is_dir() {
-                    std::fs::remove_dir_all(t).map_err(|e| format!("{p}: {e}"))?;
+            // Walk top-down from `canonical_root` through every intermediate component
+            // BEFORE inspecting or removing `t`, so an intermediate symlink (or blocking
+            // regular file) is unlinked first and `remove_dir_all` never traverses a symlink.
+            let mut cur = canonical_root.clone();
+            let mut parent_unlinked_or_missing = false;
+            for comp in &comps[..comps.len().saturating_sub(1)] {
+                cur.push(comp);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+                        std::fs::remove_file(&cur).map_err(|e| format!("{p}: {e}"))?;
+                        parent_unlinked_or_missing = true;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        parent_unlinked_or_missing = true;
+                        break;
+                    }
+                    Err(e) => return Err(format!("{p}: {e}")),
                 }
             }
-            // Conversely, if a parent path is currently a regular file/symlink,
-            // remove it so `checkout-index` can create parent directories.
-            let mut anc = t.parent();
-            while let Some(dir) = anc {
-                if dir == canonical_root || !dir.starts_with(&canonical_root) {
-                    break;
-                }
-                if let Ok(m) = std::fs::symlink_metadata(dir) {
-                    if !m.is_dir() {
-                        std::fs::remove_file(dir).map_err(|e| format!("{p}: {e}"))?;
+            if !parent_unlinked_or_missing {
+                // Every parent component is a real directory; if a file in `base_tree`
+                // was replaced by a symlink or directory on disk, remove it before
+                // `checkout-index` restores the file.
+                if let Ok(m) = std::fs::symlink_metadata(t) {
+                    if m.file_type().is_symlink() {
+                        std::fs::remove_file(t).map_err(|e| format!("{p}: {e}"))?;
+                    } else if m.is_dir() {
+                        std::fs::remove_dir_all(t).map_err(|e| format!("{p}: {e}"))?;
                     }
-                    break;
                 }
-                anc = dir.parent();
             }
             restores.push(p.as_str());
         }
@@ -726,5 +791,51 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         panic!("hook never wrote its pid file");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_to_dot_git_and_intermediate_symlink_traversals_are_blocked() {
+        let r = TempRepo::new("symlink-confine");
+        r.write("sub/tracked.txt", "original\n");
+        r.write("precious/sub_dir/keep.txt", "do not delete\n");
+        r.write("precious/victim.txt", "untouched\n");
+        r.commit_all("init");
+        let base = snapshot_tree(&r.dir).unwrap();
+
+        // 1. Symlink pointing at `.git` inside the repo must not allow reading/writing `.git` internals.
+        std::os::unix::fs::symlink(".git", r.dir.join("gitlink")).unwrap();
+        assert!(safe_target(&r.dir, "gitlink/HEAD").is_err(), "symlink into .git must be rejected");
+        assert!(safe_target(&r.dir, "gitlink/objects/info/packs").is_err(), "deep path through .git symlink must be rejected");
+        assert!(revert(&r.dir, &base, &[RevertOp::Delete("gitlink/HEAD".into())]).is_err());
+        assert!(revert(&r.dir, &base, &[RevertOp::Restore("gitlink/config".into())]).is_err());
+        assert!(r.exists(".git/HEAD"));
+        // Deleting the symlink leaf itself is safe and does not touch `.git`.
+        revert(&r.dir, &base, &[RevertOp::Delete("gitlink".into())]).unwrap();
+        assert!(!r.dir.join("gitlink").exists() && r.exists(".git/HEAD"));
+
+        // 2. Delete must abort if any intermediate parent component was replaced with an intra-repo symlink.
+        std::fs::remove_dir_all(r.dir.join("sub")).unwrap();
+        std::os::unix::fs::symlink("precious", r.dir.join("sub")).unwrap();
+        assert!(revert(&r.dir, &base, &[RevertOp::Delete("sub/victim.txt".into())]).is_err());
+        assert_eq!(r.read("precious/victim.txt"), "untouched\n");
+
+        // 3. Restore must unlink intermediate symlink `a` top-down BEFORE inspecting leaf `a/sub_dir`,
+        // so `precious/sub_dir` is never `remove_dir_all`'d when restoring file `a/sub_dir`.
+        let r2 = TempRepo::new("symlink-restore");
+        r2.write("a/sub_dir", "base file named sub_dir\n");
+        r2.write("precious/sub_dir/keep.txt", "precious directory content\n");
+        r2.commit_all("init");
+        let base2 = snapshot_tree(&r2.dir).unwrap();
+        std::fs::remove_dir_all(r2.dir.join("a")).unwrap();
+        std::os::unix::fs::symlink("precious", r2.dir.join("a")).unwrap();
+
+        revert(&r2.dir, &base2, &[RevertOp::Restore("a/sub_dir".into())]).unwrap();
+        assert_eq!(r2.read("precious/sub_dir/keep.txt"), "precious directory content\n");
+        assert!(
+            !std::fs::symlink_metadata(r2.dir.join("a")).unwrap().file_type().is_symlink(),
+            "intermediate symlink replaced by real directory"
+        );
+        assert_eq!(r2.read("a/sub_dir"), "base file named sub_dir\n");
     }
 }

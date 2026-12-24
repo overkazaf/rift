@@ -349,10 +349,14 @@ fn parse_hosts_json(content: &str) -> Vec<SavedHost> {
     hosts
 }
 
+fn save_hosts_to(path: &std::path::Path, hosts: &[SavedHost]) -> std::io::Result<()> {
+    let json = encode_hosts_json(hosts);
+    crate::tools::session::write_atomic_mode(path, json.as_bytes(), 0o600)
+}
+
 fn save_hosts(hosts: &[SavedHost]) {
     let path = hosts_path();
-    let json = encode_hosts_json(hosts);
-    if let Err(e) = crate::tools::session::write_atomic(&path, json.as_bytes()) {
+    if let Err(e) = save_hosts_to(&path, hosts) {
         log::warn!("Failed to save SSH hosts {}: {e}", path.display());
     }
 }
@@ -407,5 +411,26 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].alias, "old-box");
         assert_eq!(parsed[0].port, 22);
+    }
+
+    #[test]
+    fn save_hosts_enforces_0600_permissions() {
+        let dir = std::env::temp_dir().join(format!("rift-ssh-hosts-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("ssh_hosts.json");
+        let hosts = vec![SavedHost {
+            alias: "prod".into(),
+            host: "10.0.0.5".into(),
+            user: "deploy".into(),
+            port: 22,
+        }];
+        save_hosts_to(&path, &hosts).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "ssh_hosts.json must be 0600, got {mode:o}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
