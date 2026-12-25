@@ -76,7 +76,9 @@ fn claude(s: &mut Stage, idx: usize, ask: &Ask) {
     block.push(row("Bash command"));
     block.push(row(""));
     block.push(row(&format!("  {}", ask.command)));
-    block.push(row(&format!("  {}", ask.description)));
+    if !ask.description.is_empty() {
+        block.push(row(&format!("  {}", ask.description)));
+    }
     block.push(row(""));
     block.push(row("Do you want to proceed?"));
     block.push(row("\u{276f} 1. Yes"));

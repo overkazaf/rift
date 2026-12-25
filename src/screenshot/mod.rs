@@ -272,7 +272,7 @@ mod tests {
             return; // no monospace font on this machine
         }
         let dir = std::env::temp_dir().join(format!("rift-shot-test-{}", std::process::id()));
-        for scene in ["blocks", "fix-suggestion", "cmdk", "nl-command", "palette", "preview-accept", "mission-control", "search-regex", "preferences", "selection"] {
+        for scene in scenes::NAMES {
             let o = parse(&args(&["--screenshot", scene, "--out", dir.to_str().unwrap(), "--width", "800", "--height", "500"])).unwrap();
             let path = render_scene(scene, &o).unwrap();
             let bytes = std::fs::read(&path).unwrap();

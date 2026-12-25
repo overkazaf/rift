@@ -14,7 +14,7 @@ const HOME: &str = "/Users/maya/dev";
 
 const CARGO_TEST: Ask = Ask {
     command: "cargo test --bin rift",
-    description: "Run the unit tests",
+    description: "",
     always: "2. Yes, and don't ask again for cargo test commands in /Users/maya/dev/aurora",
     risk: None,
 };
