@@ -385,26 +385,25 @@
     });
   }
 
-  // ── 8. Bilingual EN / 中文 Switcher ──
+  // ── 8. Bilingual EN / 中文 Switcher & +5 // terminal theme Runtime ──
   var I18N = {
     en: {
-      "nav.agents": "14 Agents",
-      "nav.perf": "Architecture",
-      "nav.gallery": "UI Gallery",
-      "nav.tools": "32 Tools",
-      "nav.compare": "Compare",
-      "nav.shortcuts": "Shortcuts",
-      "nav.install": "Install",
-      "nav.eco": "Ecosystem",
-      "nav.star": "Star",
-      "hero.eye1": "GPU-first <code>wgpu</code> default",
-      "hero.eye2": "14 built-in coding agents",
-      "hero.eye3": "russh SSH · 16 MiB TimeWarp · 32 Tools",
+      "nav.agents": "agents",
+      "nav.perf": "arch",
+      "nav.gallery": "gallery",
+      "nav.tools": "32-tools",
+      "nav.compare": "compare",
+      "nav.shortcuts": "keys",
+      "nav.install": "install",
+      "nav.eco": "ecosystem",
+      "nav.star": "star",
+      "hero.probe": "wgpu 0.2ms keystroke · 14-agent mission control · russh · 16MiB TimeWarp · 32 tools",
       "hero.title": "The GPU-first terminal workbench for <span class=\"hl\">AI coding agents</span>.",
       "hero.lede": "Native Rust speed powered by a zero-upload <code>wgpu</code> pipeline and a zero-idle-wakeup PTY engine. Orchestrate <strong>14 coding agents</strong> including <code>agy</code> and <code>pi</code>, connect via pure-Rust <code>russh</code> SSH, rewind terminal history with <strong>TimeWarp</strong>, and run <strong>32 non-blocking dev tools</strong> — zero accounts, zero telemetry.",
-      "hero.ctaInstall": "Install Rift",
-      "hero.ctaTools": "Explore 32 Tools",
-      "hero.ctaGithub": "Star on GitHub",
+      "hero.ctaInstall": "[./install -> cargo build]",
+      "hero.ctaTools": "[./explore-32-tools]",
+      "hero.ctaAgents": "[./14-agent-control]",
+      "hero.ctaGithub": "[github -> overkazaf/rift ↗]",
       "hero.note": "macOS &amp; Linux · Full CJK/IME · Open source MIT · <a href=\"https://github.com/overkazaf/rift/blob/master/README_CN.md\">中文 README</a> · <a href=\"https://ko-fi.com/john5555555555\">Support on Ko‑fi</a>",
       "m1.label": "Keystroke frame time",
       "m1.sub": "120×40 · 0.5 ms scroll · 2.1 ms repaint",
@@ -428,27 +427,26 @@
       "eco.d810": "Ghidra MBA & OLLVM deobfuscation optimizer backed by 96 Mixed Boolean-Arithmetic rules and Z3 equivalence proofs.",
       "sup.title": "Open source, crafted in Rust, built in the open.",
       "sup.lede": "Star Rift on GitHub to follow releases, open an issue with feedback, or buy a coffee on Ko‑fi.",
-      "sup.star": "★ Star on GitHub",
-      "sup.kofi": "☕ Support on Ko‑fi"
+      "sup.star": "[★ Star on GitHub]",
+      "sup.kofi": "[☕ Support on Ko‑fi]"
     },
     zh: {
-      "nav.agents": "14 款智能体",
-      "nav.perf": "渲染与架构",
-      "nav.gallery": "界面画廊",
-      "nav.tools": "32 项工具",
-      "nav.compare": "横向对比",
-      "nav.shortcuts": "快捷键",
-      "nav.install": "安装构建",
-      "nav.eco": "生态矩阵",
-      "nav.star": "Star",
-      "hero.eye1": "默认启用 <code>wgpu</code> GPU 渲染",
-      "hero.eye2": "内置 14 款编程智能体",
-      "hero.eye3": "纯 Rust SSH · 16 MiB 时间回溯 · 32 项异步工具",
+      "nav.agents": "agents",
+      "nav.perf": "arch",
+      "nav.gallery": "gallery",
+      "nav.tools": "32-tools",
+      "nav.compare": "compare",
+      "nav.shortcuts": "keys",
+      "nav.install": "install",
+      "nav.eco": "ecosystem",
+      "nav.star": "star",
+      "hero.probe": "wgpu 0.2ms 按键上屏 · 14-agent 总控台 · russh 纯 Rust SSH · 16MiB TimeWarp · 32 异步工具",
       "hero.title": "面向 <span class=\"hl\">AI 编程智能体</span> 的 GPU 优先终端工作台。",
       "hero.lede": "基于零纹理上传 <code>wgpu</code> 管线与零空闲唤醒 PTY 内核的原生 Rust 极速体验。一站式纳管包括 <code>agy</code> 与 <code>pi</code> 在内的 <strong>14 款编程智能体</strong>，内置纯 Rust <code>russh</code> SSH、<strong>TimeWarp</strong> 屏幕时间旅行与 <strong>32 项非阻塞开发者工具</strong>——零账号、零遥测、本地优先。",
-      "hero.ctaInstall": "立即安装 Rift",
-      "hero.ctaTools": "浏览全部 32 项工具",
-      "hero.ctaGithub": "在 GitHub 点亮 Star",
+      "hero.ctaInstall": "[./install -> 立即安装]",
+      "hero.ctaTools": "[./32-项内置工具]",
+      "hero.ctaAgents": "[./14-智能体总控]",
+      "hero.ctaGithub": "[github -> overkazaf/rift ↗]",
       "hero.note": "支持 macOS 与 Linux · 原生 CJK/IME 行内预编辑 · MIT 开源 · <a href=\"https://github.com/overkazaf/rift/blob/master/README_CN.md\">中文 README</a> · <a href=\"https://ko-fi.com/john5555555555\">Ko‑fi 赞助</a>",
       "m1.label": "单键上屏帧耗时",
       "m1.sub": "120×40 视口 · 0.5 ms 滚动 · 2.1 ms 全屏重绘",
@@ -472,8 +470,8 @@
       "eco.d810": "基于 96 条混合布尔算术（MBA）规则与 Z3 等价性证明的 Ghidra OLLVM 反混淆优化引擎。",
       "sup.title": "纯 Rust 匠心构建，MIT 完全开源。",
       "sup.lede": "欢迎在 GitHub 点亮 Star 追踪新版本、提交 Issue 交流反馈，或在 Ko‑fi 上支持作者。",
-      "sup.star": "★ GitHub 点亮 Star",
-      "sup.kofi": "☕ Ko‑fi 赞助支持"
+      "sup.star": "[★ GitHub 点亮 Star]",
+      "sup.kofi": "[☕ Ko‑fi 赞助支持]"
     }
   };
 
@@ -513,15 +511,16 @@
     }
   };
 
-  var langToggle = document.getElementById("lang-toggle");
-  var langLabel = document.getElementById("lang-label");
   var currentLang = "en";
 
   function detectInitialLang() {
+    var params = new URLSearchParams(window.location.search);
+    var qLang = params.get("lang");
+    if (qLang === "zh" || qLang === "en") return qLang;
     if (location.hash === "#zh" || location.hash === "#cn") return "zh";
     if (location.hash === "#en") return "en";
     try {
-      var saved = localStorage.getItem("rift.docs.lang");
+      var saved = localStorage.getItem("pref-lang") || localStorage.getItem("rift.docs.lang");
       if (saved === "zh" || saved === "en") return saved;
     } catch (_) {}
     return "en";
@@ -530,15 +529,16 @@
   function applyLang(lang) {
     currentLang = lang === "zh" ? "zh" : "en";
     document.documentElement.lang = currentLang === "zh" ? "zh-CN" : "en";
+    document.documentElement.setAttribute("data-lang", currentLang);
     var dict = I18N[currentLang];
 
     Array.prototype.forEach.call(document.querySelectorAll("[data-i18n]"), function (el) {
       var key = el.getAttribute("data-i18n");
-      if (dict[key]) el.textContent = dict[key];
+      if (dict[key] !== undefined) el.textContent = dict[key];
     });
     Array.prototype.forEach.call(document.querySelectorAll("[data-i18n-html]"), function (el) {
       var key = el.getAttribute("data-i18n-html");
-      if (dict[key]) el.innerHTML = dict[key];
+      if (dict[key] !== undefined) el.innerHTML = dict[key];
     });
 
     Object.keys(SECTION_HEADINGS).forEach(function (id) {
@@ -551,19 +551,95 @@
       else el.textContent = val;
     });
 
-    if (langLabel) {
-      langLabel.textContent = currentLang === "zh" ? "EN" : "中文";
-    }
+    Array.prototype.forEach.call(document.querySelectorAll('[data-action="toggle-lang"]'), function (btn) {
+      btn.textContent = currentLang === "zh" ? "[EN]" : "[中文]";
+    });
     try {
+      localStorage.setItem("pref-lang", currentLang);
       localStorage.setItem("rift.docs.lang", currentLang);
     } catch (_) {}
   }
 
-  if (langToggle) {
-    langToggle.addEventListener("click", function () {
+  Array.prototype.forEach.call(document.querySelectorAll('[data-action="toggle-lang"]'), function (btn) {
+    btn.addEventListener("click", function () {
       applyLang(currentLang === "en" ? "zh" : "en");
     });
-    applyLang(detectInitialLang());
+  });
+  applyLang(detectInitialLang());
+
+  // ── 9. Theme Toggle ([paper] <-> [crt] synced via localStorage('pref-theme')) ──
+  function syncThemeLabel() {
+    var cur = document.documentElement.getAttribute("data-theme") || "dark";
+    Array.prototype.forEach.call(document.querySelectorAll('[data-action="toggle-theme"]'), function (btn) {
+      btn.textContent = cur === "dark" ? "[paper]" : "[crt]";
+      btn.title = cur === "dark" ? "Switch to Paper Terminal (Light)" : "Switch to CRT Phosphor (Dark)";
+    });
   }
+  Array.prototype.forEach.call(document.querySelectorAll('[data-action="toggle-theme"]'), function (btn) {
+    btn.addEventListener("click", function () {
+      var cur = document.documentElement.getAttribute("data-theme") || "dark";
+      var next = cur === "dark" ? "light" : "dark";
+      document.documentElement.setAttribute("data-theme", next);
+      try { localStorage.setItem("pref-theme", next); } catch (_) {}
+      syncThemeLabel();
+    });
+  });
+  syncThemeLabel();
+
+  // ── 10. Reading Progress Bar, Floating [^] top & Active Menu Tracking ──
+  var prog = document.getElementById("reading-progress");
+  var topBtn = document.getElementById("back-to-top");
+  if (topBtn) {
+    topBtn.addEventListener("click", function () {
+      window.scrollTo({ top: 0, behavior: reduceMotion ? "auto" : "smooth" });
+    });
+  }
+
+  var navLinks = Array.prototype.slice.call(document.querySelectorAll('.p5-menu a[href^="#"]'));
+  var secPairs = navLinks.map(function (a) {
+    var id = a.getAttribute("href").slice(1);
+    return { a: a, el: id ? document.getElementById(id) : null };
+  }).filter(function (x) { return x.el; });
+
+  window.addEventListener("scroll", function () {
+    if (prog) {
+      var total = document.documentElement.scrollHeight - window.innerHeight;
+      var pct = total > 0 ? Math.min(100, Math.max(0, (window.scrollY / total) * 100)) : 0;
+      prog.style.width = pct + "%";
+    }
+    if (topBtn) {
+      topBtn.classList.toggle("visible", window.scrollY > 360);
+    }
+    if (secPairs.length) {
+      var pos = window.scrollY + 130;
+      var cur = secPairs[0];
+      secPairs.forEach(function (p) {
+        if (p.el.offsetTop <= pos) cur = p;
+      });
+      secPairs.forEach(function (p) { p.a.classList.remove("active"); });
+      if (cur) cur.a.classList.add("active");
+    }
+  }, { passive: true });
+
+  // ── 11. Geek Keyboard Shortcuts (/ search, t theme, l lang) ──
+  document.addEventListener("keydown", function (e) {
+    if (lightbox && !lightbox.hidden) return;
+    var tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
+    if (tag === "input" || tag === "textarea" || e.metaKey || e.ctrlKey || e.altKey) {
+      if (e.key === "Escape" && (tag === "input" || tag === "textarea")) e.target.blur();
+      return;
+    }
+    if (e.key === "/") {
+      var inp = document.querySelector(".p5-filter-input, input[type=\"search\"]");
+      if (inp) { e.preventDefault(); inp.focus(); }
+    } else if (e.key === "t") {
+      var tb = document.querySelector('[data-action="toggle-theme"]');
+      if (tb) tb.click();
+    } else if (e.key === "l") {
+      var lb = document.querySelector('[data-action="toggle-lang"]');
+      if (lb) lb.click();
+    }
+  });
 })();
+
 
