@@ -365,4 +365,205 @@
       }
     });
   }
+
+  // ── 7. 32-Tool Matrix category filter ──
+  var tools32Grid = document.getElementById("tools32-grid");
+  var tool32Pills = Array.prototype.slice.call(document.querySelectorAll("[data-tool32-filter]"));
+  if (tools32Grid && tool32Pills.length) {
+    var tool32Cards = Array.prototype.slice.call(tools32Grid.querySelectorAll(".tool32-card"));
+    tool32Pills.forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var cat = btn.getAttribute("data-tool32-filter") || "all";
+        tool32Pills.forEach(function (other) {
+          other.setAttribute("aria-pressed", other === btn ? "true" : "false");
+        });
+        tool32Cards.forEach(function (card) {
+          var tcat = card.getAttribute("data-tcat") || "";
+          card.hidden = cat !== "all" && tcat !== cat;
+        });
+      });
+    });
+  }
+
+  // ── 8. Bilingual EN / 中文 Switcher ──
+  var I18N = {
+    en: {
+      "nav.agents": "14 Agents",
+      "nav.perf": "Architecture",
+      "nav.gallery": "UI Gallery",
+      "nav.tools": "32 Tools",
+      "nav.compare": "Compare",
+      "nav.shortcuts": "Shortcuts",
+      "nav.install": "Install",
+      "nav.eco": "Ecosystem",
+      "nav.star": "Star",
+      "hero.eye1": "GPU-first <code>wgpu</code> default",
+      "hero.eye2": "14 built-in coding agents",
+      "hero.eye3": "russh SSH · 16 MiB TimeWarp · 32 Tools",
+      "hero.title": "The GPU-first terminal workbench for <span class=\"hl\">AI coding agents</span>.",
+      "hero.lede": "Native Rust speed powered by a zero-upload <code>wgpu</code> pipeline and a zero-idle-wakeup PTY engine. Orchestrate <strong>14 coding agents</strong> including <code>agy</code> and <code>pi</code>, connect via pure-Rust <code>russh</code> SSH, rewind terminal history with <strong>TimeWarp</strong>, and run <strong>32 non-blocking dev tools</strong> — zero accounts, zero telemetry.",
+      "hero.ctaInstall": "Install Rift",
+      "hero.ctaTools": "Explore 32 Tools",
+      "hero.ctaGithub": "Star on GitHub",
+      "hero.note": "macOS &amp; Linux · Full CJK/IME · Open source MIT · <a href=\"https://github.com/overkazaf/rift/blob/master/README_CN.md\">中文 README</a> · <a href=\"https://ko-fi.com/john5555555555\">Support on Ko‑fi</a>",
+      "m1.label": "Keystroke frame time",
+      "m1.sub": "120×40 · 0.5 ms scroll · 2.1 ms repaint",
+      "m2.label": "Idle PTY wakeups",
+      "m2.sub": "Event-driven self-pipe poll(−1)",
+      "m3.label": "Coding agents & async tools",
+      "m3.sub": "14 agents (+ TOML) · 32 PGID dev tools",
+      "m4.label": "Automated tests passing",
+      "m4.sub": "GPU, PTY, SSH, CJK, agents & security",
+      "arch.title": "System Architecture (~139k LOC Rust · 234 Files · Single Native Binary)",
+      "tools32.title": "All 32 Built-In Developer Tools (Interactive Reference)",
+      "cmp.kicker": "Honest Comparison",
+      "cmp.title": "Where Rift fits alongside Ghostty, WezTerm, Warp & iTerm2.",
+      "cmp.lede": "Ghostty, WezTerm, Warp, and iTerm2 are battle-tested terminals. Choose Rift when you want GPU-first native Rust speed combined with 14-agent Mission Control, pure-Rust SSH, 16 MiB TimeWarp, and 32 async dev tools — with zero account walls.",
+      "eco.kicker": "Related Ecosystem",
+      "eco.title": "Built alongside flagship developer & security workbenches.",
+      "eco.lede": "Explore sibling native tools and reverse-engineering agents crafted by @overkazaf — designed to pair seamlessly inside Rift panes.",
+      "eco.cap": "Capture · Analyze · Publish — HTTP(S) MITM proxy & 4-specialist autonomous RE workbench with LLM-ready JSONL export, sign inference & 5-lang codegen.",
+      "eco.reagent": "Verifiable reverse-engineering & CTF agent with Planner/Executor/Researcher/Auditor routing, 5 Defenses, 34 pure-Go tools & 3D Forensic Theater.",
+      "eco.vh": "Hybrid Ghidra High P-Code SSA & angr VEX/Z3 vulnerability detection and taint analysis workbench + headless SARIF scanner.",
+      "eco.d810": "Ghidra MBA & OLLVM deobfuscation optimizer backed by 96 Mixed Boolean-Arithmetic rules and Z3 equivalence proofs.",
+      "sup.title": "Open source, crafted in Rust, built in the open.",
+      "sup.lede": "Star Rift on GitHub to follow releases, open an issue with feedback, or buy a coffee on Ko‑fi.",
+      "sup.star": "★ Star on GitHub",
+      "sup.kofi": "☕ Support on Ko‑fi"
+    },
+    zh: {
+      "nav.agents": "14 款智能体",
+      "nav.perf": "渲染与架构",
+      "nav.gallery": "界面画廊",
+      "nav.tools": "32 项工具",
+      "nav.compare": "横向对比",
+      "nav.shortcuts": "快捷键",
+      "nav.install": "安装构建",
+      "nav.eco": "生态矩阵",
+      "nav.star": "Star",
+      "hero.eye1": "默认启用 <code>wgpu</code> GPU 渲染",
+      "hero.eye2": "内置 14 款编程智能体",
+      "hero.eye3": "纯 Rust SSH · 16 MiB 时间回溯 · 32 项异步工具",
+      "hero.title": "面向 <span class=\"hl\">AI 编程智能体</span> 的 GPU 优先终端工作台。",
+      "hero.lede": "基于零纹理上传 <code>wgpu</code> 管线与零空闲唤醒 PTY 内核的原生 Rust 极速体验。一站式纳管包括 <code>agy</code> 与 <code>pi</code> 在内的 <strong>14 款编程智能体</strong>，内置纯 Rust <code>russh</code> SSH、<strong>TimeWarp</strong> 屏幕时间旅行与 <strong>32 项非阻塞开发者工具</strong>——零账号、零遥测、本地优先。",
+      "hero.ctaInstall": "立即安装 Rift",
+      "hero.ctaTools": "浏览全部 32 项工具",
+      "hero.ctaGithub": "在 GitHub 点亮 Star",
+      "hero.note": "支持 macOS 与 Linux · 原生 CJK/IME 行内预编辑 · MIT 开源 · <a href=\"https://github.com/overkazaf/rift/blob/master/README_CN.md\">中文 README</a> · <a href=\"https://ko-fi.com/john5555555555\">Ko‑fi 赞助</a>",
+      "m1.label": "单键上屏帧耗时",
+      "m1.sub": "120×40 视口 · 0.5 ms 滚动 · 2.1 ms 全屏重绘",
+      "m2.label": "空闲 PTY 唤醒次数",
+      "m2.sub": "事件驱动自管道 poll(−1) 彻底休眠",
+      "m3.label": "内置智能体与异步工具",
+      "m3.sub": "14 款智能体 (+TOML) · 32 项进程组隔离工具",
+      "m4.label": "自动化测试全绿",
+      "m4.sub": "覆盖 GPU、PTY、SSH、CJK、多代理与安全门禁",
+      "arch.title": "系统架构全景（~13.9 万行纯 Rust · 234 个源文件 · 单一原生二进制）",
+      "tools32.title": "全部 32 项内置开发者工具（交互式分类速查）",
+      "cmp.kicker": "客观横向对比",
+      "cmp.title": "Rift 与 Ghostty、WezTerm、Warp 及 iTerm2 的定位对比。",
+      "cmp.lede": "Ghostty、WezTerm、Warp 与 iTerm2 都是优秀的终端。当你既想要原生 Rust + wgpu 硬件极速，又需要 14 款 Agent 总控台、纯 Rust SSH、16 MiB 时间旅行与 32 项非阻塞工具且拒绝账号强制绑定时，选择 Rift。",
+      "eco.kicker": "相关开源生态",
+      "eco.title": "与旗舰级开发者工具及安全逆向工作台协同构建。",
+      "eco.lede": "探索 @overkazaf 打造的原生开发与逆向安全工具矩阵——在 Rift 分屏窗格中无缝联动。",
+      "eco.cap": "Capture · Analyze · Publish —— Go + Wails/Svelte 全平台 MITM 抓包与 4 专家逆向蜂群工作台，支持 LLM JSONL 导出、签名自动推断与 5 语言代码生成。",
+      "eco.reagent": "可验证逆向工程与 CTF 智能体工作台：Planner/Executor/Researcher/Auditor 多角色路由、五道防线、34 个纯 Go 逆向工具与 3D 取证剧场。",
+      "eco.vh": "融合 Ghidra High P-Code SSA 与 angr VEX/Z3 的原生二进制漏洞挖掘与污点分析工作台（支持 GUI 与无头 SARIF）。",
+      "eco.d810": "基于 96 条混合布尔算术（MBA）规则与 Z3 等价性证明的 Ghidra OLLVM 反混淆优化引擎。",
+      "sup.title": "纯 Rust 匠心构建，MIT 完全开源。",
+      "sup.lede": "欢迎在 GitHub 点亮 Star 追踪新版本、提交 Issue 交流反馈，或在 Ko‑fi 上支持作者。",
+      "sup.star": "★ GitHub 点亮 Star",
+      "sup.kofi": "☕ Ko‑fi 赞助支持"
+    }
+  };
+
+  var SECTION_HEADINGS = {
+    "agents-title": {
+      en: "14 first-class coding agents, one unified command center.",
+      zh: "内置 14 款一等公民编程智能体，统一总控台跨窗格协同。"
+    },
+    "perf-title": {
+      en: "Engineered for sub-millisecond keystrokes and zero idle burn.",
+      zh: "为亚毫秒级按键响应与零空闲功耗而生。"
+    },
+    "gallery-title": {
+      en: "Every pixel tuned for daily engineering work.",
+      zh: "每一像素皆为日常高强度工程研发打磨。"
+    },
+    "core-title": {
+      en: "32 built-in dev tools that never block your UI thread.",
+      zh: "内置 32 项非阻塞开发者工具，绝不冻结 UI 主线程。"
+    },
+    "shortcuts-title": {
+      en: "Commercial-grade shortcuts, fully rebindable.",
+      zh: "商业级 macOS / Linux 双平台键位，支持完全自定义。"
+    },
+    "install-title": {
+      en: "Build in one command or install <code>Rift.app</code>.",
+      zh: "一条命令极速编译，或一键打包安装 <code>Rift.app</code>。",
+      html: true
+    },
+    "ai-title": {
+      en: "Bring your own model — or run 100% offline.",
+      zh: "自带任意兼容大模型 API Key —— 或使用 Ollama 100% 离线运行。"
+    },
+    "faq-title": {
+      en: "Common questions.",
+      zh: "常见问题解答。"
+    }
+  };
+
+  var langToggle = document.getElementById("lang-toggle");
+  var langLabel = document.getElementById("lang-label");
+  var currentLang = "en";
+
+  function detectInitialLang() {
+    if (location.hash === "#zh" || location.hash === "#cn") return "zh";
+    if (location.hash === "#en") return "en";
+    try {
+      var saved = localStorage.getItem("rift.docs.lang");
+      if (saved === "zh" || saved === "en") return saved;
+    } catch (_) {}
+    return "en";
+  }
+
+  function applyLang(lang) {
+    currentLang = lang === "zh" ? "zh" : "en";
+    document.documentElement.lang = currentLang === "zh" ? "zh-CN" : "en";
+    var dict = I18N[currentLang];
+
+    Array.prototype.forEach.call(document.querySelectorAll("[data-i18n]"), function (el) {
+      var key = el.getAttribute("data-i18n");
+      if (dict[key]) el.textContent = dict[key];
+    });
+    Array.prototype.forEach.call(document.querySelectorAll("[data-i18n-html]"), function (el) {
+      var key = el.getAttribute("data-i18n-html");
+      if (dict[key]) el.innerHTML = dict[key];
+    });
+
+    Object.keys(SECTION_HEADINGS).forEach(function (id) {
+      var el = document.getElementById(id);
+      if (!el) return;
+      var entry = SECTION_HEADINGS[id];
+      var val = entry[currentLang];
+      if (!val) return;
+      if (entry.html) el.innerHTML = val;
+      else el.textContent = val;
+    });
+
+    if (langLabel) {
+      langLabel.textContent = currentLang === "zh" ? "EN" : "中文";
+    }
+    try {
+      localStorage.setItem("rift.docs.lang", currentLang);
+    } catch (_) {}
+  }
+
+  if (langToggle) {
+    langToggle.addEventListener("click", function () {
+      applyLang(currentLang === "en" ? "zh" : "en");
+    });
+    applyLang(detectInitialLang());
+  }
 })();
+

@@ -38,21 +38,25 @@
 
     <nav class="nav-menu" id="nav-menu" aria-label="Primary">
       <ul class="nav-links">
-        <li><a href="#agents">14 Agents</a></li>
-        <li><a href="#performance">Performance</a></li>
-        <li><a href="#gallery">UI Gallery</a></li>
-        <li><a href="#core">Hardened Core</a></li>
-        <li><a href="#compare">Compare</a></li>
-        <li><a href="#shortcuts">Shortcuts</a></li>
-        <li><a href="#install">Install</a></li>
-        <li><a href="#ai-setup">Config</a></li>
+        <li><a href="#agents" data-i18n="nav.agents">14 Agents</a></li>
+        <li><a href="#performance" data-i18n="nav.perf">Architecture</a></li>
+        <li><a href="#gallery" data-i18n="nav.gallery">UI Gallery</a></li>
+        <li><a href="#core" data-i18n="nav.tools">32 Tools</a></li>
+        <li><a href="#compare" data-i18n="nav.compare">Compare</a></li>
+        <li><a href="#shortcuts" data-i18n="nav.shortcuts">Shortcuts</a></li>
+        <li><a href="#install" data-i18n="nav.install">Install</a></li>
+        <li><a href="#ecosystem" data-i18n="nav.eco">Ecosystem</a></li>
       </ul>
     </nav>
 
     <div class="nav-actions">
+      <button class="lang-btn" id="lang-toggle" type="button" aria-label="Switch language between English and Chinese">
+        <span>🌐</span>
+        <span id="lang-label">中文</span>
+      </button>
       <a class="btn btn-ghost btn-sm" href="https://github.com/overkazaf/rift">
         <svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16"><path fill="currentColor" d="M8 .25a.75.75 0 0 1 .673.418l1.882 3.815 4.21.612a.75.75 0 0 1 .416 1.279l-3.046 2.97.719 4.192a.75.75 0 0 1-1.088.791L8 12.347l-3.766 1.98a.75.75 0 0 1-1.088-.79l.72-4.194L.818 6.374a.75.75 0 0 1 .416-1.28l4.21-.611L7.327.668A.75.75 0 0 1 8 .25Z"/></svg>
-        Star
+        <span data-i18n="nav.star">Star</span>
       </a>
       <button class="nav-toggle" id="nav-toggle" type="button" aria-label="Toggle navigation menu" aria-expanded="false" aria-controls="nav-menu">
         <svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18"><path fill="currentColor" d="M2 4h14v1.8H2zm0 4.1h14v1.8H2zm0 4.1h14V14H2z"/></svg>
@@ -69,46 +73,46 @@
     <div class="hero-top">
       <p class="eyebrow">
         <span class="dot" aria-hidden="true"></span>
-        <span>GPU-first <code>wgpu</code> default</span>
+        <span data-i18n-html="hero.eye1">GPU-first <code>wgpu</code> default</span>
         <span aria-hidden="true">·</span>
-        <span>14 built-in coding agents</span>
+        <span data-i18n="hero.eye2">14 built-in coding agents</span>
         <span aria-hidden="true">·</span>
-        <span>MIT · Local-first</span>
+        <span data-i18n="hero.eye3">russh SSH · 16 MiB TimeWarp · 32 Tools</span>
       </p>
-      <h1 id="hero-title">The GPU-first terminal workbench for <span class="hl">AI coding agents</span>.</h1>
-      <p class="lede">Native Rust speed powered by a zero-upload <code>wgpu</code> pipeline and a zero-idle-wakeup PTY engine. Orchestrate <strong>14 coding agents</strong> including <code>agy</code> and <code>pi</code>, run <strong>32 non-blocking dev tools</strong>, and keep every byte local — bring your own key, zero accounts, zero telemetry.</p>
+      <h1 id="hero-title" data-i18n-html="hero.title">The GPU-first terminal workbench for <span class="hl">AI coding agents</span>.</h1>
+      <p class="lede" data-i18n-html="hero.lede">Native Rust speed powered by a zero-upload <code>wgpu</code> pipeline and a zero-idle-wakeup PTY engine. Orchestrate <strong>14 coding agents</strong> including <code>agy</code> and <code>pi</code>, connect via pure-Rust <code>russh</code> SSH, rewind terminal history with <strong>TimeWarp</strong>, and run <strong>32 non-blocking dev tools</strong> — zero accounts, zero telemetry.</p>
       <div class="cta">
-        <a class="btn btn-primary" href="#install">Install Rift</a>
-        <a class="btn btn-secondary" href="#agents">Explore 14 Agents</a>
+        <a class="btn btn-primary" href="#install" data-i18n="hero.ctaInstall">Install Rift</a>
+        <a class="btn btn-secondary" href="#core" data-i18n="hero.ctaTools">Explore 32 Tools</a>
         <a class="btn btn-ghost" href="https://github.com/overkazaf/rift">
           <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
-          Star on GitHub
+          <span data-i18n="hero.ctaGithub">Star on GitHub</span>
         </a>
       </div>
-      <p class="hero-note">macOS first · Linux builds · Open source MIT · <a href="https://ko-fi.com/john5555555555">Support on Ko‑fi</a></p>
+      <p class="hero-note" data-i18n-html="hero.note">macOS &amp; Linux · Full CJK/IME · Open source MIT · <a href="https://github.com/overkazaf/rift/blob/master/README_CN.md">中文 README</a> · <a href="https://ko-fi.com/john5555555555">Support on Ko‑fi</a></p>
     </div>
 
     <!-- Key Metrics Strip -->
     <div class="metrics-strip" role="list" aria-label="Core engineering metrics">
       <div class="metric-card" role="listitem">
         <span class="metric-val"><span class="accent-g">0.2</span> ms</span>
-        <span class="metric-label">Keystroke frame time</span>
-        <span class="metric-sub">120×40 · 0.5 ms scroll · 2.1 ms repaint</span>
+        <span class="metric-label" data-i18n="m1.label">Keystroke frame time</span>
+        <span class="metric-sub" data-i18n="m1.sub">120×40 · 0.5 ms scroll · 2.1 ms repaint</span>
       </div>
       <div class="metric-card" role="listitem">
         <span class="metric-val"><span class="accent-c">0</span> /sec</span>
-        <span class="metric-label">Idle PTY wakeups</span>
-        <span class="metric-sub">Event-driven self-pipe poll(−1)</span>
+        <span class="metric-label" data-i18n="m2.label">Idle PTY wakeups</span>
+        <span class="metric-sub" data-i18n="m2.sub">Event-driven self-pipe poll(−1)</span>
       </div>
       <div class="metric-card" role="listitem">
-        <span class="metric-val"><span class="accent-m">14</span> + ∞</span>
-        <span class="metric-label">Built-in coding agents</span>
-        <span class="metric-sub">Includes agy &amp; pi + custom TOML</span>
+        <span class="metric-val"><span class="accent-m">14</span> + 32</span>
+        <span class="metric-label" data-i18n="m3.label">Coding agents &amp; async tools</span>
+        <span class="metric-sub" data-i18n="m3.sub">14 agents (+ TOML) · 32 PGID dev tools</span>
       </div>
       <div class="metric-card" role="listitem">
         <span class="metric-val"><span class="accent-y">1,220+</span></span>
-        <span class="metric-label">Automated tests passing</span>
-        <span class="metric-sub">GPU, PTY, UX, agents &amp; security</span>
+        <span class="metric-label" data-i18n="m4.label">Automated tests passing</span>
+        <span class="metric-sub" data-i18n="m4.sub">GPU, PTY, SSH, CJK, agents &amp; security</span>
       </div>
     </div>
 
@@ -672,6 +676,32 @@ approval_patterns = [<span class="s">"apply patch?"</span>, <span class="s">"run
           <p>Screen rewind shares unchanged rows via <code>Arc&lt;[Cell]&gt;</code> deduplication under a strict 16&nbsp;MiB memory ceiling, keeping instant time travel responsive without ballooning resident memory.</p>
         </article>
       </div>
+
+      <!-- Interactive System Architecture Diagram & Deep-Dive Schematics -->
+      <div class="arch-showcase">
+        <div class="arch-showcase-bar">
+          <span class="arch-showcase-title" data-i18n="arch.title">System Architecture (~139k LOC Rust · 234 Files · Single Native Binary)</span>
+          <div class="arch-links" aria-label="Interactive subsystem architecture diagrams">
+            <a class="arch-link" href="architecture/rift-architecture.html" target="_blank" rel="noopener">01 Overview ↗</a>
+            <a class="arch-link" href="architecture/rift-rendering.html" target="_blank" rel="noopener">02 wgpu Pipeline ↗</a>
+            <a class="arch-link" href="architecture/rift-terminal-core.html" target="_blank" rel="noopener">03 VT &amp; PTY Core ↗</a>
+            <a class="arch-link" href="architecture/rift-event-loop.html" target="_blank" rel="noopener">04 Event Loop ↗</a>
+            <a class="arch-link" href="architecture/rift-ai-pipeline.html" target="_blank" rel="noopener">05 AI &amp; Redaction ↗</a>
+            <a class="arch-link" href="architecture/rift-agents.html" target="_blank" rel="noopener">06 14-Agent Control ↗</a>
+          </div>
+        </div>
+        <button
+          class="stage-shot-btn"
+          type="button"
+          data-lightbox
+          data-title="Rift Full System Architecture"
+          data-caption="End-to-end Rust subsystem architecture: self-pipe PTY &amp; russh SSH, SWAR VT parser, OSC 133 blocks, 16 MiB TimeWarp, SharedGpuDevice wgpu pipeline, 14-Agent Mission Control, PGID-isolated BgTask 32 dev tools, and hardened 0600 MCP server."
+          aria-label="Zoom Rift System Architecture diagram"
+        >
+          <img src="architecture/rift-architecture.png" loading="lazy" alt="Rift end-to-end Rust architecture diagram covering PTY, russh SSH, VT parser, wgpu SharedGpuDevice, 14-Agent Mission Control, and 32 async BgTask developer tools">
+          <span class="zoom-pill" aria-hidden="true">⤢ Inspect Architecture</span>
+        </button>
+      </div>
     </div>
   </div>
 </section>
@@ -978,33 +1008,58 @@ approval_patterns = [<span class="s">"apply patch?"</span>, <span class="s">"run
     </div>
 
     <div class="toolbox-wrap">
-      <h3>Built-in Developer Toolbox</h3>
-      <ul class="tags">
-        <li>Git Panel (async + CWD)</li>
-        <li>Docker Panel (async)</li>
-        <li>CI/CD Runs (gh / glab)</li>
-        <li>Port Dashboard (SIGTERM)</li>
-        <li>SSH Manager &amp; Tunnels</li>
-        <li>Process Tree (active PID)</li>
-        <li>Network Monitor</li>
-        <li>System Info</li>
-        <li>System HUD</li>
-        <li>File Manager (active CWD)</li>
-        <li>Time Warp (16 MiB)</li>
-        <li>Regex Find &amp; Playground</li>
-        <li>History Search (zsh + fish)</li>
-        <li>Snippets Library</li>
-        <li>asciinema Recorder</li>
-        <li>Broadcast Input</li>
-        <li>Compare Pane Output</li>
-        <li>Kitty Inline Images</li>
-        <li>Secret Masking</li>
-        <li>Command Heatmap</li>
-        <li>Redacted Audit Log</li>
-        <li>MCP Server</li>
-        <li>Change Review Checkpoints</li>
-        <li>Preview-Then-Accept</li>
-      </ul>
+      <div class="tools32-toolbar">
+        <h3 data-i18n="tools32.title">All 32 Built-In Developer Tools (Interactive Reference)</h3>
+        <div class="filter-pills" role="group" aria-label="Filter 32 built-in developer tools">
+          <button class="pill-btn" type="button" data-tool32-filter="all" aria-pressed="true">All (32)</button>
+          <button class="pill-btn" type="button" data-tool32-filter="devops" aria-pressed="false">DevOps &amp; System (10)</button>
+          <button class="pill-btn" type="button" data-tool32-filter="safety" aria-pressed="false">Safety &amp; Privacy (4)</button>
+          <button class="pill-btn" type="button" data-tool32-filter="search" aria-pressed="false">Search &amp; Shell (6)</button>
+          <button class="pill-btn" type="button" data-tool32-filter="time" aria-pressed="false">Time &amp; Replay (4)</button>
+          <button class="pill-btn" type="button" data-tool32-filter="inspect" aria-pressed="false">Inspect &amp; Collab (5)</button>
+          <button class="pill-btn" type="button" data-tool32-filter="ai" aria-pressed="false">AI &amp; Ecosystem (3)</button>
+        </div>
+      </div>
+
+      <div class="tools32-grid" id="tools32-grid">
+        <article class="tool32-card" data-tcat="devops"><div class="tool32-head"><h4>01 · Git Panel</h4><kbd>⌘⇧G</kbd></div><p class="tool32-desc">Active-pane CWD branch, staged/unstaged diff stats &amp; commit log.</p><span class="tool32-mod">tools/git_panel.rs · 5s PGID</span></article>
+        <article class="tool32-card" data-tcat="devops"><div class="tool32-head"><h4>02 · Docker Panel</h4><kbd>⌘⇧O</kbd></div><p class="tool32-desc">Async container &amp; image monitor with start/stop/restart controls.</p><span class="tool32-mod">tools/docker_panel.rs · 8s PGID</span></article>
+        <article class="tool32-card" data-tcat="devops"><div class="tool32-head"><h4>03 · CI/CD Panel</h4><kbd>⌘⇧I</kbd></div><p class="tool32-desc">Live GitHub Actions (<code>gh</code>) &amp; GitLab CI (<code>glab</code>) workflow status.</p><span class="tool32-mod">tools/cicd.rs · 10s PGID</span></article>
+        <article class="tool32-card" data-tcat="devops"><div class="tool32-head"><h4>04 · System HUD</h4><kbd>⌘⇧H</kbd></div><p class="tool32-desc">2s non-blocking CPU, RAM, load, disk, uptime &amp; 40-point sparklines.</p><span class="tool32-mod">tools/hud.rs · BgTask</span></article>
+        <article class="tool32-card" data-tcat="devops"><div class="tool32-head"><h4>05 · Port Dashboard</h4><kbd>⌘⇧P</kbd></div><p class="tool32-desc">Listening TCP/UDP sockets (<code>lsof</code>/<code>ss</code>) with safe <code>SIGTERM</code> kill.</p><span class="tool32-mod">tools/port_dashboard.rs</span></article>
+        <article class="tool32-card" data-tcat="devops"><div class="tool32-head"><h4>06 · Process Tree</h4><kbd>⌘⇧P</kbd></div><p class="tool32-desc">Live process hierarchy anchored around the active pane <code>shell_pid</code>.</p><span class="tool32-mod">tools/process_tree.rs</span></article>
+        <article class="tool32-card" data-tcat="devops"><div class="tool32-head"><h4>07 · Network Monitor</h4><kbd>⌘⇧P</kbd></div><p class="tool32-desc">Non-blocking active socket &amp; remote connection table inspector.</p><span class="tool32-mod">tools/network_monitor.rs</span></article>
+        <article class="tool32-card" data-tcat="devops"><div class="tool32-head"><h4>08 · System Info</h4><kbd>⌘⇧P</kbd></div><p class="tool32-desc">OS, kernel, hardware &amp; installed developer toolchain inventory.</p><span class="tool32-mod">tools/system_info.rs</span></article>
+        <article class="tool32-card" data-tcat="devops"><div class="tool32-head"><h4>09 · SSH &amp; Tunnels</h4><kbd>⌘⇧S</kbd></div><p class="tool32-desc">Pure-Rust <code>russh</code> SSH2 manager, <code>known_hosts</code> &amp; <code>LISTEN</code> tunnel view.</p><span class="tool32-mod">network/ssh/ + ssh_tunnel.rs</span></article>
+        <article class="tool32-card" data-tcat="devops"><div class="tool32-head"><h4>10 · File Manager</h4><kbd>⌘⇧E</kbd></div><p class="tool32-desc">CWD-synced async directory browser with shell-escaped path paste.</p><span class="tool32-mod">tools/file_manager.rs</span></article>
+
+        <article class="tool32-card" data-tcat="safety"><div class="tool32-head"><h4>11 · ExecPreview Guard</h4><kbd>Enter</kbd></div><p class="tool32-desc">16-layer shell AST unwrapping + 120ms impact probe; Critical requires <code>yes</code>.</p><span class="tool32-mod">tools/exec_preview/</span></article>
+        <article class="tool32-card" data-tcat="safety"><div class="tool32-head"><h4>12 · Secret Masking</h4><kbd>⌘⇧M</kbd></div><p class="tool32-desc">7-stage linear redaction for PEM, URL creds, Bearer, 25 prefixes &amp; JWT.</p><span class="tool32-mod">tools/secret_mask.rs</span></article>
+        <article class="tool32-card" data-tcat="safety"><div class="tool32-head"><h4>13 · Rotated Audit Log</h4><kbd>⌘⇧U</kbd></div><p class="tool32-desc"><code>0600</code> ANSI-stripped, secret-redacted command trail (10 MiB rotation).</p><span class="tool32-mod">tools/audit.rs</span></article>
+        <article class="tool32-card" data-tcat="safety"><div class="tool32-head"><h4>14 · Smart URL Guard</h4><kbd>⌘Click</kbd></div><p class="tool32-desc">Balanced-parens &amp; CJK-aware URL extractor with strict <code>http(s)</code> allowlist.</p><span class="tool32-mod">tools/url_detect.rs</span></article>
+
+        <article class="tool32-card" data-tcat="search"><div class="tool32-head"><h4>15 · Command Palette</h4><kbd>⌘⇧P</kbd></div><p class="tool32-desc">DP optimal fuzzy match + 3-day Frecency + 9 parameterized prefixes.</p><span class="tool32-mod">tools/command_palette.rs</span></article>
+        <article class="tool32-card" data-tcat="search"><div class="tool32-head"><h4>16 · Regex Find Bar</h4><kbd>⌘F</kbd></div><p class="tool32-desc">Soft-wrap CJK cell-coordinate search via zero-ReDoS Thompson NFA.</p><span class="tool32-mod">tools/search.rs</span></article>
+        <article class="tool32-card" data-tcat="search"><div class="tool32-head"><h4>17 · Smart Shell History</h4><kbd>⌘Y</kbd></div><p class="tool32-desc">Async cross-shell history with raw-byte Zsh <code>unmetafy</code>, Bash &amp; Fish.</p><span class="tool32-mod">tools/history.rs</span></article>
+        <article class="tool32-card" data-tcat="search"><div class="tool32-head"><h4>18 · OSC 133 Blocks</h4><kbd>⌘⇧↑↓</kbd></div><p class="tool32-desc">Zero-rc-touch semantic blocks with exit gutters, duration &amp; folding.</p><span class="tool32-mod">tools/blocks.rs + cmd_timer.rs</span></article>
+        <article class="tool32-card" data-tcat="search"><div class="tool32-head"><h4>19 · Snippets Library</h4><kbd>⌘⇧P</kbd></div><p class="tool32-desc">Reusable command templates persisted atomically with <code>0600</code> mode.</p><span class="tool32-mod">tools/snippet.rs</span></article>
+        <article class="tool32-card" data-tcat="search"><div class="tool32-head"><h4>20 · Heatmap &amp; Aliases</h4><kbd>⌘⇧Y</kbd></div><p class="tool32-desc">Visual time/frequency usage heatmap &amp; automatic alias recommendations.</p><span class="tool32-mod">tools/heatmap.rs + alias_suggest.rs</span></article>
+
+        <article class="tool32-card" data-tcat="time"><div class="tool32-head"><h4>21 · TimeWarp Rewind</h4><kbd>⌘⇧Z</kbd></div><p class="tool32-desc">FNV-1a row-deduplicated <code>Arc&lt;[Cell]&gt;</code> screen time travel (16 MiB cap).</p><span class="tool32-mod">tools/timewarp.rs</span></article>
+        <article class="tool32-card" data-tcat="time"><div class="tool32-head"><h4>22 · Asciinema Recorder</h4><kbd>⌘⇧R</kbd></div><p class="tool32-desc">Split-UTF-8-safe Asciinema v2 <code>.cast</code> recorder &amp; player (100 MiB cap).</p><span class="tool32-mod">tools/recording.rs</span></article>
+        <article class="tool32-card" data-tcat="time"><div class="tool32-head"><h4>23 · Inert Tutorials</h4><kbd>--demo</kbd></div><p class="tool32-desc">8 keymap-aware guided walkthroughs inside zero-shell <code>PtyKind::Inert</code>.</p><span class="tool32-mod">tools/tutorial/</span></article>
+        <article class="tool32-card" data-tcat="time"><div class="tool32-head"><h4>24 · Atomic Sessions</h4><kbd>Auto</kbd></div><p class="tool32-desc">Multi-window/split/CWD/queue JSON serializer with <code>fsync</code> atomic rename.</p><span class="tool32-mod">tools/session.rs</span></article>
+
+        <article class="tool32-card" data-tcat="inspect"><div class="tool32-head"><h4>25 · Regex Playground</h4><kbd>⌘⇧X</kbd></div><p class="tool32-desc">Interactive live regex debugger with flags &amp; CJK cell-width alignment.</p><span class="tool32-mod">tools/regex_playground.rs</span></article>
+        <article class="tool32-card" data-tcat="inspect"><div class="tool32-head"><h4>26 · Compare Output</h4><kbd>⌘⇧K</kbd></div><p class="tool32-desc">Side-by-side LCS line-diff comparison overlay across split panes.</p><span class="tool32-mod">tools/compare.rs + diff.rs</span></article>
+        <article class="tool32-card" data-tcat="inspect"><div class="tool32-head"><h4>27 · Change Review</h4><kbd>⌘⇧J</kbd></div><p class="tool32-desc">Per-turn git-tree checkpoints, unified diff view &amp; 1-key agent revert.</p><span class="tool32-mod">review/</span></article>
+        <article class="tool32-card" data-tcat="inspect"><div class="tool32-head"><h4>28 · Broadcast Input</h4><kbd>⌥⌘I</kbd></div><p class="tool32-desc">Synchronized keystroke &amp; IME composition broadcast across tab splits.</p><span class="tool32-mod">tools/sync_input.rs</span></article>
+        <article class="tool32-card" data-tcat="inspect"><div class="tool32-head"><h4>29 · Charts, Codec &amp; Hex</h4><kbd>Auto</kbd></div><p class="tool32-desc">Auto bar/sparkline terminal charts, Base64/URL/Hex codec &amp; hex dump.</p><span class="tool32-mod">chart.rs · codec.rs · hex.rs</span></article>
+
+        <article class="tool32-card" data-tcat="ai"><div class="tool32-head"><h4>30 · Teaching Mode</h4><kbd>⌘⇧L</kbd></div><p class="tool32-desc">Background LLM breakdown explaining shell commands &amp; flags step-by-step.</p><span class="tool32-mod">tools/teaching.rs</span></article>
+        <article class="tool32-card" data-tcat="ai"><div class="tool32-head"><h4>31 · Error &amp; Env Probe</h4><kbd>Auto</kbd></div><p class="tool32-desc">10-class zero-regex error detector, project toolchain probe &amp; OS alerts.</p><span class="tool32-mod">error_detect · env_detect · notify</span></article>
+        <article class="tool32-card" data-tcat="ai"><div class="tool32-head"><h4>32 · Hardened MCP Host</h4><kbd>rift mcp</kbd></div><p class="tool32-desc">UID-verified <code>0600</code> Unix-socket MCP bridge with live activity log.</p><span class="tool32-mod">mcp/</span></article>
+      </div>
     </div>
   </div>
 </section>
@@ -1013,9 +1068,9 @@ approval_patterns = [<span class="s">"apply patch?"</span>, <span class="s">"run
 <section id="compare" class="section-alt" aria-labelledby="compare-title">
   <div class="wrap">
     <div class="section-head">
-      <p class="kicker">Honest Comparison</p>
-      <h2 id="compare-title">Where Rift fits in your stack.</h2>
-      <p class="section-lede">Ghostty, Warp, and iTerm2 are outstanding, battle-tested terminals. Choose Rift when you want GPU-first native Rust speed combined with 14-agent Mission Control, local-first AI, and built-in async dev tools — with zero account walls.</p>
+      <p class="kicker" data-i18n="cmp.kicker">Honest Comparison</p>
+      <h2 id="compare-title" data-i18n="cmp.title">Where Rift fits alongside Ghostty, WezTerm, Warp &amp; iTerm2.</h2>
+      <p class="section-lede" data-i18n="cmp.lede">Ghostty, WezTerm, Warp, and iTerm2 are battle-tested terminals. Choose Rift when you want GPU-first native Rust speed combined with 14-agent Mission Control, pure-Rust SSH, 16 MiB TimeWarp, and 32 async dev tools — with zero account walls.</p>
     </div>
 
     <div class="table-scroll" role="region" aria-labelledby="compare-title" tabindex="0">
@@ -1025,22 +1080,27 @@ approval_patterns = [<span class="s">"apply patch?"</span>, <span class="s">"run
             <th scope="col">Capability</th>
             <th scope="col" class="us">Rift</th>
             <th scope="col">Ghostty</th>
+            <th scope="col">WezTerm</th>
             <th scope="col">Warp</th>
             <th scope="col">iTerm2</th>
           </tr>
         </thead>
         <tbody>
-          <tr><th scope="row">Open source</th><td class="us"><span class="y">✓</span> MIT</td><td><span class="y">✓</span> MIT</td><td><span class="n">✗</span></td><td><span class="y">✓</span> GPL</td></tr>
-          <tr><th scope="row">Native implementation</th><td class="us"><span class="y">✓</span> Rust</td><td><span class="y">✓</span> Zig</td><td><span class="y">✓</span> Rust</td><td><span class="y">✓</span> Obj‑C</td></tr>
-          <tr><th scope="row">GPU rendering</th><td class="us"><span class="y">✓</span> default (wgpu + CPU fallback)</td><td><span class="y">✓</span></td><td><span class="y">✓</span></td><td><span class="y">✓</span> Metal</td></tr>
-          <tr><th scope="row">No account required</th><td class="us"><span class="y">✓</span> Local-first</td><td><span class="y">✓</span></td><td><span class="p">◐</span> for AI features</td><td><span class="y">✓</span></td></tr>
-          <tr><th scope="row">AI agent Mission Control</th><td class="us"><span class="y">✓</span> 14 built-in + custom TOML</td><td><span class="n">✗</span></td><td><span class="p">◐</span> own agents</td><td><span class="n">✗</span></td></tr>
-          <tr><th scope="row">Command blocks (OSC 133)</th><td class="us"><span class="y">✓</span></td><td><span class="n">✗</span></td><td><span class="y">✓</span></td><td><span class="p">◐</span> marks</td></tr>
-          <tr><th scope="row">BYOK / Offline Ollama AI</th><td class="us"><span class="y">✓</span> DeepSeek, OpenAI, GLM, Ollama</td><td>—</td><td><span class="p">◐</span></td><td><span class="p">◐</span> plugin</td></tr>
-          <tr><th scope="row">Dangerous-command preview</th><td class="us"><span class="y">✓</span> Preview-Then-Accept</td><td><span class="n">✗</span></td><td><span class="n">✗</span></td><td><span class="n">✗</span></td></tr>
-          <tr><th scope="row">Built-in async dev tools</th><td class="us"><span class="y">✓</span> 32 tools + WebView browser</td><td><span class="n">✗</span></td><td><span class="n">✗</span></td><td><span class="p">◐</span></td></tr>
-          <tr><th scope="row">Screen effects / shaders</th><td class="us"><span class="y">✓</span> 6 built-in</td><td><span class="y">✓</span> custom shaders</td><td><span class="n">✗</span></td><td><span class="n">✗</span></td></tr>
-          <tr><th scope="row">Platforms</th><td class="us">macOS, Linux</td><td>macOS, Linux</td><td>macOS, Linux, Windows</td><td>macOS</td></tr>
+          <tr><th scope="row">Open source</th><td class="us"><span class="y">✓</span> MIT</td><td><span class="y">✓</span> MIT</td><td><span class="y">✓</span> MIT</td><td><span class="n">✗</span></td><td><span class="y">✓</span> GPL</td></tr>
+          <tr><th scope="row">Native implementation</th><td class="us"><span class="y">✓</span> Rust</td><td><span class="y">✓</span> Zig</td><td><span class="y">✓</span> Rust</td><td><span class="y">✓</span> Rust</td><td><span class="y">✓</span> Obj‑C</td></tr>
+          <tr><th scope="row">GPU rendering</th><td class="us"><span class="y">✓</span> default (wgpu + CPU fallback)</td><td><span class="y">✓</span> Metal/GL</td><td><span class="y">✓</span> wgpu/GL</td><td><span class="y">✓</span></td><td><span class="y">✓</span> Metal</td></tr>
+          <tr><th scope="row">No account / zero telemetry</th><td class="us"><span class="y">✓</span> Local-first</td><td><span class="y">✓</span></td><td><span class="y">✓</span></td><td><span class="p">◐</span> login for AI</td><td><span class="y">✓</span></td></tr>
+          <tr><th scope="row">AI agent Mission Control</th><td class="us"><span class="y">✓</span> 14 built-in + custom TOML</td><td><span class="n">✗</span></td><td><span class="n">✗</span></td><td><span class="p">◐</span> own agents</td><td><span class="n">✗</span></td></tr>
+          <tr><th scope="row">Multi-agent Git worktrees</th><td class="us"><span class="y">✓</span> Best-of-N, Review, Queue</td><td><span class="n">✗</span></td><td><span class="n">✗</span></td><td><span class="n">✗</span></td><td><span class="n">✗</span></td></tr>
+          <tr><th scope="row">Command blocks (OSC 133)</th><td class="us"><span class="y">✓</span> Zero-rc-touch</td><td><span class="p">◐</span> prompts</td><td><span class="p">◐</span> zones</td><td><span class="y">✓</span></td><td><span class="p">◐</span> marks</td></tr>
+          <tr><th scope="row">BYOK / Offline Ollama AI</th><td class="us"><span class="y">✓</span> DeepSeek, OpenAI, GLM, Ollama</td><td><span class="n">✗</span></td><td><span class="n">✗</span></td><td><span class="p">◐</span> cloud</td><td><span class="p">◐</span> plugin</td></tr>
+          <tr><th scope="row">Dangerous-command guard</th><td class="us"><span class="y">✓</span> Preview-Then-Accept AST</td><td><span class="n">✗</span></td><td><span class="p">◐</span> paste warn</td><td><span class="n">✗</span></td><td><span class="p">◐</span> paste warn</td></tr>
+          <tr><th scope="row">Built-in native SSH client</th><td class="us"><span class="y">✓</span> Pure-Rust russh + tunnels</td><td><span class="n">✗</span> external</td><td><span class="y">✓</span> libssh</td><td><span class="p">◐</span> wrapper</td><td><span class="n">✗</span> external</td></tr>
+          <tr><th scope="row">Terminal time-travel</th><td class="us"><span class="y">✓</span> 16 MiB structural TimeWarp</td><td><span class="n">✗</span></td><td><span class="n">✗</span></td><td><span class="n">✗</span></td><td><span class="p">◐</span> instant replay</td></tr>
+          <tr><th scope="row">CJK / Inline IME &amp; cell regex</th><td class="us"><span class="y">✓</span> Clause preedit + wide-cell</td><td><span class="y">✓</span></td><td><span class="y">✓</span></td><td><span class="p">◐</span></td><td><span class="y">✓</span></td></tr>
+          <tr><th scope="row">Built-in async dev tools</th><td class="us"><span class="y">✓</span> 32 tools + WebView + MCP</td><td><span class="n">✗</span></td><td><span class="n">✗</span></td><td><span class="n">✗</span></td><td><span class="p">◐</span></td></tr>
+          <tr><th scope="row">Screen effects / shaders</th><td class="us"><span class="y">✓</span> 6 built-in</td><td><span class="y">✓</span> custom GLSL</td><td><span class="n">✗</span></td><td><span class="n">✗</span></td><td><span class="n">✗</span></td></tr>
+          <tr><th scope="row">Platforms</th><td class="us">macOS, Linux</td><td>macOS, Linux</td><td>macOS, Linux, Win</td><td>macOS, Linux, Win</td><td>macOS</td></tr>
         </tbody>
       </table>
     </div>
@@ -1305,17 +1365,51 @@ api_url  = <span class="s">"http://localhost:11434"</span></code></pre>
   </div>
 </section>
 
+<!-- ───────────────────────── RELATED ECOSYSTEM ───────────────────────── -->
+<section id="ecosystem" aria-labelledby="eco-title">
+  <div class="wrap">
+    <div class="section-head">
+      <p class="kicker" data-i18n="eco.kicker">Related Ecosystem</p>
+      <h2 id="eco-title" data-i18n="eco.title">Built alongside flagship developer &amp; security workbenches.</h2>
+      <p class="section-lede" data-i18n="eco.lede">Explore sibling native tools and reverse-engineering agents crafted by @overkazaf — designed to pair seamlessly inside Rift panes.</p>
+    </div>
+
+    <div class="eco-grid">
+      <a class="eco-card" href="https://github.com/overkazaf/cap" target="_blank" rel="noopener">
+        <span class="eco-tag">Go · Wails v2 · Svelte 4</span>
+        <h3>cap <span>↗</span></h3>
+        <p data-i18n="eco.cap">Capture · Analyze · Publish — HTTP(S) MITM proxy &amp; 4-specialist autonomous RE workbench with LLM-ready JSONL export, sign inference &amp; 5-lang codegen.</p>
+      </a>
+      <a class="eco-card" href="https://github.com/overkazaf/re-agent" target="_blank" rel="noopener">
+        <span class="eco-tag">Go · Three.js · 34 RE Tools</span>
+        <h3>re-agent (0xAF-Re) <span>↗</span></h3>
+        <p data-i18n="eco.reagent">Verifiable reverse-engineering &amp; CTF agent with Planner/Executor/Researcher/Auditor routing, 5 Defenses, 34 pure-Go tools &amp; 3D Forensic Theater.</p>
+      </a>
+      <a class="eco-card" href="https://github.com/overkazaf/VulnHunter4Ghidra" target="_blank" rel="noopener">
+        <span class="eco-tag">Ghidra · High P-Code · Z3</span>
+        <h3>VulnHunter4Ghidra <span>↗</span></h3>
+        <p data-i18n="eco.vh">Hybrid Ghidra High P-Code SSA &amp; angr VEX/Z3 vulnerability detection and taint analysis workbench + headless SARIF scanner.</p>
+      </a>
+      <a class="eco-card" href="https://github.com/overkazaf/D810G" target="_blank" rel="noopener">
+        <span class="eco-tag">Ghidra · 96 MBA Rules · Z3</span>
+        <h3>D810G <span>↗</span></h3>
+        <p data-i18n="eco.d810">Ghidra MBA &amp; OLLVM deobfuscation optimizer backed by 96 Mixed Boolean-Arithmetic rules and Z3 equivalence proofs.</p>
+      </a>
+    </div>
+  </div>
+</section>
+
 <!-- ───────────────────────── SUPPORT ───────────────────────── -->
 <section class="support" aria-labelledby="support-title">
   <div class="wrap">
     <div class="support-inner">
       <div>
-        <h2 id="support-title">Open source, crafted in Rust, built in the open.</h2>
-        <p>Star Rift on GitHub to follow releases, open an issue with feedback, or buy a coffee on Ko‑fi.</p>
+        <h2 id="support-title" data-i18n="sup.title">Open source, crafted in Rust, built in the open.</h2>
+        <p data-i18n="sup.lede">Star Rift on GitHub to follow releases, open an issue with feedback, or buy a coffee on Ko‑fi.</p>
       </div>
       <div class="cta">
-        <a class="btn btn-primary" href="https://github.com/overkazaf/rift">★ Star on GitHub</a>
-        <a class="btn btn-ghost" href="https://ko-fi.com/john5555555555">☕ Support on Ko‑fi</a>
+        <a class="btn btn-primary" href="https://github.com/overkazaf/rift" data-i18n="sup.star">★ Star on GitHub</a>
+        <a class="btn btn-ghost" href="https://ko-fi.com/john5555555555" data-i18n="sup.kofi">☕ Support on Ko‑fi</a>
       </div>
     </div>
   </div>
@@ -1326,7 +1420,7 @@ api_url  = <span class="s">"http://localhost:11434"</span></code></pre>
 <footer class="footer">
   <div class="wrap footer-inner">
     <p><img src="favicon.png" alt="" width="20" height="20"> <strong>Rift</strong> by <a href="https://github.com/overkazaf">@overkazaf</a> · v0.5.0</p>
-    <p><a href="https://github.com/overkazaf/rift">GitHub</a> · <a href="https://github.com/overkazaf/rift/releases">Releases</a> · <a href="https://ko-fi.com/john5555555555">Ko‑fi</a> · <a href="https://github.com/overkazaf/rift/blob/master/LICENSE">MIT License</a></p>
+    <p><a href="https://github.com/overkazaf/rift">GitHub</a> · <a href="https://github.com/overkazaf/rift/blob/master/README.md">README (EN)</a> · <a href="https://github.com/overkazaf/rift/blob/master/README_CN.md">中文文档</a> · <a href="https://github.com/overkazaf/rift/releases">Releases</a> · <a href="https://ko-fi.com/john5555555555">Ko‑fi</a> · <a href="https://github.com/overkazaf/rift/blob/master/LICENSE">MIT License</a></p>
   </div>
 </footer>
 
